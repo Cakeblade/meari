@@ -17,6 +17,7 @@
 * **[공통 데이터 규격 (data-spec.md)](./docs/data-spec.md)** — 고속 단건 탐색·폴더 리스팅을 위한 `(parent_dir, name)` 분리 구조, 태그형 다중 해시, 장부 봉투 헤더, 기본 SQLite 스키마
 * **[기술 스택 및 리소스 설계 (tech-stack.md)](./docs/tech-stack.md)** — Rust 코어, Cloudflare R2, No-Node(`askama` + `HTMX`) 웹 대시보드, 스트리밍 메모리 상한 원칙
 * **[코드 제작 기준 (CODING_STANDARDS.md)](./docs/CODING_STANDARDS.md)** — `모듈 ← 기능 ← 루틴` 구조, 스타일·간결성·절제된 주석·계약 중심 테스트 원칙
+* **[Rust 가이드라인 (RUST_GUIDELINES.md)](./docs/RUST_GUIDELINES.md)** — 기교 없는 Rust 관용구, 타입 안전성, async·에러·금지 패턴 규칙
 
 ### 2. 모듈별 상세 설계 (`overview.md` 개념 · `interface.md` 고정 입출력 규격)
 | 모듈 | 개념 및 동작 원리 | 고정 입출력 인터페이스 계약 |

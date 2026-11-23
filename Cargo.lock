@@ -447,6 +447,7 @@ name = "meari-index"
 version = "0.1.0"
 dependencies = [
  "meari-core",
+ "meari-index",
  "rusqlite",
 ]
 
@@ -456,6 +457,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "meari-core",
+ "meari-storage",
  "postcard",
  "serde",
  "serde_json",

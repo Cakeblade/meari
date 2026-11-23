@@ -101,16 +101,16 @@ pub enum StorageError {
 /// Asynchronous streaming body to guarantee bounded memory usage regardless of file size.
 pub type ByteStream = Pin<Box<dyn AsyncRead + Send + Unpin>>;
 
-/// Remote S3-compatible object storage contract (Cloudflare R2, S3, Tigris, MinIO, in-memory).
+/// Remote S3-compatible object storage contract (Cloudflare R2, S3, Tigris, `MinIO`, in-memory).
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
-    /// Checks object existence, version ETag, and byte size without downloading body bytes.
+    /// Checks object existence, version `ETag`, and byte size without downloading body bytes.
     async fn head(&self, key: &str) -> Result<Option<HeadMeta>, StorageError>;
 
     /// Opens an object as an asynchronous byte stream alongside its metadata.
     async fn get_stream(&self, key: &str) -> Result<(HeadMeta, ByteStream), StorageError>;
 
-    /// Uploads a byte stream with an optional atomic precondition and returns the new ETag.
+    /// Uploads a byte stream with an optional atomic precondition and returns the new `ETag`.
     async fn put_stream(
         &self,
         key: &str,

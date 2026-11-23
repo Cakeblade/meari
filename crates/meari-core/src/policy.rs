@@ -67,6 +67,8 @@ pub struct SyncPlan {
     pub remote_trash_moves: Vec<TrashOp>,
     pub conflicts: Vec<ConflictOp>,
     pub base_only_updates: Vec<NodeSnapshot>,
+    /// Entries deleted on both sides: drop from Base without any transfer.
+    pub base_removals: Vec<EntryKey>,
 }
 
 /// Fixed input snapshot for 3-way synchronization planning.

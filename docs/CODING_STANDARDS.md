@@ -1,6 +1,6 @@
 # Meari 코드 제작 기준 (CODING_STANDARDS.md)
 
-이 문서는 Meari 코드베이스를 사람과 에이전트가 일관되고 유지보수하기 쉽게 작성하기 위한 공통 기준이다.
+이 문서는 Meari 코드베이스를 사람과 에이전트가 일관되고 유지보수하기 쉽게 작성하기 위한 공통 기준이다. Rust 언어 수준의 관용구와 금지 패턴은 [RUST_GUIDELINES.md](./RUST_GUIDELINES.md)를 따른다.
 
 ---
 

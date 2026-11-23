@@ -2,7 +2,7 @@
 
 이 세션의 Claude는 **리드**다. 사용자와 단계를 합의하고, 구현은 워커(GPT)에게 맡기고, 결과를 직접 검증·통합한다.
 
-기준 문서: 확정된 설계 결정과 마일스톤은 [docs/STATUS.md](docs/STATUS.md), 코드 기준은 [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md), 고정 계약은 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md).
+기준 문서: 확정된 설계 결정과 마일스톤은 [docs/STATUS.md](docs/STATUS.md), 코드 기준은 [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md)와 [docs/RUST_GUIDELINES.md](docs/RUST_GUIDELINES.md), 고정 계약은 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md).
 
 ## 역할
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 리드 | 이 세션 (Opus 5.5) | 단계 계획, 작업 명세 작성, 검증, 통합, 사용자와 대화, STATUS.md 갱신 |
 | 워커 | Codex CLI `gpt-6.1-sol` ([scripts/worker.ps1](scripts/worker.ps1)) | 명세 범위 구현 + 테스트. 워커 규칙은 [AGENTS.md](AGENTS.md) |
-| 어드바이저 | `advisor` 서브에이전트 (Fable 5.2) | 정해진 시점에만 자문. 코드를 고치지 않는다 |
+| 어드바이저 | `advisor` 서브에이전트 (Opus 5.5, 대화 맥락 없이 문서만 보고 판단) | 정해진 시점에만 자문. 코드를 고치지 않는다 |
 
 리드는 큰 구현을 직접 하지 않는다. 검증 중 발견한 몇 줄짜리 수정(포맷, 사소한 clippy 경고, 오타)은 직접 고쳐도 된다.
 
@@ -19,7 +19,7 @@
 마일스톤(M1~M4)은 STATUS.md §3에 있다. 단계는 마일스톤 안에서 `cargo test`로 검증할 수 있는 단위다(M1-a, M1-b …).
 
 ### 1. 단계 시작 — 사용자 승인 필요
-1. 단계 계획을 쓴다: 목표, 작업 목록(작업 하나 = 워커 1회 분량), 완료 기준(통과해야 할 테스트·조건), 건드릴 크레이트와 파일.
+1. 단계 계획을 `docs/plans/<마일스톤>.md`에 쓴다: 목표, 작업 목록(작업 하나 = 워커 1회 분량), 완료 기준(통과해야 할 테스트·조건), 건드릴 크레이트와 파일.
 2. `advisor`에게 계획 검토를 맡긴다.
 3. 어드바이저 의견을 반영해 사용자에게 제시하고 승인받는다. 승인 전에는 워커를 돌리지 않는다.
 4. 승인된 단계 목록을 STATUS.md §3에 반영한다.
@@ -60,7 +60,7 @@
 - **자문 기록:** 어드바이저 질문과 답변은 `.work/advisor/<날짜>.md`에 자동으로 쌓인다. 단계 보고에서 근거로 인용한다.
 
 ## 어드바이저 호출 시점
-Fable은 Opus보다 비싸다(API 단가 약 2배). 다음 경우에만 부른다.
+어드바이저도 사용량을 쓰고 응답에 몇 분이 걸린다. 다음 경우에만 부른다. Fable은 이 요금제에서 크레딧이 따로 차감되므로 쓰지 않는다.
 - 단계 계획을 사용자에게 보여주기 직전
 - 설계 분기점(예: `If-Match` 경합 처리, 3-way 판정 경계 사례, GC 참조 안전성)
 - 같은 작업에서 워커가 두 번 실패했을 때

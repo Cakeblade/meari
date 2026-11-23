@@ -62,6 +62,7 @@ pub struct SyncPlan {
     pub remote_trash_moves: Vec<TrashOp>, // 로컬 삭제 전파에 따른 원격 휴지통 전환
     pub conflicts: Vec<ConflictOp>,       // 양쪽 상이 수정에 따른 기기명 사본 분리
     pub base_only_updates: Vec<NodeSnapshot>, // 양쪽 결과가 같아 전송 없이 기준점만 갱신
+    pub base_removals: Vec<EntryKey>,     // 양쪽에서 모두 삭제되어 전송 없이 기준점에서만 제거
 }
 ```
 
@@ -73,6 +74,20 @@ pub trait SyncPlanner: Send + Sync {
 ```
 1. **결정론적 순수성:** 동일한 `SyncPlanInput`에 대해 항상 동일한 `SyncPlanOutput`을 반환해야 하며 외부 I/O를 수행하지 않는다.
 2. **비파괴 보장:** `Local != Base`이고 `Remote != Base`이며 두 해시가 다를 경우(한쪽 삭제·한쪽 수정 포함), 어느 한쪽의 해시도 유실되지 않고 `downloads`·`uploads`·`conflicts` 조합으로 양쪽 내용물이 모두 보존되어야 한다.
+
+### 판정 규칙
+기본 구현(`DefaultSyncPlanner`)과 계획을 실행하는 엔진은 아래 규칙을 따른다.
+
+* **R1 동일성:** 두 스냅샷이 같다는 것은 `(is_dir, content_hash)`가 같다는 뜻이다. `size`·`mtime_ns`는 비교하지 않는다(기기 간 시각 차이로 가짜 충돌이 생기는 것을 막는다).
+* **R2 결정론:** 출력의 모든 목록은 `EntryKey` 오름차순이며 입력 순서와 무관하다.
+* **R3 기준점만 갱신:** 양쪽 결과가 같으면 `base_only_updates`에 Local 스냅샷을 넣는다(로컬 인덱스의 크기·수정 시각 변경 감지가 로컬 값 기준이다). 양쪽에서 모두 삭제되었으면 `base_removals`에 넣는다.
+* **R4 해시 없는 파일:** 파일인데 `content_hash`가 `None`이면 그 키에는 아무 동작도 내지 않는다.
+* **R5 충돌 사본 이름:** `ConflictNamer`에 넘기는 형제 이름은 같은 폴더의 Local 이름 ∪ Remote 이름 ∪ 이 계획에서 이미 만든 사본 이름이다.
+* **R6 폴더 하위 일관성:** 살아남는 하위 항목(업로드·다운로드·충돌·유지, 판정을 보류한 항목 포함)이 있으면 직속 부모뿐 아니라 모든 조상 폴더를 `local_deletes`·`remote_trash_moves`에 넣지 않는다. 로컬에 살아남았지만 원격에 없는 조상 폴더는 `uploads`에 넣어 원격 장부의 폴더 계층을 유지한다.
+* **R7 폴더 휴지통:** `TrashEntry.blob_hash`가 필수이므로 폴더는 휴지통에 들어가지 않는다. 폴더의 `TrashOp`는 원격 활성 목록에서 빼기만 한다.
+* **R8 적용 순서:** 같은 키에 삭제류(`local_deletes`·`remote_trash_moves`)와 생성류(`uploads`·`downloads`)가 함께 나오면 삭제류를 먼저 적용한다.
+* **R9 수정 대 삭제:** 한쪽이 파일을 수정하고 다른 쪽이 삭제했으면 충돌로 분리하지 않고 수정본을 원래 경로로 복구한다(`uploads` 또는 `downloads`).
+* **R10 충돌 단독 표현:** 충돌로 분리한 항목은 `conflicts`에만 넣고, 그 원격본과 로컬 사본을 `downloads`·`uploads`에 다시 넣지 않는다.
 
 ---
 

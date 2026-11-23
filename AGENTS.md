@@ -7,7 +7,7 @@
 
 ## 작업 전에 읽을 것
 - 작업 명세에 적힌 파일과 문서
-- [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md) — 모든 코드에 적용된다
+- [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md), [docs/RUST_GUIDELINES.md](docs/RUST_GUIDELINES.md) — 모든 코드에 적용된다. 특히 RUST_GUIDELINES §3의 금지 규칙
 - 계약을 구현하는 작업이면 해당 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md)
 
 ## 경계

@@ -51,7 +51,13 @@
      * `crates/meari`: 헤드리스 본체 바이너리(데몬·웹·CLI)
      * *(M4 예정)* `crates/meari-tray`: 데스크톱 전용 시스템 트레이·토스트 바이너리
 2. **MVP 구현 단계(마일스톤) 순차 진행**
-   * **M1 (다음 단계):** `meari-core` 순수 정책(`DefaultSyncPlanner`, `DefaultConflictNamer`, `DefaultGcPlanner`, `DefaultPathFilter`)·`EnvelopeManifestCodec`·`InMemoryObjectStore`·`SqliteStateIndex` 구현 및 통합 테스트
+   * **M1 (진행 중):** `meari-core` 순수 정책(`DefaultSyncPlanner`, `DefaultConflictNamer`, `DefaultGcPlanner`, `DefaultPathFilter`)·`EnvelopeManifestCodec`·`InMemoryObjectStore`·`SqliteStateIndex` 구현 및 통합 테스트. 단계 계획과 결정 사항은 [plans/M1.md](./plans/M1.md).
+     * [완료] M1-0 준비: `SyncPlan.base_removals` 계약 추가, 판정 규칙 R1~R10 명시([sync-policy/interface.md](./modules/sync-policy/interface.md) §2), `meari-core::builtin` 모듈 뼈대, 통합 테스트 환경
+     * M1-a 경로 필터·충돌 사본 이름·GC 판정기
+     * M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크)
+     * M1-c 장부 코덱·메모리 저장소
+     * M1-d SQLite 로컬 인덱스
+     * M1-e 두 기기 통합 시나리오
    * **M2:** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인
    * **M3:** 백그라운드 실시간 감시 데몬(`notify` + 디바운싱 + 폴링 + 폭주 보류) 완성
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결

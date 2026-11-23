@@ -50,7 +50,8 @@ impl ContentHasher for Blake3Hasher {
                 break;
             }
             hasher.update(&buf[..n]);
-            total_bytes = total_bytes.saturating_add(n as u64);
+            let read_bytes = u64::try_from(n).map_err(std::io::Error::other)?;
+            total_bytes = total_bytes.saturating_add(read_bytes);
         }
 
         let digest = hasher.finalize().as_bytes().to_vec();
