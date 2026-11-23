@@ -49,16 +49,27 @@ function Invoke-WorkerTask {
     Remove-Item -Recurse -Force "$stem.rejected" -ErrorAction SilentlyContinue
     Set-WorkerLock $repoRoot
     try {
-        $before = Save-Snapshot "$stem.snapshot"
-        $run = Invoke-Codex $codex $codexArgs $taskFile "$stem.log" $timeout
-        $changes = @(Get-WorkerChanges $before)
-        $rejected = @($changes | Where-Object { -not (Test-InScope $_.Path $spec) })
-        $accepted = @($changes | Where-Object { Test-InScope $_.Path $spec })
-        foreach ($change in $rejected) { Undo-Change $change $before "$stem.snapshot" "$stem.rejected" }
-        $checks = @(Invoke-BuildChecks $repoRoot "$stem.verify.log")
-        Save-FingerprintIfPassed $checks
+        # 툴체인이 바뀌어 기준선부터 깨져 있으면, 그 실패가 워커 탓으로 보이지 않게 Codex를 돌리지 않는다.
+        $baselineFailure = Test-ToolchainBaseline $repoRoot "$stem.baseline.log"
+        if (-not $baselineFailure) {
+            $before = Save-Snapshot "$stem.snapshot"
+            $run = Invoke-Codex $codex $codexArgs $taskFile "$stem.log" $timeout
+            $changes = @(Get-WorkerChanges $before)
+            $rejected = @($changes | Where-Object { -not (Test-InScope $_.Path $spec) })
+            $accepted = @($changes | Where-Object { Test-InScope $_.Path $spec })
+            foreach ($change in $rejected) { Undo-Change $change $before "$stem.snapshot" "$stem.rejected" }
+            $checks = @(Invoke-BuildChecks $repoRoot "$stem.verify.log")
+            Save-FingerprintIfPassed $checks
+        }
     } finally {
         Clear-WorkerLock $repoRoot
+    }
+
+    if ($baselineFailure) {
+        Write-Output "[worker] $(Split-Path -Leaf $stem) — 시작 전 검사 실패, Codex를 실행하지 않음"
+        Write-Output "[기준선] 작업 트리가 현재 툴체인($(Get-ToolchainVersion $repoRoot))의 cargo $($baselineFailure.Name)를 통과하지 못한다. 마지막 확인 버전: $(Get-RecordedToolchain $repoRoot). 리드가 먼저 고친 뒤 다시 실행하라. (전체 출력: $stem.baseline.log)"
+        Write-Output $baselineFailure.Tail
+        exit 1
     }
 
     Write-Report (Split-Path -Leaf $stem) $stem $run $accepted $rejected $checks

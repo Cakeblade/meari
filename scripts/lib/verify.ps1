@@ -10,13 +10,43 @@ function Get-StateDir([string] $repoRoot) {
     return $dir
 }
 
-# HEAD 대비 빌드 관련 변경(추적 파일 diff + 새 파일 내용)의 지문. 변경이 없으면 $null.
+# rust-toolchain.toml이 고른 현재 툴체인 버전 (예: "rustc 1.100.0 (0ef1bc386 2026-11-09)").
+function Get-ToolchainVersion([string] $repoRoot) {
+    Push-Location $repoRoot
+    try {
+        return (rustc -V 2>$null | Out-String).Trim()
+    } finally {
+        Pop-Location
+    }
+}
+
+function Get-RecordedToolchain([string] $repoRoot) {
+    $file = Join-Path (Get-StateDir $repoRoot) 'toolchain.txt'
+    if (-not (Test-Path $file)) { return $null }
+    return (Get-Content -Raw $file).Trim()
+}
+
+# stable을 따라가므로 툴체인이 바뀌면 새 clippy·rustfmt 규칙에 기존 코드가 걸릴 수 있다.
+# 마지막으로 fmt·clippy를 통과한 뒤 툴체인이 바뀌었으면 두 검사를 다시 돌린다. 문제없으면 $null, 실패하면 실패한 검사 결과.
+function Test-ToolchainBaseline([string] $repoRoot, [string] $logFile) {
+    if ((Get-RecordedToolchain $repoRoot) -eq (Get-ToolchainVersion $repoRoot)) { return $null }
+    $results = @(Invoke-BuildChecks $repoRoot $logFile @('fmt', 'clippy'))
+    $failed = $results | Where-Object { -not $_.Passed } | Select-Object -First 1
+    if (-not $failed) { Save-ToolchainVersion $repoRoot }
+    return $failed
+}
+
+function Save-ToolchainVersion([string] $repoRoot) {
+    Set-Content (Join-Path (Get-StateDir $repoRoot) 'toolchain.txt') (Get-ToolchainVersion $repoRoot)
+}
+
+# HEAD 대비 빌드 관련 변경(추적 파일 diff + 새 파일 내용)과 툴체인 버전의 지문. 빌드 변경이 없으면 $null.
 function Get-BuildFingerprint([string] $repoRoot) {
     $status = git -C $repoRoot -c core.quotepath=false status --porcelain -uall -- $script:BuildPaths 2>$null
     if (-not $status) { return $null }
     $diff = git -C $repoRoot diff HEAD -- $script:BuildPaths 2>$null | Out-String
     $untracked = git -C $repoRoot -c core.quotepath=false ls-files --others --exclude-standard -- $script:BuildPaths 2>$null
-    $parts = @($diff) + @($untracked | ForEach-Object { "$_ " + (Get-FileHash -LiteralPath (Join-Path $repoRoot $_) -Algorithm SHA256).Hash })
+    $parts = @(Get-ToolchainVersion $repoRoot) + @($diff) + @($untracked | ForEach-Object { "$_ " + (Get-FileHash -LiteralPath (Join-Path $repoRoot $_) -Algorithm SHA256).Hash })
     $bytes = [Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
 }
@@ -26,17 +56,19 @@ function Test-PassedFingerprint([string] $repoRoot, [string] $fingerprint) {
     return (Test-Path $file) -and ((Get-Content -Raw $file).Trim() -eq $fingerprint)
 }
 
+# 전체 검증을 통과했다는 것은 현재 툴체인의 fmt·clippy도 통과했다는 뜻이므로 툴체인 버전도 함께 기록한다.
 function Save-PassedFingerprint([string] $repoRoot, [string] $fingerprint) {
     Set-Content (Join-Path (Get-StateDir $repoRoot) 'last-pass.txt') $fingerprint
+    Save-ToolchainVersion $repoRoot
 }
 
-# fmt → clippy → test 순서로 돌리고 첫 실패에서 멈춘다. 전체 출력은 $logFile에 남긴다.
-function Invoke-BuildChecks([string] $repoRoot, [string] $logFile) {
+# fmt → clippy → test 순서로 돌리고 첫 실패에서 멈춘다($only로 일부만 고를 수 있다). 전체 출력은 $logFile에 남긴다.
+function Invoke-BuildChecks([string] $repoRoot, [string] $logFile, [string[]] $only = @('fmt', 'clippy', 'test')) {
     $checks = @(
         @{ Name = 'fmt'; Args = @('fmt', '--all', '--', '--check') },
         @{ Name = 'clippy'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') },
         @{ Name = 'test'; Args = @('test', '--workspace') }
-    )
+    ) | Where-Object { $_.Name -in $only }
     Set-Content $logFile "검증 시작: $(Get-Date -Format s)"
     $results = @()
     Push-Location $repoRoot
