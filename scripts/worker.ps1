@@ -52,6 +52,7 @@ function Invoke-WorkerTask {
 
         $preflightFailure = Test-WorkerPreflight $repoRoot "$stem.preflight.log"
         if (-not $preflightFailure) {
+            $unreadable = Get-SandboxUnreadableFiles $repoRoot
             $before = Save-Snapshot "$stem.snapshot"
             $run = Invoke-Codex $codex $codexArgs $taskFile "$stem.log" $timeout
             $changes = @(Get-WorkerChanges $before)
@@ -72,7 +73,7 @@ function Invoke-WorkerTask {
         exit 1
     }
 
-    Write-Report (Split-Path -Leaf $stem) $stem $run $accepted $rejected $checks
+    Write-Report (Split-Path -Leaf $stem) $stem $run $accepted $rejected $checks $unreadable
     $checksFailed = [bool]($checks | Where-Object { -not $_.Passed })
     $ok = (-not $run.TimedOut) -and ($run.ExitCode -eq 0) -and ($rejected.Count -eq 0) -and (-not $checksFailed)
     exit $(if ($ok) { 0 } else { 1 })
@@ -198,9 +199,13 @@ function Save-FingerprintIfPassed($checks) {
     if ($fingerprint) { Save-PassedFingerprint $repoRoot $fingerprint }
 }
 
-function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $rejected, $checks) {
+function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $rejected, $checks, $unreadable) {
     $codexState = if ($run.TimedOut) { '시간 초과로 중단' } elseif ($run.ExitCode -eq 0) { '완료' } else { "실패 (exit $($run.ExitCode))" }
     Write-Output "[worker] $taskName — Codex: $codexState"
+    if ($unreadable.Count) {
+        Write-Output "[권한] 워커가 읽을 수 없던 파일 $($unreadable.Count)개(권한 상속 꺼짐). 워커 결과가 이 파일을 반영하지 못했을 수 있다. 'icacls <파일> /reset'으로 고친다."
+        $unreadable | Select-Object -First 10 | ForEach-Object { Write-Output "  $_" }
+    }
     Write-Output "[범위] 받아들인 변경 $($accepted.Count)개"
     $accepted | ForEach-Object { Write-Output "  $($_.Kind) $($_.Path)" }
     if ($rejected.Count) {

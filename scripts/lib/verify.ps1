@@ -105,6 +105,20 @@ function Clear-WorkerLock([string] $repoRoot) {
     Remove-Item (Join-Path (Get-StateDir $repoRoot) 'worker.lock') -ErrorAction SilentlyContinue
 }
 
+# Codex 샌드박스 계정(CodexSandboxUsers)이 읽을 수 없는 파일 목록. 권한 상속이 꺼진 채 밖에서 복사해 온 파일에서 생긴다.
+# 저장소 루트에 샌드박스 권한 항목이 없으면(다른 샌드박스 방식) 검사하지 않는다.
+function Get-SandboxUnreadableFiles([string] $repoRoot) {
+    if (-not (Test-SandboxAccess $repoRoot)) { return @() }
+    $files = git -C $repoRoot -c core.quotepath=false ls-files --cached --others --exclude-standard 2>$null
+    return @($files | Where-Object { -not (Test-SandboxAccess (Join-Path $repoRoot $_)) })
+}
+
+function Test-SandboxAccess([string] $path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $true }
+    $rules = (Get-Acl -LiteralPath $path).Access
+    return [bool]($rules | Where-Object { $_.IdentityReference -match 'CodexSandboxUsers' })
+}
+
 # 워커 스크립트가 막 시작돼 아직 잠금을 걸기 전일 수 있으므로, 실행 중인 worker.ps1 프로세스도 확인한다.
 function Test-WorkerProcess {
     $workers = Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |

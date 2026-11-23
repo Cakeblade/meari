@@ -7,6 +7,10 @@
 ## 1. 현재 완료된 작업 요약
 프로젝트의 기획 배경([CONCEPT.md](./CONCEPT.md))을 바탕으로 **4대 핵심 모듈의 개념 설계(`overview.md`)**, **알고리즘 교체를 보장하는 고정 입출력 명세(`interface.md`)**, **데이터 규격([data-spec.md](./data-spec.md))**, **기술 스택([tech-stack.md](./tech-stack.md))** 문서화를 완료했으며, **6크레이트 설계 기준 Cargo Workspace 초기 스캐폴딩**(`meari-tray`는 M4에서 추가)과 `meari-core`의 전체 도메인 모델·트레이트·API DTO 정의까지 생성을 마쳤다.
 
+이후 M1 구현을 시작해 `meari-core`의 순수 정책 4종(경로 필터, 충돌 사본 이름, GC 판정기, 3-Way 동기화 판정기)을 계약 테스트 29개와 함께 완성했다(2026-11-24 기준 M1-0·M1-a·M1-b 완료).
+
+개발은 **리드(Claude)·워커(GPT, Codex CLI)·어드바이저(Claude 서브에이전트)** 구조로 진행한다. 리드는 단계를 계획하고 계약 테스트를 먼저 쓰며, 워커는 작업 명세 하나씩 구현하고, 어드바이저는 설계 분기점에서 검토한다. 규칙은 [CLAUDE.md](../CLAUDE.md)(리드)·[AGENTS.md](../AGENTS.md)(워커), 코드 기준은 [CODING_STANDARDS.md](./CODING_STANDARDS.md)·[RUST_GUIDELINES.md](./RUST_GUIDELINES.md), 이를 코드로 강제하는 하네스는 `scripts/`와 `.claude/settings.json`에 있다.
+
 ---
 
 ## 2. 확정된 핵심 설계 결정 (Why & What)
@@ -54,10 +58,15 @@
    * **M1 (진행 중):** `meari-core` 순수 정책(`DefaultSyncPlanner`, `DefaultConflictNamer`, `DefaultGcPlanner`, `DefaultPathFilter`)·`EnvelopeManifestCodec`·`InMemoryObjectStore`·`SqliteStateIndex` 구현 및 통합 테스트. 단계 계획과 결정 사항은 [plans/M1.md](./plans/M1.md).
      * [완료] M1-0 준비: `SyncPlan.base_removals` 계약 추가, 판정 규칙 R1~R10 명시([sync-policy/interface.md](./modules/sync-policy/interface.md) §2), `meari-core::builtin` 모듈 뼈대, 통합 테스트 환경
      * [완료] M1-a 경로 필터·충돌 사본 이름·GC 판정기 (`meari-core/tests/contract_*.rs` 계약 테스트 13개)
-     * M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크)
-     * M1-c 장부 코덱·메모리 저장소
+     * [완료] M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크) (계약 테스트 16개, 64개 상태 조합 전수 검사 포함)
+     * M1-c 장부 코덱·메모리 저장소 ← **다음 차례 (사용자 승인 대기)**
      * M1-d SQLite 로컬 인덱스
      * M1-e 두 기기 통합 시나리오
+   * **현재 위치와 보류 중인 결정 (2026-11-24)**
+     * M1-b 단계 보고까지 마쳤고, M1-c 시작 승인을 기다리는 중이다.
+     * 보류 결정: b-02에서 생긴 D3 보강 2건(Base가 폴더인 타입 변경이 R6으로 보호되면 양쪽 타입 충돌로 판정, 건너뛴 키의 하위도 건너뜀)을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2 R6 아래에도 넣을지. 지금은 [plans/M1.md](./plans/M1.md) D3에만 있다. 리드 추천은 반영(M2 엔진이 이 규칙에 기대므로).
+     * 이어서 할 때: 새 세션에서는 CLAUDE.md가 자동으로 읽힌다. [plans/M1.md](./plans/M1.md)의 M1-c 절(계약 테스트 목록, 결정 사항 D7·D9)부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 필요한 내용은 모두 plans/M1.md에 남겨 두었다.
+     * 다른 PC에서 워커를 쓰려면 Codex 데스크톱 앱(`gpt-6.1-sol`)이 필요하다. 워커 보고에 `[권한]` 경고가 뜨면 해당 파일을 `icacls <파일> /reset`으로 고친다.
    * **M2:** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인
    * **M3:** 백그라운드 실시간 감시 데몬(`notify` + 디바운싱 + 폴링 + 폭주 보류) 완성
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
