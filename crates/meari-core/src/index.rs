@@ -95,7 +95,7 @@ pub trait StateIndex: Send + Sync {
     /// Reverse hash lookup to detect existing local blobs or moves.
     fn contains_hash(&self, hash: &TaggedHash) -> Result<bool, IndexError>;
 
-    /// Atomically applies entry mutations and updates the vault's last synced remote ETag.
+    /// Atomically applies entry mutations and updates the vault's last synced remote `ETag`.
     fn apply_batch(
         &self,
         vault_id: &str,

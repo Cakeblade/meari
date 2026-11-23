@@ -25,7 +25,7 @@ impl TaggedHash {
         Self { algo, digest }
     }
 
-    /// Encodes as `[algo_tag (1B)][digest bytes...]` for compact SQLite BLOB storage.
+    /// Encodes as `[algo_tag (1B)][digest bytes...]` for compact `SQLite` BLOB storage.
     pub fn to_tagged_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + self.digest.len());
         out.push(self.algo);

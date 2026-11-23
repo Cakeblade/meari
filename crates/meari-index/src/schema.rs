@@ -1,4 +1,4 @@
-//! Initial SQLite DDL matching `docs/data-spec.md`.
+//! Initial `SQLite` DDL matching `docs/data-spec.md`.
 
 pub const INITIAL_SCHEMA_SQL: &str = r"
 PRAGMA journal_mode = WAL;

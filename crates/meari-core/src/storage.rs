@@ -72,7 +72,7 @@ pub enum WriteCondition {
     Unconditional,
     /// Create only if the object does not exist (`If-None-Match: *`).
     IfNotExists,
-    /// Replace only if the current remote ETag matches (`If-Match: <ETag>`).
+    /// Replace only if the current remote `ETag` matches (`If-Match: <ETag>`).
     IfMatch(ETag),
 }
 

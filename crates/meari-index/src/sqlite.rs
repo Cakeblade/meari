@@ -9,19 +9,19 @@ use rusqlite::Connection;
 
 use crate::schema::INITIAL_SCHEMA_SQL;
 
-/// Default local index backed by a single WAL-mode SQLite database.
+/// Default local index backed by a single WAL-mode `SQLite` database.
 pub struct SqliteStateIndex {
     conn: Mutex<Connection>,
 }
 
 impl SqliteStateIndex {
-    /// Opens (or creates) a SQLite state database at `path` and ensures schema initialization.
+    /// Opens (or creates) a `SQLite` state database at `path` and ensures schema initialization.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IndexError> {
         let conn = Connection::open(path).map_err(|e| IndexError::Backend(e.to_string()))?;
         Self::init(conn)
     }
 
-    /// Opens an in-memory SQLite state database for unit and integration tests.
+    /// Opens an in-memory `SQLite` state database for unit and integration tests.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn open_in_memory() -> Result<Self, IndexError> {
         let conn = Connection::open_in_memory().map_err(|e| IndexError::Backend(e.to_string()))?;
