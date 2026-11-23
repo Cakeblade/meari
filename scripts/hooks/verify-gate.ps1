@@ -7,7 +7,7 @@ $repoRoot = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { Spli
 $raw = [Console]::In.ReadToEnd()
 $hookInput = if ($raw.Trim()) { $raw | ConvertFrom-Json } else { $null }
 
-if (Test-WorkerRunning $repoRoot) { exit 0 }
+if ((Test-WorkerRunning $repoRoot) -or (Test-WorkerProcess)) { exit 0 }
 $fingerprint = Get-BuildFingerprint $repoRoot
 if (-not $fingerprint -or (Test-PassedFingerprint $repoRoot $fingerprint)) { exit 0 }
 

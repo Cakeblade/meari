@@ -53,7 +53,7 @@
 2. **MVP 구현 단계(마일스톤) 순차 진행**
    * **M1 (진행 중):** `meari-core` 순수 정책(`DefaultSyncPlanner`, `DefaultConflictNamer`, `DefaultGcPlanner`, `DefaultPathFilter`)·`EnvelopeManifestCodec`·`InMemoryObjectStore`·`SqliteStateIndex` 구현 및 통합 테스트. 단계 계획과 결정 사항은 [plans/M1.md](./plans/M1.md).
      * [완료] M1-0 준비: `SyncPlan.base_removals` 계약 추가, 판정 규칙 R1~R10 명시([sync-policy/interface.md](./modules/sync-policy/interface.md) §2), `meari-core::builtin` 모듈 뼈대, 통합 테스트 환경
-     * M1-a 경로 필터·충돌 사본 이름·GC 판정기
+     * [완료] M1-a 경로 필터·충돌 사본 이름·GC 판정기 (`meari-core/tests/contract_*.rs` 계약 테스트 13개)
      * M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크)
      * M1-c 장부 코덱·메모리 저장소
      * M1-d SQLite 로컬 인덱스

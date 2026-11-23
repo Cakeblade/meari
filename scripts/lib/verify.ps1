@@ -26,13 +26,14 @@ function Get-RecordedToolchain([string] $repoRoot) {
     return (Get-Content -Raw $file).Trim()
 }
 
-# stable을 따라가므로 툴체인이 바뀌면 새 clippy·rustfmt 규칙에 기존 코드가 걸릴 수 있다.
-# 마지막으로 fmt·clippy를 통과한 뒤 툴체인이 바뀌었으면 두 검사를 다시 돌린다. 문제없으면 $null, 실패하면 실패한 검사 결과.
-function Test-ToolchainBaseline([string] $repoRoot, [string] $logFile) {
-    if ((Get-RecordedToolchain $repoRoot) -eq (Get-ToolchainVersion $repoRoot)) { return $null }
-    $results = @(Invoke-BuildChecks $repoRoot $logFile @('fmt', 'clippy'))
+# 워커 시작 전 검사. 리드 쪽 문제(포맷이 안 된 계약 테스트, 툴체인 업데이트로 생긴 새 경고)가 워커 탓으로 보이지 않게 한다.
+# fmt는 빠르므로 매번, clippy는 마지막 통과 뒤 툴체인이 바뀌었을 때만 돌린다. 문제없으면 $null, 실패하면 실패한 검사 결과.
+function Test-WorkerPreflight([string] $repoRoot, [string] $logFile) {
+    $toolchainChanged = (Get-RecordedToolchain $repoRoot) -ne (Get-ToolchainVersion $repoRoot)
+    $only = if ($toolchainChanged) { @('fmt', 'clippy') } else { @('fmt') }
+    $results = @(Invoke-BuildChecks $repoRoot $logFile $only)
     $failed = $results | Where-Object { -not $_.Passed } | Select-Object -First 1
-    if (-not $failed) { Save-ToolchainVersion $repoRoot }
+    if (-not $failed -and $toolchainChanged) { Save-ToolchainVersion $repoRoot }
     return $failed
 }
 
@@ -102,6 +103,13 @@ function Set-WorkerLock([string] $repoRoot) {
 
 function Clear-WorkerLock([string] $repoRoot) {
     Remove-Item (Join-Path (Get-StateDir $repoRoot) 'worker.lock') -ErrorAction SilentlyContinue
+}
+
+# 워커 스크립트가 막 시작돼 아직 잠금을 걸기 전일 수 있으므로, 실행 중인 worker.ps1 프로세스도 확인한다.
+function Test-WorkerProcess {
+    $workers = Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'scripts[\\/]worker\.ps1' }
+    return [bool]$workers
 }
 
 function Test-WorkerRunning([string] $repoRoot) {

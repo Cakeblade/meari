@@ -38,20 +38,20 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $ProtectedGlobs = @('docs/**', 'AGENTS.md', 'CLAUDE.md', '.claude/**', 'scripts/**', '.gitignore', 'Cargo.toml', 'rust-toolchain.toml')
 
 function Invoke-WorkerTask {
-    $taskFile = (Resolve-Path $Task).Path
-    $stem = Join-Path (Split-Path $taskFile) ([IO.Path]::GetFileNameWithoutExtension($taskFile))
-    $spec = Read-TaskSpec $taskFile
-    $timeout = if ($spec.TimeoutMin) { $spec.TimeoutMin } else { $TimeoutMin }
-    $codex = Resolve-CodexPath
-    $codexArgs = Get-CodexArgs "$stem.result.md"
-
-    Remove-Item "$stem.result.md" -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force "$stem.rejected" -ErrorAction SilentlyContinue
+    # 턴 종료 검사가 워커 실행 중임을 바로 알 수 있게 잠금을 가장 먼저 건다.
     Set-WorkerLock $repoRoot
     try {
-        # 툴체인이 바뀌어 기준선부터 깨져 있으면, 그 실패가 워커 탓으로 보이지 않게 Codex를 돌리지 않는다.
-        $baselineFailure = Test-ToolchainBaseline $repoRoot "$stem.baseline.log"
-        if (-not $baselineFailure) {
+        $taskFile = (Resolve-Path $Task).Path
+        $stem = Join-Path (Split-Path $taskFile) ([IO.Path]::GetFileNameWithoutExtension($taskFile))
+        $spec = Read-TaskSpec $taskFile
+        $timeout = if ($spec.TimeoutMin) { $spec.TimeoutMin } else { $TimeoutMin }
+        $codex = Resolve-CodexPath
+        $codexArgs = Get-CodexArgs "$stem.result.md"
+        Remove-Item "$stem.result.md" -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force "$stem.rejected" -ErrorAction SilentlyContinue
+
+        $preflightFailure = Test-WorkerPreflight $repoRoot "$stem.preflight.log"
+        if (-not $preflightFailure) {
             $before = Save-Snapshot "$stem.snapshot"
             $run = Invoke-Codex $codex $codexArgs $taskFile "$stem.log" $timeout
             $changes = @(Get-WorkerChanges $before)
@@ -65,10 +65,10 @@ function Invoke-WorkerTask {
         Clear-WorkerLock $repoRoot
     }
 
-    if ($baselineFailure) {
+    if ($preflightFailure) {
         Write-Output "[worker] $(Split-Path -Leaf $stem) — 시작 전 검사 실패, Codex를 실행하지 않음"
-        Write-Output "[기준선] 작업 트리가 현재 툴체인($(Get-ToolchainVersion $repoRoot))의 cargo $($baselineFailure.Name)를 통과하지 못한다. 마지막 확인 버전: $(Get-RecordedToolchain $repoRoot). 리드가 먼저 고친 뒤 다시 실행하라. (전체 출력: $stem.baseline.log)"
-        Write-Output $baselineFailure.Tail
+        Write-Output "[시작 전 검사] 작업 트리가 cargo $($preflightFailure.Name)를 통과하지 못한다(툴체인 $(Get-ToolchainVersion $repoRoot), 마지막 확인 $(Get-RecordedToolchain $repoRoot)). 리드가 먼저 고친 뒤 다시 실행하라. (전체 출력: $stem.preflight.log)"
+        Write-Output $preflightFailure.Tail
         exit 1
     }
 
