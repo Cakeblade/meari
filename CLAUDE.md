@@ -26,17 +26,13 @@
 
 ### 2. 단계 진행 — 리드 자율
 작업마다:
-1. 작업 명세를 `.work/tasks/<단계>-<번호>.md`로 쓴다(아래 템플릿). 워커는 이 대화를 모르므로 명세만으로 일할 수 있어야 한다. AGENTS.md는 Codex가 자동으로 읽으므로 명세에 넣지 않아도 된다.
+1. 작업 명세를 `.work/tasks/<단계>-<번호>.md`로 쓴다(아래 템플릿). 맨 위 front matter의 `allow`에 워커가 고쳐도 되는 경로를 정확히 적는다. 워커는 이 대화를 모르므로 명세만으로 일할 수 있어야 한다. AGENTS.md는 Codex가 자동으로 읽으므로 명세에 넣지 않아도 된다.
 2. 처음 쓰는 의존성이 있으면 먼저 `cargo fetch`를 돌린다. 워커 샌드박스는 네트워크가 막혀 있을 수 있다.
-3. 워커를 백그라운드로 실행하고 완료 알림을 기다린다. 어려운 작업은 `-Effort high`.
+3. 워커를 백그라운드로 실행하고 완료 알림을 기다린다. 어려운 작업은 `-Effort high`. 종료 코드 0은 Codex 완료, 범위 위반 없음, 검증 통과를 모두 뜻한다.
    ```
    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/worker.ps1 -Task .work/tasks/M1-a-01.md
    ```
-4. 워커 보고를 그대로 믿지 말고 직접 검증한다.
-   - `cargo fmt --all -- --check`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`
-   - 변경 내용을 읽고 interface.md 계약, CODING_STANDARDS, 명세 범위를 지켰는지 확인
+4. 스크립트 출력의 `[범위]`와 `[검증]`이 객관적 결과이고, 워커 보고는 참고만 한다. 그다음 변경 내용(`git diff`, 새 파일)을 직접 읽고 interface.md 계약, CODING_STANDARDS, 명세 의도를 지켰는지, 테스트가 계약을 실제로 검증하는지 확인한다.
 5. 불합격이면 무엇이 틀렸는지 적은 후속 명세(`-02`, `-03`)로 다시 맡긴다. 같은 작업이 두 번 실패하면 어드바이저에게 묻고, 그래도 안 풀리면 사용자에게 올린다.
 
 ### 3. 단계 종료 — 사용자와 대화
@@ -55,6 +51,14 @@
 - 새 외부 의존성이 필요할 때
 - 단계 범위나 완료 기준을 바꿔야 할 때
 
+## 하네스 (코드가 강제하는 규칙)
+- **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로(`docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 루트 `Cargo.toml`, `rust-toolchain.toml`)의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다.
+- **워커 실행 중 편집 금지:** 워커가 도는 동안 리드는 `.work/` 밖의 저장소 파일을 고치지 않는다. 고친 파일이 워커 변경으로 오인돼 되돌려질 수 있다. Edit·Write는 훅이 막는다(셸 명령으로 고치는 것도 하지 않는다).
+- **계약 보호:** `allow`에 `crates/meari-core/src/*.rs`(공개 trait·DTO)나 계약 테스트를 넣으려면 먼저 사용자 승인을 받는다. 리드가 먼저 쓴 계약 테스트는 `deny`에 넣어 워커가 못 고치게 한다.
+- **턴 종료 검사:** 빌드 경로(`crates/`, `Cargo.toml`, `Cargo.lock`)에 검증되지 않은 변경이 있으면 Stop 훅이 fmt·clippy·test를 돌리고, 실패하면 턴 종료를 막는다. 막히면 고치거나, 고칠 수 없으면 실패를 그대로 보고한다.
+- **확인 요청:** `docs/modules/**`, `docs/data-spec.md`, `crates/meari-core/src/*.rs` 편집과 `git commit`·`git push`는 사용자에게 확인 창이 뜬다.
+- **자문 기록:** 어드바이저 질문과 답변은 `.work/advisor/<날짜>.md`에 자동으로 쌓인다. 단계 보고에서 근거로 인용한다.
+
 ## 어드바이저 호출 시점
 Fable은 Opus보다 비싸다(API 단가 약 2배). 다음 경우에만 부른다.
 - 단계 계획을 사용자에게 보여주기 직전
@@ -66,14 +70,17 @@ Fable은 Opus보다 비싸다(API 단가 약 2배). 다음 경우에만 부른�
 ## 작업 명세 템플릿
 
 ~~~markdown
+---
+allow:
+  - <워커가 고쳐도 되는 경로 글롭. 예: crates/meari-core/src/policy/**>
+deny:
+  - <allow 안에서도 막을 경로. 예: crates/meari-core/tests/contract_*.rs>
+timeout_min: 30
+---
 # <단계>-<번호>: <제목>
 
 ## 목표
 <한두 문장>
-
-## 범위
-- 수정 가능: <파일·모듈>
-- 수정 금지: 그 외 전부 (특히 meari-core 공개 trait, docs/)
 
 ## 읽을 것
 - <interface.md 섹션, 관련 소스 경로>

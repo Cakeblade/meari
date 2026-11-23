@@ -11,7 +11,7 @@
 - 계약을 구현하는 작업이면 해당 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md)
 
 ## 경계
-- 명세의 "수정 가능" 범위 밖 파일은 고치지 않는다. 고쳐야 할 것 같으면 보고의 "리드가 판단할 것"에 적는다.
+- 명세 맨 위 front matter의 `allow` 밖이거나 `deny`에 걸리는 파일은 고치지 않는다. 고쳐야 할 것 같으면 보고의 "리드가 판단할 것"에 적는다. 범위 밖 변경은 실행이 끝난 뒤 자동으로 되돌려진다.
 - `meari-core`의 공개 trait·DTO 시그니처와 `docs/` 아래 문서는 바꾸지 않는다. 명세가 명시적으로 허용한 경우만 예외다.
 - 새 외부 의존성을 추가하지 않는다. 루트 `Cargo.toml`의 `[workspace.dependencies]`에 있는 것만 쓴다.
 - git commit·push·branch·stash 같은 저장소 조작을 하지 않는다.
@@ -23,7 +23,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-명세가 검증 범위를 따로 지정하면 그에 따른다. 실패한 채로 끝낼 때는 실패 내용을 그대로 보고한다.
+명세가 검증 범위를 따로 지정하면 그에 따른다. 실패한 채로 끝낼 때는 실패 내용을 그대로 보고한다. 실행이 끝나면 같은 검증이 다시 돌므로, 보고에는 실제 결과만 적는다.
 
 ## 최종 보고 형식
 리드는 마지막 메시지만 읽는다. 마지막 메시지는 아래 형식으로 쓴다.
