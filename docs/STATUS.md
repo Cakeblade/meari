@@ -1,0 +1,57 @@
+# 프로젝트 진행 현황 및 인수인계 (STATUS.md)
+
+이 문서는 다른 PC나 새로운 작업 세션에서 곧바로 이어서 개발할 수 있도록 지금까지 확정된 의사결정 사항과 다음 작업 순서를 요약한 문서다.
+
+---
+
+## 1. 현재 완료된 작업 요약
+프로젝트의 기획 배경([CONCEPT.md](./CONCEPT.md))을 바탕으로 **4대 핵심 모듈의 개념 설계(`overview.md`)**, **알고리즘 교체를 보장하는 고정 입출력 명세(`interface.md`)**, **데이터 규격([data-spec.md](./data-spec.md))**, **기술 스택([tech-stack.md](./tech-stack.md))** 문서화를 완료했으며, **6크레이트 설계 기준 Cargo Workspace 초기 스캐폴딩**(`meari-tray`는 M4에서 추가)과 `meari-core`의 전체 도메인 모델·트레이트·API DTO 정의까지 생성을 마쳤다.
+
+---
+
+## 2. 확정된 핵심 설계 결정 (Why & What)
+
+### ① 무서버 백엔드 및 스토리지 선정: Cloudflare R2 단독
+* **결정:** 별도의 중계 서버나 외부 RDB(Lambda+RDS, 서버리스 DB 등)를 두지 않고, 순수 오브젝트 스토리지 하나와 로컬 임베디드 인덱스만으로 비동기·동시 동기화를 모두 처리한다.
+* **동시성 해결:** 상시 켜둘 기기 없이 버킷 내 `vaults/<id>/manifest` 파일이 최신 공용 장부 역할을 하며, 여러 기기가 동시에 켜져 있을 때는 가벼운 `HEAD (ETag)` 폴링과 `PutObject`의 **`If-Match` 조건부 쓰기(낙관적 락)** + *"블롭 선행 업로드 → 장부 최후 1회 갱신"* 규칙으로 경합과 불완전 전송을 막는다.
+* **벤더 선정:** Egress(다운로드 트래픽) 요금 평생 0원, 넉넉한 월 무료 요청(쓰기 100만/읽기 1,000만 건), `PutObject`의 원자적 `If-Match` 지원을 모두 갖춘 **Cloudflare R2**를 주력 타겟으로 확정했다(표준 S3 인터페이스로 구현해 AWS S3, Tigris, 개인 MinIO와도 호환 유지 / `If-Match` 미지원인 Backblaze B2·Garage 및 조기 삭제 위약금이 있는 Wasabi는 배제).
+
+### ② 볼트 모델 및 동기화·삭제 정책
+* **위치 독립 다중 볼트:** 원격 장부에는 볼트 루트 기준 상대 경로만 기록하므로 Windows와 Linux에서 드라이브·폴더 구조·이름이 완전히 달라도 자유롭게 1:1 매핑된다(단, 동일 기기 내 두 볼트의 로컬 절대 경로가 부모-자식 포함 관계인 것만 차단).
+* **작업 폴더 무오염:** 로컬 상태 DB나 설정은 볼트 내부에 숨김 폴더로 만들지 않고 OS 앱 데이터 경로에서 통합 관리한다.
+* **3-Way 판정 및 충돌 분리:** `(size, mtime)` 변경 파일만 해싱한 뒤 `(Base, Local, Remote)` 3-Way 비교를 수행하며, 동시 수정 충돌 시 덮어쓰지 않고 기기명을 붙인 사본(`파일명 (기기명).확장자`)으로 분리 보존한다.
+* **원격 논리적 휴지통 + GC:** 로컬 삭제 시 디스크에서는 즉시 지우되, 원격 버킷에서는 블롭 복사 없이 장부 내 휴지통(Trash) 목록으로만 전환한다. 보관 기한 만료 시 정리하며, 휴지통 용량·개수가 임계치를 넘기면 사용자 알림 승인 후 미참조 고아 블롭만 `DELETE`한다.
+
+### ③ 데몬 동작 및 무설정 내장 필터
+* **자원 절약 루프:** 시작 시 1회 Catch-up 스캔 후 평상시에는 OS 커널 파일 이벤트(`notify`)만 구독하며 대기하고, 변경 발생 시 1~2초 모아치기(Debounce)로 묶음 처리한다.
+* **내장 필터 & 안전 브레이크:** 별도 `.ignore` 파일 작성 강제 없이 오피스/OS 임시·잠금 파일(`~$*`, `*.part`, `Thumbs.db` 등)과 OS 종속 개발 부산물(`node_modules`, `__pycache__`, 내부에 `pyvenv.cfg`나 `CACHEDIR.TAG` 표식이 있는 폴더)을 기본 제외한다. 단일 배치에서 비정상적인 대량 생성·삭제가 감지되면 전송을 보류(Hold)하고 사용자 결재를 기다린다.
+
+### ④ 프론트엔드 및 바이너리 분리 구조
+* **바이너리 이원화:** 헤드리스 Linux 서버 호환을 위해 그래픽 의존성이 없는 본체 **`meari`(데몬 + 로컬 웹 서버 + CLI 통합)** 와 데스크톱 전용 **`meari-tray`(시스템 트레이 + OS 토스트 알림)** 두 실행 파일로 분리한다.
+* **No-Node 온디맨드 웹 대시보드:** 상주 GUI/웹뷰를 배제해 평소 추가 RAM을 0MB로 유지한다. Node.js 생태계 없이 순수 Rust(`axum` + `askama` 템플릿 + `HTMX`)로 구현하며, 브라우저로 열었을 때 **사라지지 않는 이슈 보관함(Inbox)** 과 **고전 FTP(`Index of /...`) 감성의 파일·휴지통 탐색기**를 제공한다.
+
+### ⑤ 고속 탐색 구조 및 입출력 계약 기반 알고리즘 교체성
+* **Random Search & Listing 동시 최적화:** 모든 경로를 `(vault_id, parent_dir, name)`으로 분리해 클러스터형 B-Tree(기본 SQLite `WITHOUT ROWID`) 및 정렬된 장부 배열에 저장함으로써, 단건 조회(`O(log N)`)와 하위 손자 스캔 없는 직속 폴더 리스팅(`O(log N + k)`)을 동시에 달성한다.
+* **교체 가능한 알고리즘 경계:** 해시는 `알고리즘 태그 + 다이제스트`, 장부는 `7바이트 봉투 헤더(Magic + Ver + Codec + Comp)`로 자기 기술형 포맷을 갖추고, 아래 6개 핵심 부품의 입출력을 Rust `trait`으로 고정했다:
+  * `SyncPlanner` / `ConflictNamer` / `GcPlanner` ([sync-policy/interface.md](./modules/sync-policy/interface.md))
+  * `ObjectStore` / `ManifestCodec` ([storage/interface.md](./modules/storage/interface.md))
+  * `StateIndex` / `ContentHasher` / `PathFilter` ([daemon/interface.md](./modules/daemon/interface.md))
+  * `127.0.0.1` 로컬 HTTP 제어 API ([frontend/interface.md](./modules/frontend/interface.md))
+
+---
+
+## 3. 다음 이어서 진행할 작업 (Next Steps)
+
+1. **[완료] Cargo Workspace 크레이트 구조 확정 및 스캐폴딩 생성**
+   * 확정 구조 (6크레이트 설계, `meari-tray`는 M4에서 추가):
+     * `crates/meari-core`: 도메인 모델·고정 트레이트 계약·HTTP API DTO
+     * `crates/meari-storage`: `ObjectStore`(S3/R2, 인메모리)·`ManifestCodec`(7B 봉투 헤더)
+     * `crates/meari-index`: SQLite(`WITHOUT ROWID`) 기반 `StateIndex`
+     * `crates/meari-engine`: `Blake3Hasher`, `SyncEngine`, 감시 런타임
+     * `crates/meari`: 헤드리스 본체 바이너리(데몬·웹·CLI)
+     * *(M4 예정)* `crates/meari-tray`: 데스크톱 전용 시스템 트레이·토스트 바이너리
+2. **MVP 구현 단계(마일스톤) 순차 진행**
+   * **M1 (다음 단계):** `meari-core` 순수 정책(`DefaultSyncPlanner`, `DefaultConflictNamer`, `DefaultGcPlanner`, `DefaultPathFilter`)·`EnvelopeManifestCodec`·`InMemoryObjectStore`·`SqliteStateIndex` 구현 및 통합 테스트
+   * **M2:** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인
+   * **M3:** 백그라운드 실시간 감시 데몬(`notify` + 디바운싱 + 폴링 + 폭주 보류) 완성
+   * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결

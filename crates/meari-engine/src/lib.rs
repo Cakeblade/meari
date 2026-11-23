@@ -1,0 +1,4 @@
+//! Synchronization engine, streaming BLAKE3 hasher, and daemon runtime orchestration.
+
+pub mod hasher;
+pub mod sync;

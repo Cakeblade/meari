@@ -1,0 +1,17 @@
+[package]
+name = "meari-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-utils = []
+
+[lints]
+workspace = true
+
+[dependencies]
+meari-core.workspace = true
+rusqlite.workspace = true

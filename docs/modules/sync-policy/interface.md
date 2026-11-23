@@ -1,0 +1,121 @@
+# 볼트 모델 및 동기화 정책 인터페이스 (sync-policy/interface.md)
+
+> **연관 문서:** 정책의 배경과 판단 원칙은 [개요 문서 (overview.md)](./overview.md)를, 공통 원시 타입(`TaggedHash` 등)은 [데이터 규격 (../../data-spec.md)](../../data-spec.md)을 참고한다.
+
+## 1. 설계 목적
+이 모듈의 인터페이스는 디스크나 네트워크에 일절 접근하지 않는 **순수 입출력 함수(Pure Function / Stateless Trait)**로만 구성한다.
+
+입력으로 현재 상태 스냅샷을 넣고 출력으로 행동 계획표(`SyncPlan`, `GcPlan`)만 돌려받도록 입출력을 고정함으로써, 내부의 3-Way 판정 알고리즘, 폭주 감지 공식, 충돌 파일 명명 규칙을 언제든 독립적으로 수정·교체하고 시뮬레이션 테스트할 수 있게 한다.
+
+---
+
+## 2. 3-Way 동기화 판정기 (`SyncPlanner`)
+
+로컬 상태(`Local`), 마지막 합의 상태(`Base`), 원격 최신 장부(`Remote`) 세 가지를 대조하여 실행할 작업 목록과 보류 여부를 산출한다.
+
+### 고정 입력 (`SyncPlanInput`)
+```rust
+pub struct SyncPlanInput<'a> {
+    pub vault_id: &'a str,
+    pub device_name: &'a str,
+    pub local_entries: &'a [NodeSnapshot],   // 현재 로컬 스캔·감시 결과
+    pub base_entries: &'a [NodeSnapshot],    // 마지막 동기화 완료 기준 상태
+    pub remote_entries: &'a [NodeSnapshot],  // 원격 manifest의 활성 목록
+    pub safety_limits: SafetyThresholds,     // 폭주·대량 삭제 보류 기준치
+}
+
+pub struct NodeSnapshot {
+    pub parent_dir: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub content_hash: Option<TaggedHash>,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+pub struct SafetyThresholds {
+    pub max_batch_create_count: usize,
+    pub max_batch_upload_bytes: u64,
+    pub max_batch_delete_count: usize,
+}
+```
+
+### 고정 출력 (`SyncPlanOutput`)
+```rust
+pub enum SyncPlanOutput {
+    /// 안전 기준치를 통과하여 즉시 실행 가능한 계획
+    Ready(SyncPlan),
+    /// 대량 생성·삭제 등이 감지되어 사용자 승인이 필요한 보류 상태
+    Hold {
+        reason: HoldReason,
+        summary_path: String,
+        affected_count: usize,
+        affected_bytes: u64,
+        pending_plan: SyncPlan,
+    },
+}
+
+pub struct SyncPlan {
+    pub uploads: Vec<UploadOp>,           // 로컬 -> 원격 블롭 업로드 및 장부 등재
+    pub downloads: Vec<DownloadOp>,       // 원격 -> 로컬 블롭 다운로드 및 교체
+    pub local_deletes: Vec<EntryKey>,     // 원격 삭제 전파에 따른 로컬 즉시 삭제
+    pub remote_trash_moves: Vec<TrashOp>, // 로컬 삭제 전파에 따른 원격 휴지통 전환
+    pub conflicts: Vec<ConflictOp>,       // 양쪽 상이 수정에 따른 기기명 사본 분리
+    pub base_only_updates: Vec<NodeSnapshot>, // 양쪽 결과가 같아 전송 없이 기준점만 갱신
+}
+```
+
+### 인터페이스 계약 및 불변식
+```rust
+pub trait SyncPlanner: Send + Sync {
+    fn plan(&self, input: SyncPlanInput<'_>) -> SyncPlanOutput;
+}
+```
+1. **결정론적 순수성:** 동일한 `SyncPlanInput`에 대해 항상 동일한 `SyncPlanOutput`을 반환해야 하며 외부 I/O를 수행하지 않는다.
+2. **비파괴 보장:** `Local != Base`이고 `Remote != Base`이며 두 해시가 다를 경우(한쪽 삭제·한쪽 수정 포함), 어느 한쪽의 해시도 유실되지 않고 `downloads`·`uploads`·`conflicts` 조합으로 양쪽 내용물이 모두 보존되어야 한다.
+
+---
+
+## 3. 충돌 파일 명명기 (`ConflictNamer`)
+
+충돌 분리 시 로컬 수정본에 부여할 새 파일명을 생성한다.
+
+```rust
+pub struct ConflictNameInput<'a> {
+    pub original_name: &'a str,      // 예: "report.final.docx"
+    pub device_name: &'a str,        // 예: "win-desktop"
+    pub sibling_names: &'a [String], // 같은 폴더 내 이미 존재하는 파일명 목록 (중복 회피용)
+}
+
+pub trait ConflictNamer: Send + Sync {
+    /// 출력 예: "report.final (win-desktop).docx" (이미 존재 시 번호 부여)
+    fn resolve_name(&self, input: ConflictNameInput<'_>) -> String;
+}
+```
+
+---
+
+## 4. 휴지통 및 가비지 컬렉션 판정기 (`GcPlanner`)
+
+버킷 내 모든 볼트의 장부를 받아 삭제 가능한 고아 블롭과 휴지통 경고 여부를 계산한다.
+
+```rust
+pub struct GcPlanInput<'a> {
+    pub all_vault_manifests: &'a [VaultManifestView],
+    pub now_ms: i64,
+    pub retention_ms: i64,
+    pub trash_warn_bytes: u64,
+    pub trash_warn_count: usize,
+}
+
+pub struct GcPlanOutput {
+    pub expired_orphan_blobs: Vec<TaggedHash>, // 어디에서도 참조되지 않아 즉시 DELETE 가능한 블롭
+    pub pruned_trash_entries_per_vault: Vec<(String, Vec<TrashEntry>)>, // 만료 항목을 걷어낸 새 휴지통 목록
+    pub threshold_warning: Option<TrashWarning>, // 용량·개수 초과 시 알림 발송 정보
+}
+
+pub trait GcPlanner: Send + Sync {
+    fn plan_gc(&self, input: GcPlanInput<'_>) -> GcPlanOutput;
+}
+```
+* **참조 안전성 불변식:** 어느 볼트의 활성 목록(`entries`)이나 미만료 휴지통(`trash`) 중 단 한 곳이라도 참조 중인 `TaggedHash`는 절대 `expired_orphan_blobs`에 포함되어서는 안 된다.

@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target
+.cargo/config.toml
+.cargo
+
+# Local runtime state / SQLite artifacts
+*.db
+*.db-wal
+*.db-shm
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+# Lead/worker task handoff (ephemeral)
+/.work/
