@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 . (Join-Path $repoRoot 'scripts/lib/verify.ps1')
 
-$raw = [Console]::In.ReadToEnd()
+$raw = Read-StdinUtf8
 if (-not $raw.Trim()) { exit 0 }
 $filePath = ($raw | ConvertFrom-Json).tool_input.file_path
 if (-not $filePath -or -not (Test-WorkerRunning $repoRoot)) { exit 0 }

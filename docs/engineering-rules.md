@@ -212,6 +212,10 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 # 계약이 정한 이름·문서 형식과 겹치는 pedantic 항목만 끈다
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
@@ -219,9 +223,15 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 ```
 ```toml
-# clippy.toml — 테스트 함수와 #[cfg(test)] 안에서는 unwrap·expect 허용
-allow-unwrap-in-tests = true
+# clippy.toml — 테스트 예외, 도메인 고유명사, 기본 Mutex 강제
 allow-expect-in-tests = true
+allow-unwrap-in-tests = false
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+doc-valid-idents = ["SQLite", "MinIO", "Cloudflare", "HTMX", ".."]
+disallowed-types = [
+    { path = "tokio::sync::Mutex", reason = "prefer std::sync::Mutex unless the guard must be held across .await (engineering-rules §5)" },
+]
 ```
 * `todo`·`unimplemented` 금지 린트는 M1-d가 끝나 구현 자리표시(`todo!()`)가 모두 사라진 뒤 추가한다.
 * 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 근본 원인을 고친다. 정말 불가피하면 가장 좁은 범위에 `#[expect(lint, reason = "...")]`로 이유를 남긴다(`#[expect]`는 경고가 사라지면 알려 준다). `unsafe`는 워크스페이스에서 `forbid`다.

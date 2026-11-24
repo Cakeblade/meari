@@ -1,4 +1,17 @@
-# Allow unwrap/expect inside test functions and #[cfg(test)] code only.
+# Tests may use .expect("reason"), panic!, and dbg!, while .unwrap() stays banned
+# so failed assertions always carry context (engineering-rules §4).
 # Lint levels live in the workspace Cargo.toml ([workspace.lints.clippy]).
-allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-unwrap-in-tests = false
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+
+# Keep built-in valid doc identifiers ("..") and add Meari stack proper nouns
+# so clippy::doc_markdown does not force backticks on prose names.
+doc-valid-idents = ["SQLite", "MinIO", "Cloudflare", "HTMX", ".."]
+
+# Enforce std::sync::Mutex by default (engineering-rules §5).
+# If a guard genuinely must cross .await, override locally with #[expect(clippy::disallowed_types, reason = "...")].
+disallowed-types = [
+    { path = "tokio::sync::Mutex", reason = "prefer std::sync::Mutex unless the guard must be held across .await (engineering-rules §5)" },
+]

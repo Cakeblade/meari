@@ -201,6 +201,7 @@ fn plan_output(
     })
 }
 
+#[expect(clippy::panic, reason = "test helper fails on unexpected Hold")]
 fn plan(base: &[NodeSnapshot], local: &[NodeSnapshot], remote: &[NodeSnapshot]) -> SyncPlan {
     match plan_output(base, local, remote, limits(UNLIMITED, u64::MAX, UNLIMITED)) {
         SyncPlanOutput::Ready(plan) => plan,

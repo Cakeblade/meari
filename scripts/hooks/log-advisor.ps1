@@ -2,17 +2,8 @@
 param([Parameter(Mandatory)] [ValidateSet('question', 'answer')] [string] $Event)
 
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $repoRoot = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
-
-function Read-StdinUtf8 {
-    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-    try {
-        return $reader.ReadToEnd()
-    } finally {
-        $reader.Dispose()
-    }
-}
+. (Join-Path $repoRoot 'scripts/lib/verify.ps1')
 
 function Write-AdvisorLog {
     $raw = Read-StdinUtf8

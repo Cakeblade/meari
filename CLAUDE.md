@@ -55,7 +55,7 @@
 - **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로(`docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 루트 `Cargo.toml`, `clippy.toml`, `rust-toolchain.toml`)의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다.
 - **워커 실행 중 편집 금지:** 워커가 도는 동안 리드는 `.work/` 밖의 저장소 파일을 고치지 않는다. 고친 파일이 워커 변경으로 오인돼 되돌려질 수 있다. Edit·Write는 훅이 막는다(셸 명령으로 고치는 것도 하지 않는다).
 - **계약 보호:** `allow`에 `crates/meari-core/src/*.rs`(공개 trait·DTO)나 계약 테스트를 넣으려면 먼저 사용자 승인을 받는다. 리드가 먼저 쓴 계약 테스트는 `deny`에 넣어 워커가 못 고치게 한다.
-- **턴 종료 검사:** 빌드 경로(`crates/`, `Cargo.toml`, `Cargo.lock`)에 검증되지 않은 변경이 있으면 Stop 훅이 fmt·clippy·test를 돌리고, 실패하면 턴 종료를 막는다. 막히면 고치거나, 고칠 수 없으면 실패를 그대로 보고한다.
+- **턴 종료 검사:** 빌드 경로(`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rust-toolchain.toml`)에 검증되지 않은 변경이 있으면 Stop 훅이 fmt·clippy·test를 돌리고, 실패하면 턴 종료를 막는다. 막히면 고치거나, 고칠 수 없으면 실패를 그대로 보고한다.
 - **워커 시작 전 검사:** 워커 스크립트는 Codex를 돌리기 전에 fmt를 매번 확인하고, 툴체인이 바뀌었으면 clippy도 확인한다. 실패하면 실행하지 않는다. 리드는 계약 테스트를 쓴 뒤 `cargo fmt --all`로 정리하고 워커를 띄운다.
 - **툴체인 변경 감지:** `rust-toolchain.toml`은 최신 stable을 따른다(업데이트는 사용자가 원할 때 `rustup update`로). 마지막으로 검증을 통과한 버전과 툴체인이 다르면 세션 시작 때 알림이 온다. 새 경고는 리드가 고치고 별도 커밋으로 남긴다.
 - **확인 요청:** `docs/modules/**`, `docs/data-spec.md`, `crates/meari-core/src/*.rs` 편집과 `git commit`·`git push`는 사용자에게 확인 창이 뜬다.

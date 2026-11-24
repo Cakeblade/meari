@@ -1,0 +1,217 @@
+//! Contract tests for `EnvelopeManifestCodec`
+//! (docs/modules/storage/interface.md §3, docs/plans/M1.md D7).
+
+use meari_core::model::{ManifestEntry, TaggedHash, TrashEntry, VaultManifest};
+use meari_core::storage::{
+    CodecError, CompressorId, MANIFEST_MAGIC, MANIFEST_SCHEMA_V1, ManifestCodec, SerializerId,
+};
+use meari_storage::codec::EnvelopeManifestCodec;
+
+/// Serializer/compressor combinations implemented in M1 (D7).
+const SUPPORTED: [(SerializerId, CompressorId); 4] = [
+    (SerializerId::Postcard, CompressorId::None),
+    (SerializerId::Postcard, CompressorId::Zstd),
+    (SerializerId::Json, CompressorId::None),
+    (SerializerId::Json, CompressorId::Zstd),
+];
+
+fn codec(serializer: SerializerId, compressor: CompressorId) -> EnvelopeManifestCodec {
+    EnvelopeManifestCodec {
+        serializer,
+        compressor,
+    }
+}
+
+fn hash(byte: u8) -> TaggedHash {
+    TaggedHash::new(1, vec![byte; 32])
+}
+
+fn entry(parent_dir: &str, name: &str, blob: Option<u8>) -> ManifestEntry {
+    ManifestEntry {
+        parent_dir: parent_dir.to_owned(),
+        name: name.to_owned(),
+        is_dir: blob.is_none(),
+        blob_hash: blob.map(hash),
+        size: blob.map_or(0, |byte| 1_000 + u64::from(byte)),
+        mtime_ns: 1_700_000_000_000_000_000,
+    }
+}
+
+/// A manifest whose entries are already in `(parent_dir, name)` order, with a folder,
+/// a non-ASCII name, and trash.
+fn sample_manifest() -> VaultManifest {
+    VaultManifest {
+        updated_at_ms: 1_700_000_000_000,
+        writer_device: "win-desktop".to_owned(),
+        entries: vec![
+            entry("", "2026", None),
+            entry("", "readme.md", Some(1)),
+            // Byte order: ASCII "figures" sorts before the UTF-8 bytes of a Hangul name.
+            entry("2026", "figures", None),
+            entry("2026", "논문초안.docx", Some(2)),
+        ],
+        trash: vec![
+            TrashEntry {
+                original_parent: "2026".to_owned(),
+                original_name: "old.pdf".to_owned(),
+                blob_hash: hash(3),
+                size: 2_048,
+                deleted_at_ms: 1_699_000_000_000,
+            },
+            TrashEntry {
+                original_parent: String::new(),
+                original_name: "draft.txt".to_owned(),
+                blob_hash: hash(4),
+                size: 12,
+                deleted_at_ms: 1_699_500_000_000,
+            },
+        ],
+    }
+}
+
+fn header(serializer: SerializerId, compressor: CompressorId) -> Vec<u8> {
+    let mut bytes = MANIFEST_MAGIC.to_vec();
+    bytes.extend([MANIFEST_SCHEMA_V1, serializer as u8, compressor as u8]);
+    bytes
+}
+
+#[test]
+fn every_supported_format_round_trips() {
+    let manifest = sample_manifest();
+    for (serializer, compressor) in SUPPORTED {
+        let codec = codec(serializer, compressor);
+        let bytes = codec.encode(&manifest).expect("encode");
+        assert_eq!(
+            bytes[..7],
+            header(serializer, compressor)[..],
+            "{serializer:?}/{compressor:?}: 7-byte envelope header"
+        );
+        assert_eq!(
+            codec.decode(&bytes).expect("decode"),
+            manifest,
+            "{serializer:?}/{compressor:?}"
+        );
+    }
+}
+
+#[test]
+fn decoder_reads_every_supported_format() {
+    // The decoder follows the header, not its own configuration, so formats can change
+    // without breaking readers.
+    let manifest = sample_manifest();
+    let reader = EnvelopeManifestCodec::default();
+    for (serializer, compressor) in SUPPORTED {
+        let bytes = codec(serializer, compressor)
+            .encode(&manifest)
+            .expect("encode");
+        assert_eq!(
+            reader.decode(&bytes).expect("decode"),
+            manifest,
+            "{serializer:?}/{compressor:?}"
+        );
+    }
+}
+
+#[test]
+fn entries_are_sorted_at_the_codec_boundary() {
+    let mut unsorted = sample_manifest();
+    unsorted.entries.reverse();
+    let codec = EnvelopeManifestCodec::default();
+
+    let round_tripped = codec
+        .decode(&codec.encode(&unsorted).expect("encode"))
+        .expect("decode");
+    assert_eq!(round_tripped, sample_manifest(), "encode sorts entries");
+
+    // A payload written unsorted by another writer is sorted on decode as well.
+    let mut raw = header(SerializerId::Json, CompressorId::None);
+    raw.extend(serde_json::to_vec(&unsorted).expect("json"));
+    assert_eq!(
+        codec.decode(&raw).expect("decode"),
+        sample_manifest(),
+        "decode sorts entries"
+    );
+}
+
+#[test]
+fn malformed_headers_are_rejected() {
+    let codec = EnvelopeManifestCodec::default();
+    let valid = codec.encode(&sample_manifest()).expect("encode");
+    let with_byte = |index: usize, value: u8| {
+        let mut bytes = valid.clone();
+        bytes[index] = value;
+        bytes
+    };
+
+    assert!(matches!(
+        codec.decode(&[]),
+        Err(CodecError::TruncatedHeader)
+    ));
+    assert!(matches!(
+        codec.decode(&valid[..6]),
+        Err(CodecError::TruncatedHeader)
+    ));
+    assert!(matches!(
+        codec.decode(&with_byte(0, b'X')),
+        Err(CodecError::InvalidMagic)
+    ));
+    assert!(matches!(
+        codec.decode(&with_byte(4, 2)),
+        Err(CodecError::UnsupportedSchemaVersion(2))
+    ));
+    assert!(matches!(
+        codec.decode(&with_byte(5, 9)),
+        Err(CodecError::UnsupportedSerializer(9))
+    ));
+    assert!(matches!(
+        codec.decode(&with_byte(6, 9)),
+        Err(CodecError::UnsupportedCompressor(9))
+    ));
+}
+
+#[test]
+fn unimplemented_formats_are_reported_not_guessed() {
+    // MsgPack (2) and LZ4 (2) have header IDs but no implementation in M1 (D7).
+    let manifest = sample_manifest();
+    assert!(matches!(
+        codec(SerializerId::MsgPack, CompressorId::Zstd).encode(&manifest),
+        Err(CodecError::UnsupportedSerializer(2))
+    ));
+    assert!(matches!(
+        codec(SerializerId::Postcard, CompressorId::Lz4).encode(&manifest),
+        Err(CodecError::UnsupportedCompressor(2))
+    ));
+
+    let reader = EnvelopeManifestCodec::default();
+    let mut msgpack = header(SerializerId::MsgPack, CompressorId::None);
+    msgpack.extend(b"payload");
+    assert!(matches!(
+        reader.decode(&msgpack),
+        Err(CodecError::UnsupportedSerializer(2))
+    ));
+    let mut lz4 = header(SerializerId::Postcard, CompressorId::Lz4);
+    lz4.extend(b"payload");
+    assert!(matches!(
+        reader.decode(&lz4),
+        Err(CodecError::UnsupportedCompressor(2))
+    ));
+}
+
+#[test]
+fn corrupted_payload_is_an_error_not_a_panic() {
+    let codec = EnvelopeManifestCodec::default();
+    let valid = codec.encode(&sample_manifest()).expect("encode");
+    assert!(
+        codec.decode(&valid[..valid.len() / 2]).is_err(),
+        "truncated zstd payload"
+    );
+
+    for (serializer, compressor) in SUPPORTED {
+        let mut raw = header(serializer, compressor);
+        raw.extend(b"\xff\x00 not a manifest");
+        assert!(
+            codec.decode(&raw).is_err(),
+            "{serializer:?}/{compressor:?}: garbage payload"
+        );
+    }
+}

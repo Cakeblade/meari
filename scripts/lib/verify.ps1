@@ -2,7 +2,17 @@
 # 검증을 통과한 변경 상태는 지문으로 기록해 두고, 같은 상태는 다시 검증하지 않는다.
 
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$script:BuildPaths = @('crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
+$script:BuildPaths = @('crates', 'Cargo.toml', 'Cargo.lock', 'clippy.toml', 'rust-toolchain.toml')
+
+# Claude Code 훅 입력 JSON을 콘솔 코드페이지(CP949)가 아닌 UTF-8로 읽는다.
+function Read-StdinUtf8 {
+    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
+    try {
+        return $reader.ReadToEnd()
+    } finally {
+        $reader.Dispose()
+    }
+}
 
 function Get-StateDir([string] $repoRoot) {
     $dir = Join-Path $repoRoot '.work/state'
