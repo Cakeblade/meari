@@ -60,10 +60,10 @@
      * [완료] M1-a 경로 필터·충돌 사본 이름·GC 판정기 (`meari-core/tests/contract_*.rs` 계약 테스트 13개)
      * [완료] M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크) (계약 테스트 16개, 64개 상태 조합 전수 검사 포함)
      * [완료] M1-c 장부 코덱·메모리 저장소 (`meari-storage/tests/contract_*.rs` 계약 테스트 13개, `If-Match` 8중 경합 50라운드 포함)
-     * M1-d SQLite 로컬 인덱스 ← **다음 차례 (사용자 승인 대기)**. 끝나면 `todo`·`unimplemented` 금지 린트 추가
-     * M1-e 두 기기 통합 시나리오
-   * **현재 위치와 보류 중인 결정 (2026-11-24)**
-     * M1-c 단계 보고까지 마쳤고, M1-d 시작 승인을 기다리는 중이다.
+     * [완료] M1-d SQLite 로컬 인덱스 (`meari-index/tests/contract_sqlite_index.rs` 계약 테스트 7개, 트리거로 일으킨 실패의 트랜잭션 롤백 포함). 워크스페이스에 `todo`·`unimplemented` 금지 린트 추가
+     * M1-e 두 기기 통합 시나리오 ← **다음 차례 (사용자 승인 대기)**
+   * **현재 위치와 보류 중인 결정 (2026-11-25)**
+     * M1-d 단계 보고까지 마쳤고, M1-e 시작 승인을 기다리는 중이다.
      * [해결] 보류 결정 1 (D3 보강의 계약 반영): 파일↔폴더 타입 변경 규칙(D3)과 b-02 보강 2건을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2에 R11(타입 변경)·R12(판정 보류의 전파)로 넣고, R6의 적용 범위(폴더를 지우는 판정만)를 명시했다.
      * [해결] 보류 결정 2 (문서 중복 정리): `CODING_STANDARDS.md`·`RUST_GUIDELINES.md`를 [engineering-rules.md](./engineering-rules.md) 하나로 흡수하고 공개 Rust 지침(Rust API Guidelines, Microsoft Pragmatic Rust Guidelines 등)으로 보충했다. 코드 주석 언어는 영어로 통일했다. `unwrap_used`·`expect_used` 린트를 추가했고(테스트는 `clippy.toml`로 예외), `todo`·`unimplemented` 린트는 M1-d가 끝나 `todo!()`가 모두 사라진 뒤 추가한다. [AGENTS.md](../AGENTS.md)는 린트로 강제할 수 없는 규칙만 남기도록 줄였다.
      * 이어서 할 때: 새 세션에서는 [CLAUDE.md](../CLAUDE.md)가 자동으로 읽힌다. [plans/M1.md](./plans/M1.md)의 M1-c 절(계약 테스트 목록, 결정 사항 D7·D9)부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 필요한 내용은 모두 [plans/M1.md](./plans/M1.md)에 남겨 두었다.

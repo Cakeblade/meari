@@ -214,6 +214,8 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 # 계약이 정한 이름·문서 형식과 겹치는 pedantic 항목만 끈다
@@ -233,7 +235,7 @@ disallowed-types = [
     { path = "tokio::sync::Mutex", reason = "prefer std::sync::Mutex unless the guard must be held across .await (engineering-rules §5)" },
 ]
 ```
-* `todo`·`unimplemented` 금지 린트는 M1-d가 끝나 구현 자리표시(`todo!()`)가 모두 사라진 뒤 추가한다.
+* `todo!()`·`unimplemented!()` 자리표시는 커밋하지 않는다. 계약 테스트를 먼저 쓸 때 필요한 뼈대도 구현을 맡기기 전 짧은 기간에만 두고, 그 사이 검증은 워커 실행 중에만 일어나므로 린트에 걸리지 않게 한다(뼈대가 필요하면 리드가 해당 작업과 같은 턴에 워커를 띄운다).
 * 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 근본 원인을 고친다. 정말 불가피하면 가장 좁은 범위에 `#[expect(lint, reason = "...")]`로 이유를 남긴다(`#[expect]`는 경고가 사라지면 알려 준다). `unsafe`는 워크스페이스에서 `forbid`다.
 
 ### 7.3 계약 테스트
