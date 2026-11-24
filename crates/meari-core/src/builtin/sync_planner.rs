@@ -1,4 +1,4 @@
-//! Default 3-way [`SyncPlanner`] (rules R1–R10 in `docs/modules/sync-policy/interface.md` §2).
+//! Default 3-way [`SyncPlanner`] (rules R1–R12 in `docs/modules/sync-policy/interface.md` §2).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

@@ -20,3 +20,6 @@ desktop.ini
 *.swo
 # Lead/worker task handoff (ephemeral)
 /.work/
+
+# Claude Code local settings (per machine)
+/.claude/

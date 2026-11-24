@@ -1,5 +1,5 @@
 //! Contract tests for `DefaultSyncPlanner`
-//! (docs/modules/sync-policy/interface.md §2 rules R1–R10, docs/plans/M1.md M1-b).
+//! (docs/modules/sync-policy/interface.md §2 rules R1–R12, docs/plans/M1.md M1-b).
 //!
 //! b-01: file entries. b-02: folders, R6 subtree consistency, file<->folder type changes (D3).
 //! b-03: safety brake Hold (docs/plans/M1.md D2).
