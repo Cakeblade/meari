@@ -197,6 +197,77 @@ fn unimplemented_formats_are_reported_not_guessed() {
     ));
 }
 
+fn is_duplicate(
+    result: &Result<impl std::fmt::Debug, CodecError>,
+    parent: &str,
+    key: &str,
+) -> bool {
+    matches!(
+        result,
+        Err(CodecError::DuplicateEntry { parent_dir, name }) if parent_dir == parent && name == key
+    )
+}
+
+#[test]
+fn duplicate_entry_keys_are_rejected_on_encode() {
+    // The same key as a folder and as a file: a reader would have to pick one silently.
+    let mut manifest = sample_manifest();
+    manifest.entries.push(entry("2026", "figures", Some(9)));
+    for (serializer, compressor) in SUPPORTED {
+        let result = codec(serializer, compressor).encode(&manifest);
+        assert!(
+            is_duplicate(&result, "2026", "figures"),
+            "{serializer:?}/{compressor:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_entry_keys_are_rejected_on_decode() {
+    // Another writer may have produced duplicates. They are not adjacent in the payload,
+    // so the check has to run on the sorted entries.
+    let mut manifest = sample_manifest();
+    manifest
+        .entries
+        .insert(0, entry("2026", "논문초안.docx", Some(7)));
+    let reader = EnvelopeManifestCodec::default();
+
+    let mut json = header(SerializerId::Json, CompressorId::None);
+    json.extend(serde_json::to_vec(&manifest).expect("json"));
+    let result = reader.decode(&json);
+    assert!(
+        is_duplicate(&result, "2026", "논문초안.docx"),
+        "json: {result:?}"
+    );
+
+    let mut postcard = header(SerializerId::Postcard, CompressorId::None);
+    postcard.extend(postcard::to_allocvec(&manifest).expect("postcard"));
+    let result = reader.decode(&postcard);
+    assert!(
+        is_duplicate(&result, "2026", "논문초안.docx"),
+        "postcard: {result:?}"
+    );
+}
+
+#[test]
+fn keys_differing_by_case_or_parent_are_distinct() {
+    // Keys compare byte for byte: Linux allows `README.md` next to `readme.md`, and the same
+    // name in two folders is two entries. Trash may hold one path deleted more than once.
+    let mut manifest = sample_manifest();
+    manifest.entries.push(entry("", "README.md", Some(5)));
+    manifest.entries.push(entry("2026", "readme.md", Some(6)));
+    let deleted_twice = manifest.trash.first().cloned().expect("trash entry");
+    manifest.trash.push(TrashEntry {
+        deleted_at_ms: deleted_twice.deleted_at_ms + 1,
+        ..deleted_twice
+    });
+    manifest.sort_entries();
+
+    let codec = EnvelopeManifestCodec::default();
+    let bytes = codec.encode(&manifest).expect("encode");
+    assert_eq!(codec.decode(&bytes).expect("decode"), manifest);
+}
+
 #[test]
 fn corrupted_payload_is_an_error_not_a_panic() {
     let codec = EnvelopeManifestCodec::default();

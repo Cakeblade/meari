@@ -112,4 +112,5 @@ pub trait ManifestCodec: Send + Sync {
 
 ### 인터페이스 계약 및 불변식
 * **왕복 동치성 (Round-trip Equivalence):** `decode(encode(&m)) == m`이 항상 성립해야 하며, 인코딩 시 `entries`가 정렬되어 있지 않더라도 코덱(또는 생성자) 경계에서 `(parent_dir, name)` 정렬 상태를 강제한다.
+* **키 유일성:** `entries`에 같은 `(parent_dir, name)`이 둘 이상 있으면 `encode`·`decode` 모두 `CodecError::DuplicateEntry`로 거부한다(중복을 받아들이면 읽는 쪽이 그중 하나를 조용히 고르게 된다). 키는 바이트 단위로 비교한다: 대소문자만 다른 이름(`A.txt`·`a.txt`)과 다른 폴더의 같은 이름은 서로 다른 키다. `trash`는 같은 경로가 여러 번 지워질 수 있으므로 검사하지 않는다.
 * **다중 디코더 호환:** 새로운 기본 인코더 알고리즘으로 변경하더라도 `decode`는 이전 `Serializer ID`와 `Compressor ID` 조합을 읽을 수 있도록 유지해 무중단 전환을 보장한다.

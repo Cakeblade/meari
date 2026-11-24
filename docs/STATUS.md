@@ -64,7 +64,7 @@
      * [완료] M1-e 두 기기 통합 시나리오 (`meari-engine/tests/m1_*.rs` 통합 테스트 3개: 업로드·다운로드·충돌 분리·삭제 전파, 같은 파일 경합의 412와 재시도, 네 기기 동시 커밋에서 정확히 1개 성공). 공용 보조 코드 `tests/support/mod.rs`는 M2 엔진 흐름의 초안
    * **현재 위치와 보류 중인 결정 (2026-11-25)**
      * M1-e 단계 보고까지 마쳐 M1이 끝났다(워크스페이스 테스트 56개, `todo!()` 0개). 외부 평가서 [reviews/M1-review.md](./reviews/M1-review.md)를 리드가 코드와 대조해 검토했다(`busy_timeout` 지적만 사실과 다름: rusqlite가 연결마다 5초를 건다).
-     * 평가서에 따른 사용자 결정 (2026-11-25): 장부 중복 키 거부는 반영(M1 후속 작업 M1-r, storage 계약 변경). 외래 키는 M2에서 볼트 API와 함께 결정. 규범 보완 두 줄은 반영 완료. M2 첫 단계(M2-0)에서 로그·자격 증명 보호, 네트워크 타임아웃·재시도·크기 상한, 파일시스템 경계 규범을 보강한다.
+     * 평가서에 따른 사용자 결정 (2026-11-25): 장부 중복 키 거부는 반영(M1 후속 작업 M1-r-01 완료, storage 계약 "키 유일성" 추가, 워크스페이스 테스트 59개). 외래 키는 M2에서 볼트 API와 함께 결정. 규범 보완 두 줄은 반영 완료. M2 첫 단계(M2-0)에서 로그·자격 증명 보호, 네트워크 타임아웃·재시도·크기 상한, 파일시스템 경계 규범을 보강한다.
      * [해결] 보류 결정 1 (D3 보강의 계약 반영): 파일↔폴더 타입 변경 규칙(D3)과 b-02 보강 2건을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2에 R11(타입 변경)·R12(판정 보류의 전파)로 넣고, R6의 적용 범위(폴더를 지우는 판정만)를 명시했다.
      * [해결] 보류 결정 2 (문서 중복 정리): `CODING_STANDARDS.md`·`RUST_GUIDELINES.md`를 [engineering-rules.md](./engineering-rules.md) 하나로 흡수하고 공개 Rust 지침(Rust API Guidelines, Microsoft Pragmatic Rust Guidelines 등)으로 보충했다. 코드 주석 언어는 영어로 통일했다. `unwrap_used`·`expect_used` 린트를 추가했고(테스트는 `clippy.toml`로 예외), `todo`·`unimplemented` 린트는 M1-d가 끝나 `todo!()`가 모두 사라진 뒤 추가했다. [AGENTS.md](../AGENTS.md)는 린트로 강제할 수 없는 규칙만 남기도록 줄였다.
      * 이어서 할 때: 새 세션에서는 [CLAUDE.md](../CLAUDE.md)가 자동으로 읽힌다. 다음 일은 M2 단계 계획(`docs/plans/M2.md`)을 세우는 것이다. [plans/M1.md](./plans/M1.md)의 "알려진 한계와 M2 메모"가 M2에서 처리할 목록이다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 필요한 내용은 모두 [plans/M1.md](./plans/M1.md)에 남겨 두었다.

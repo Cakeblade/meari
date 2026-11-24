@@ -1,6 +1,6 @@
 //! Self-describing 7-byte envelope [`ManifestCodec`] implementation.
 
-use meari_core::model::VaultManifest;
+use meari_core::model::{ManifestEntry, VaultManifest};
 use meari_core::storage::{
     CodecError, CompressorId, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SCHEMA_V1,
     ManifestCodec, SerializerId,
@@ -39,6 +39,7 @@ impl ManifestCodec for EnvelopeManifestCodec {
         let decompressed = decompress_payload(payload, compressor)?;
         let mut manifest = deserialize_manifest(&decompressed, serializer)?;
         manifest.sort_entries();
+        validate_unique_entries(&manifest.entries)?;
         Ok(manifest)
     }
 }
@@ -68,6 +69,7 @@ fn serialize_manifest(
 ) -> Result<Vec<u8>, CodecError> {
     let mut sorted = manifest.clone();
     sorted.sort_entries();
+    validate_unique_entries(&sorted.entries)?;
     match serializer {
         SerializerId::Postcard => postcard::to_allocvec(&sorted)
             .map_err(|error| CodecError::Serialization(error.to_string())),
@@ -77,6 +79,18 @@ fn serialize_manifest(
             SerializerId::MsgPack as u8,
         )),
     }
+}
+
+fn validate_unique_entries(entries: &[ManifestEntry]) -> Result<(), CodecError> {
+    for (previous, current) in entries.iter().zip(entries.iter().skip(1)) {
+        if previous.key_tuple() == current.key_tuple() {
+            return Err(CodecError::DuplicateEntry {
+                parent_dir: current.parent_dir.clone(),
+                name: current.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn compress_payload(payload: Vec<u8>, compressor: CompressorId) -> Result<Vec<u8>, CodecError> {

@@ -140,6 +140,8 @@ pub enum CodecError {
     Serialization(String),
     #[error("compression error: {0}")]
     Compression(String),
+    #[error("duplicate manifest entry key: parent {parent_dir:?}, name {name:?}")]
+    DuplicateEntry { parent_dir: String, name: String },
 }
 
 /// Swappable serializer/compressor contract for remote `VaultManifest` payloads.
