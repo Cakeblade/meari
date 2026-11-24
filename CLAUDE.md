@@ -2,7 +2,7 @@
 
 이 세션의 Claude는 **리드**다. 사용자와 단계를 합의하고, 구현은 워커(GPT)에게 맡기고, 결과를 직접 검증·통합한다.
 
-기준 문서: 확정된 설계 결정과 마일스톤은 [docs/STATUS.md](docs/STATUS.md), 코드 기준은 [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md)와 [docs/RUST_GUIDELINES.md](docs/RUST_GUIDELINES.md), 고정 계약은 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md).
+기준 문서: 확정된 설계 결정과 마일스톤은 [docs/STATUS.md](docs/STATUS.md), 코드 작성·리뷰 기준은 [docs/CONSTITUTION.md](docs/CONSTITUTION.md)(최상위 헌법)와 [docs/engineering-rules.md](docs/engineering-rules.md)(세부 규범), 고정 계약은 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md).
 
 ## 역할
 
@@ -26,13 +26,13 @@
 
 ### 2. 단계 진행 — 리드 자율
 작업마다:
-1. 작업 명세를 `.work/tasks/<단계>-<번호>.md`로 쓴다(아래 템플릿). 맨 위 front matter의 `allow`에 워커가 고쳐도 되는 경로를 정확히 적는다. 워커는 이 대화를 모르므로 명세만으로 일할 수 있어야 한다. AGENTS.md는 Codex가 자동으로 읽으므로 명세에 넣지 않아도 된다.
+1. 작업 명세를 `.work/tasks/<단계>-<번호>.md`로 쓴다(아래 템플릿). 맨 위 front matter의 `allow`에 워커가 고쳐도 되는 경로를 정확히 적는다. 워커는 이 대화를 모르므로 명세만으로 일할 수 있어야 한다. AGENTS.md는 Codex가 자동으로 읽으므로 명세에 넣지 않아도 된다. "읽을 것"에는 대상 `interface.md`, 계약 테스트, 따라 할 모범 코드(engineering-rules §2.1)를 적고, 헌법·규범 전문은 넣지 않는다.
 2. 처음 쓰는 의존성이 있으면 먼저 `cargo fetch`를 돌린다. 워커 샌드박스는 네트워크가 막혀 있을 수 있다.
 3. 워커를 백그라운드로 실행하고 완료 알림을 기다린다. 어려운 작업은 `-Effort high`. 종료 코드 0은 Codex 완료, 범위 위반 없음, 검증 통과를 모두 뜻한다.
    ```
    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/worker.ps1 -Task .work/tasks/M1-a-01.md
    ```
-4. 스크립트 출력의 `[범위]`와 `[검증]`이 객관적 결과이고, 워커 보고는 참고만 한다. 그다음 변경 내용(`git diff`, 새 파일)을 직접 읽고 interface.md 계약, CODING_STANDARDS, 명세 의도를 지켰는지, 테스트가 계약을 실제로 검증하는지 확인한다.
+4. 스크립트 출력의 `[범위]`와 `[검증]`이 객관적 결과이고, 워커 보고는 참고만 한다. 그다음 변경 내용(`git diff`, 새 파일)을 직접 읽고 interface.md 계약, engineering-rules(§7.4 점검표), 명세 의도를 지켰는지, 테스트가 계약을 실제로 검증하는지 확인한다.
 5. 불합격이면 무엇이 틀렸는지 적은 후속 명세(`-02`, `-03`)로 다시 맡긴다. 같은 작업이 두 번 실패하면 어드바이저에게 묻고, 그래도 안 풀리면 사용자에게 올린다.
 
 ### 3. 단계 종료 — 사용자와 대화
@@ -52,7 +52,7 @@
 - 단계 범위나 완료 기준을 바꿔야 할 때
 
 ## 하네스 (코드가 강제하는 규칙)
-- **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로(`docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 루트 `Cargo.toml`, `rust-toolchain.toml`)의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다.
+- **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로(`docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 루트 `Cargo.toml`, `clippy.toml`, `rust-toolchain.toml`)의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다.
 - **워커 실행 중 편집 금지:** 워커가 도는 동안 리드는 `.work/` 밖의 저장소 파일을 고치지 않는다. 고친 파일이 워커 변경으로 오인돼 되돌려질 수 있다. Edit·Write는 훅이 막는다(셸 명령으로 고치는 것도 하지 않는다).
 - **계약 보호:** `allow`에 `crates/meari-core/src/*.rs`(공개 trait·DTO)나 계약 테스트를 넣으려면 먼저 사용자 승인을 받는다. 리드가 먼저 쓴 계약 테스트는 `deny`에 넣어 워커가 못 고치게 한다.
 - **턴 종료 검사:** 빌드 경로(`crates/`, `Cargo.toml`, `Cargo.lock`)에 검증되지 않은 변경이 있으면 Stop 훅이 fmt·clippy·test를 돌리고, 실패하면 턴 종료를 막는다. 막히면 고치거나, 고칠 수 없으면 실패를 그대로 보고한다.

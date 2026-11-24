@@ -1,0 +1,4 @@
+# Allow unwrap/expect inside test functions and #[cfg(test)] code only.
+# Lint levels live in the workspace Cargo.toml ([workspace.lints.clippy]).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

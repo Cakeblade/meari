@@ -5,7 +5,7 @@
 ---
 
 ## 현재 진행 상태
-* **현재 단계:** Cargo Workspace 스캐폴딩 및 `meari-core` 고정 입출력 계약 생성 완료 (M1 구현 착수 단계)
+* **현재 단계:** M1 진행 중 — Cargo Workspace 스캐폴딩 및 `meari-core` 순수 정책 4종 구현·계약 테스트 29개 완료 (M1-c 착수 대기)
 * 다른 PC에서 작업을 이어갈 때는 **[현 상황 및 다음 작업 안내 (docs/STATUS.md)](./docs/STATUS.md)** 부터 읽으면 전체 맥락을 즉시 파악할 수 있다.
 
 ---
@@ -14,10 +14,11 @@
 
 ### 1. 상위 기준 문서
 * **[프로젝트 컨셉 (CONCEPT.md)](./docs/CONCEPT.md)** — 프로젝트 목적, 해결하려는 문제, 전체 작동 개요
+* **[코드 구성 헌법 (CONSTITUTION.md)](./docs/CONSTITUTION.md)** — 보편 코딩 원전(본문 8개조) 및 프로젝트별 수정조항(아키텍처 패러다임·언어 철학·검증 원칙)
+* **[구현 및 검증 규범 (engineering-rules.md)](./docs/engineering-rules.md)** — 헌법 수정조항의 위임에 따른 단일 하위 규범: 경계 운용, 기교 없는 Rust 작성 기준(구조·이름·주석·타입·오류·동시성), 린트·계약 테스트 기준 (공개 Rust 지침으로 보충)
 * **[공통 데이터 규격 (data-spec.md)](./docs/data-spec.md)** — 고속 단건 탐색·폴더 리스팅을 위한 `(parent_dir, name)` 분리 구조, 태그형 다중 해시, 장부 봉투 헤더, 기본 SQLite 스키마
 * **[기술 스택 및 리소스 설계 (tech-stack.md)](./docs/tech-stack.md)** — Rust 코어, Cloudflare R2, No-Node(`askama` + `HTMX`) 웹 대시보드, 스트리밍 메모리 상한 원칙
-* **[코드 제작 기준 (CODING_STANDARDS.md)](./docs/CODING_STANDARDS.md)** — `모듈 ← 기능 ← 루틴` 구조, 스타일·간결성·절제된 주석·계약 중심 테스트 원칙
-* **[Rust 가이드라인 (RUST_GUIDELINES.md)](./docs/RUST_GUIDELINES.md)** — 기교 없는 Rust 관용구, 타입 안전성, async·에러·금지 패턴 규칙
+* **[M1 단계 계획 (plans/M1.md)](./docs/plans/M1.md)** — M1 세부 단계(M1-0~M1-e), 판정 규칙, 결정 사항 및 M2 메모
 
 ### 2. 모듈별 상세 설계 (`overview.md` 개념 · `interface.md` 고정 입출력 규격)
 | 모듈 | 개념 및 동작 원리 | 고정 입출력 인터페이스 계약 |

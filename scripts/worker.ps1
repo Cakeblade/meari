@@ -35,7 +35,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/verify.ps1')
 
 # 명세와 상관없이 워커가 바꿀 수 없는 경로. 바꿔야 하면 리드가 사용자 승인을 받고 직접 고친다.
-$ProtectedGlobs = @('docs/**', 'AGENTS.md', 'CLAUDE.md', '.claude/**', 'scripts/**', '.gitignore', 'Cargo.toml', 'rust-toolchain.toml')
+$ProtectedGlobs = @('docs/**', 'AGENTS.md', 'CLAUDE.md', '.claude/**', 'scripts/**', '.gitignore', 'Cargo.toml', 'clippy.toml', 'rust-toolchain.toml')
 
 function Invoke-WorkerTask {
     # 턴 종료 검사가 워커 실행 중임을 바로 알 수 있게 잠금을 가장 먼저 건다.

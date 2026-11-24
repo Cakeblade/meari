@@ -4,19 +4,22 @@
 
 ## 환경
 - Windows이고, 저장소의 텍스트 파일은 모두 UTF-8이다. PowerShell로 파일을 읽을 때는 항상 `Get-Content -Encoding UTF8`을 쓴다. 생략하면 한글이 깨진다.
-- 명세와 최종 보고는 한국어지만, 코드 안의 글(주석, doc 주석, 에러·로그 메시지)은 영어로 쓴다(CODING_STANDARDS §5).
+- 네트워크가 막혀 있을 수 있다. 크레이트 다운로드가 필요하면 우회하지 말고 보고한다. 크레이트 API가 확실하지 않으면 추측하지 말고 `~/.cargo/registry/src/`에 있는 실제 소스를 확인한다.
 
-## 작업 전에 읽을 것
-- 작업 명세에 적힌 파일과 문서
-- [docs/CODING_STANDARDS.md](docs/CODING_STANDARDS.md), [docs/RUST_GUIDELINES.md](docs/RUST_GUIDELINES.md) — 모든 코드에 적용된다. 특히 RUST_GUIDELINES §3의 금지 규칙
-- 계약을 구현하는 작업이면 해당 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md)
+## 구현 기준
+- 명세에 적힌 `interface.md`, 계약 테스트, 모범 코드를 기준으로 구현한다. 같은 크레이트의 기존 코드와 구조·이름·오류 처리 방식을 맞춘다.
+- 가장 뻔하고 평이한 코드를 쓴다. 상위 함수는 하위 함수를 조합하는 흐름만 보이게 쓰고, 하위 함수는 호출 순서대로 그 아래에 둔다. 영리한 축약, 과한 제네릭, 쓰이지 않는 추상화는 만들지 않는다.
+- 코드 안의 글(주석, doc 주석, 에러·로그 메시지)은 영어로 쓴다. 주석은 "왜"가 필요한 곳에만 쓴다. 명세와 최종 보고는 한국어다.
+- 실패할 수 있는 일은 `Result`로 돌려준다. 프로덕션 코드에서 `unwrap`·`expect`는 린트가 막으니 `?`와 `let … else`로 처리한다. 숫자 변환은 `as` 대신 `TryFrom`·`saturating_*`를 쓴다.
+- `async` 함수 안에서 블로킹 작업(SQLite, 파일 I/O, 대용량 압축·해싱)을 하지 않는다. `tokio::task::spawn_blocking`을 쓴다.
+- 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 원인을 고친다.
 
 ## 경계
 - 명세 맨 위 front matter의 `allow` 밖이거나 `deny`에 걸리는 파일은 고치지 않는다. 고쳐야 할 것 같으면 보고의 "리드가 판단할 것"에 적는다. 범위 밖 변경은 실행이 끝난 뒤 자동으로 되돌려진다.
 - `meari-core`의 공개 trait·DTO 시그니처와 `docs/` 아래 문서는 바꾸지 않는다. 명세가 명시적으로 허용한 경우만 예외다.
 - 새 외부 의존성을 추가하지 않는다. 루트 `Cargo.toml`의 `[workspace.dependencies]`에 있는 것만 쓴다.
 - git commit·push·branch·stash 같은 저장소 조작을 하지 않는다.
-- 네트워크가 막혀 있을 수 있다. 크레이트 다운로드가 필요하면 우회하지 말고 보고한다.
+- 계약 테스트가 틀려 보이면 우회하지 말고 멈춰서 보고한다.
 
 ## 끝내기 전에 확인
 ```

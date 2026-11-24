@@ -5,11 +5,11 @@
 ---
 
 ## 1. 현재 완료된 작업 요약
-프로젝트의 기획 배경([CONCEPT.md](./CONCEPT.md))을 바탕으로 **4대 핵심 모듈의 개념 설계(`overview.md`)**, **알고리즘 교체를 보장하는 고정 입출력 명세(`interface.md`)**, **데이터 규격([data-spec.md](./data-spec.md))**, **기술 스택([tech-stack.md](./tech-stack.md))** 문서화를 완료했으며, **6크레이트 설계 기준 Cargo Workspace 초기 스캐폴딩**(`meari-tray`는 M4에서 추가)과 `meari-core`의 전체 도메인 모델·트레이트·API DTO 정의까지 생성을 마쳤다.
+프로젝트의 기획 배경([CONCEPT.md](./CONCEPT.md))을 바탕으로 **코드 구성 헌법([CONSTITUTION.md](./CONSTITUTION.md))**, **구현 및 검증 규범([engineering-rules.md](./engineering-rules.md))**, **4대 핵심 모듈의 개념 설계(`overview.md`) 및 고정 입출력 명세(`interface.md`)**, **데이터 규격([data-spec.md](./data-spec.md))**, **기술 스택([tech-stack.md](./tech-stack.md))** 문서화를 완료했으며, **6크레이트 설계 기준 Cargo Workspace 초기 스캐폴딩**(`meari-tray`는 M4에서 추가)과 `meari-core`의 전체 도메인 모델·트레이트·API DTO 정의까지 생성을 마쳤다.
 
 이후 M1 구현을 시작해 `meari-core`의 순수 정책 4종(경로 필터, 충돌 사본 이름, GC 판정기, 3-Way 동기화 판정기)을 계약 테스트 29개와 함께 완성했다(2026-11-24 기준 M1-0·M1-a·M1-b 완료).
 
-개발은 **리드(Claude)·워커(GPT, Codex CLI)·어드바이저(Claude 서브에이전트)** 구조로 진행한다. 리드는 단계를 계획하고 계약 테스트를 먼저 쓰며, 워커는 작업 명세 하나씩 구현하고, 어드바이저는 설계 분기점에서 검토한다. 규칙은 [CLAUDE.md](../CLAUDE.md)(리드)·[AGENTS.md](../AGENTS.md)(워커), 코드 기준은 [CODING_STANDARDS.md](./CODING_STANDARDS.md)·[RUST_GUIDELINES.md](./RUST_GUIDELINES.md), 이를 코드로 강제하는 하네스는 `scripts/`와 `.claude/settings.json`에 있다.
+개발은 **리드(Claude)·워커(GPT, Codex CLI)·어드바이저(Claude 서브에이전트)** 구조로 진행한다. 리드는 단계를 계획하고 계약 테스트를 먼저 쓰며, 워커는 작업 명세 하나씩 구현하고, 어드바이저는 설계 분기점에서 검토한다. 운영 규칙은 [CLAUDE.md](../CLAUDE.md)(리드)·[AGENTS.md](../AGENTS.md)(워커), 코드 작성·리뷰 기준은 [CONSTITUTION.md](./CONSTITUTION.md)(최상위 헌법)와 [engineering-rules.md](./engineering-rules.md)(세부 규범), 이를 코드로 강제하는 하네스는 `scripts/`와 `.claude/settings.json`에 있다.
 
 ---
 
@@ -48,7 +48,7 @@
 
 1. **[완료] Cargo Workspace 크레이트 구조 확정 및 스캐폴딩 생성**
    * 확정 구조 (6크레이트 설계, `meari-tray`는 M4에서 추가):
-     * `crates/meari-core`: 도메인 모델·고정 트레이트 계약·HTTP API DTO
+     * `crates/meari-core`: 도메인 모델·고정 트레이트 계약·HTTP API DTO·순수 정책 4종(`builtin/`)
      * `crates/meari-storage`: `ObjectStore`(S3/R2, 인메모리)·`ManifestCodec`(7B 봉투 헤더)
      * `crates/meari-index`: SQLite(`WITHOUT ROWID`) 기반 `StateIndex`
      * `crates/meari-engine`: `Blake3Hasher`, `SyncEngine`, 감시 런타임
@@ -60,13 +60,23 @@
      * [완료] M1-a 경로 필터·충돌 사본 이름·GC 판정기 (`meari-core/tests/contract_*.rs` 계약 테스트 13개)
      * [완료] M1-b 3-Way 동기화 판정기 (파일 / 폴더 / 안전 브레이크) (계약 테스트 16개, 64개 상태 조합 전수 검사 포함)
      * M1-c 장부 코덱·메모리 저장소 ← **다음 차례 (사용자 승인 대기)**
-     * M1-d SQLite 로컬 인덱스
+     * M1-d SQLite 로컬 인덱스 (끝나면 `todo`·`unimplemented` 금지 린트 추가)
      * M1-e 두 기기 통합 시나리오
    * **현재 위치와 보류 중인 결정 (2026-11-24)**
      * M1-b 단계 보고까지 마쳤고, M1-c 시작 승인을 기다리는 중이다.
-     * 보류 결정: b-02에서 생긴 D3 보강 2건(Base가 폴더인 타입 변경이 R6으로 보호되면 양쪽 타입 충돌로 판정, 건너뛴 키의 하위도 건너뜀)을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2 R6 아래에도 넣을지. 지금은 [plans/M1.md](./plans/M1.md) D3에만 있다. 리드 추천은 반영(M2 엔진이 이 규칙에 기대므로).
-     * 이어서 할 때: 새 세션에서는 CLAUDE.md가 자동으로 읽힌다. [plans/M1.md](./plans/M1.md)의 M1-c 절(계약 테스트 목록, 결정 사항 D7·D9)부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 필요한 내용은 모두 plans/M1.md에 남겨 두었다.
+     * 보류 결정 1: b-02에서 생긴 D3 보강 2건(Base가 폴더인 타입 변경이 R6으로 보호되면 양쪽 타입 충돌로 판정, 건너뛴 키의 하위도 건너뜀)을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2 R6 아래에도 넣을지. 지금은 [plans/M1.md](./plans/M1.md) D3에만 있다. 리드 추천은 반영(M2 엔진이 이 규칙에 기대므로).
+     * [해결] 보류 결정 2 (문서 중복 정리): `CODING_STANDARDS.md`·`RUST_GUIDELINES.md`를 [engineering-rules.md](./engineering-rules.md) 하나로 흡수하고 공개 Rust 지침(Rust API Guidelines, Microsoft Pragmatic Rust Guidelines 등)으로 보충했다. 코드 주석 언어는 영어로 통일했다. `unwrap_used`·`expect_used` 린트를 추가했고(테스트는 `clippy.toml`로 예외), `todo`·`unimplemented` 린트는 M1-d가 끝나 `todo!()`가 모두 사라진 뒤 추가한다. [AGENTS.md](../AGENTS.md)는 린트로 강제할 수 없는 규칙만 남기도록 줄였다.
+     * 이어서 할 때: 새 세션에서는 [CLAUDE.md](../CLAUDE.md)가 자동으로 읽힌다. [plans/M1.md](./plans/M1.md)의 M1-c 절(계약 테스트 목록, 결정 사항 D7·D9)부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 필요한 내용은 모두 [plans/M1.md](./plans/M1.md)에 남겨 두었다.
      * 다른 PC에서 워커를 쓰려면 Codex 데스크톱 앱(`gpt-6.1-sol`)이 필요하다. 워커 보고에 `[권한]` 경고가 뜨면 해당 파일을 `icacls <파일> /reset`으로 고친다.
    * **M2:** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인
    * **M3:** 백그라운드 실시간 감시 데몬(`notify` + 디바운싱 + 폴링 + 폭주 보류) 완성
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
+
+---
+
+## 4. 에이전트 역할 분담 및 문서 운용 원칙
+
+코딩 워커에게 장황한 추상 지침을 상시 주입하면 주의력 분산('지시사항의 저주')과 토큰 낭비가 발생하므로 **생성(Worker)과 설계·평가(Leader/Advisor)의 역할을 분리**해 운용한다.
+
+* **설계 및 코드 리뷰(Leader / Advisor):** 아키텍처 변경이나 구현 완료 후 검수 시 [CONSTITUTION.md](./CONSTITUTION.md)(제6·7조 등)와 [engineering-rules.md](./engineering-rules.md)(§7.4 점검표)를 평가 기준표로 대조한다.
+* **코드 구현(Worker):** [AGENTS.md](../AGENTS.md)를 얇게 유지하고, 작업 명세에는 추상 철학 전문 대신 **대상 모듈의 `docs/modules/<모듈>/interface.md` + 기존 모범 코드 패턴 + `cargo clippy` 및 계약 테스트 통과**에 집중해 지시한다.

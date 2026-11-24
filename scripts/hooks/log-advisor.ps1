@@ -1,4 +1,4 @@
-﻿# 어드바이저 자문 기록. PostToolUse(Agent)에서 질문을, SubagentStop에서 답변을 .work/advisor/<날짜>.md에 덧붙인다.
+# 어드바이저 자문 기록. PostToolUse(Agent)에서 질문을, SubagentStop에서 답변을 .work/advisor/<날짜>.md에 덧붙인다.
 param([Parameter(Mandatory)] [ValidateSet('question', 'answer')] [string] $Event)
 
 $ErrorActionPreference = 'Stop'
