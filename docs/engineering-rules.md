@@ -123,7 +123,7 @@ Meari의 예: `SyncPlanOutput::{Ready, Hold}`, `FilterDecision::{Allow, Ignore(r
 * **의미 있는 인자:** 뜻이 드러나지 않는 `bool`·`Option` 인자 대신 `enum`이나 전용 타입을 쓴다.
 * **검증은 경계에서 한 번:** 외부 입력(파일 경로, 장부 바이트, SQL 행)은 경계에서 검증하고, 검증된 값은 타입으로 들고 다닌다.
 * **`match` 완전성:** 우리 크레이트의 `enum`을 `match`할 때 `_ =>`로 뭉뚱그리지 않는다. 새 변형이 추가되면 처리하지 않은 곳을 컴파일러가 알려줘야 한다.
-* **정수 변환:** `as` 캐스팅 대신 `TryFrom`이나 `checked_*`·`saturating_*`를 쓴다.
+* **정수 변환:** `as` 캐스팅 대신 `TryFrom`이나 `checked_*`·`saturating_*`를 쓴다. 예외는 `#[repr(u8)]` 같은 정수 표현을 가진 우리 `enum`의 판별자를 꺼내는 `as`뿐이다(`SerializerId::Postcard as u8`). 값이 잘리거나 부호가 바뀔 수 없기 때문이다.
   ```rust
   let size = i64::try_from(entry.size)
       .map_err(|_| IndexError::Backend(format!("size out of range: {}", entry.size)))?;
@@ -237,6 +237,7 @@ disallowed-types = [
 ```
 * `todo!()`·`unimplemented!()` 자리표시는 커밋하지 않는다. 계약 테스트를 먼저 쓸 때 필요한 뼈대도 구현을 맡기기 전 짧은 기간에만 두고, 그 사이 검증은 워커 실행 중에만 일어나므로 린트에 걸리지 않게 한다(뼈대가 필요하면 리드가 해당 작업과 같은 턴에 워커를 띄운다).
 * 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 근본 원인을 고친다. 정말 불가피하면 가장 좁은 범위에 `#[expect(lint, reason = "...")]`로 이유를 남긴다(`#[expect]`는 경고가 사라지면 알려 준다). `unsafe`는 워크스페이스에서 `forbid`다.
+* `clippy.toml`의 테스트 예외는 `#[test]` 함수와 `#[cfg(test)]` 모듈에만 적용되고, 통합 테스트(`tests/*.rs`)의 일반 보조 함수에는 적용되지 않는다. 보조 함수는 `Result`를 돌려주고 `?`로 전파하는 것을 먼저 고려하고, 불가피한 `panic!`·`.expect()`에는 `#[expect(clippy::panic, reason = "...")]`처럼 이유를 남긴다(`assert!` 계열은 린트 대상이 아니다).
 
 ### 7.3 계약 테스트
 * **테스트할 대상 (버그·데이터 유실 비용이 큰 계약):**

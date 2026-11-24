@@ -50,7 +50,7 @@ async fn main() {
             tracing::info!("meari status command is scaffolded (implemented in M2/M4)");
         }
         Command::InspectManifest { path } => {
-            tracing::info!(path = %path.display(), "manifest inspection is scaffolded (implemented in M1)");
+            tracing::info!(path = %path.display(), "manifest inspection is scaffolded (implemented in M2)");
         }
     }
 }
