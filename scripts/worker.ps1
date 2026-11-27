@@ -152,7 +152,15 @@ function Save-Snapshot([string] $snapshotDir) {
     return $state
 }
 
+function Remove-SecretEnvironment {
+    # 워커는 실제 S3를 쓰지 않는다. 자격 증명이 워커 보고나 로그에 찍히지 않도록 Codex에 넘기지 않는다.
+    # 이 스크립트 프로세스의 환경에서만 지우므로 사용자·리드 셸의 값은 그대로다.
+    Get-ChildItem env: | Where-Object { $_.Name -match '^(MEARI_S3_|AWS_)' } |
+        ForEach-Object { Remove-Item "env:$($_.Name)" }
+}
+
 function Invoke-Codex([string] $codex, [string[]] $codexArgs, [string] $taskFile, [string] $logFile, [double] $timeoutMin) {
+    Remove-SecretEnvironment
     $argLine = ($codexArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     $proc = Start-Process -FilePath $codex -ArgumentList $argLine -WorkingDirectory $repoRoot -NoNewWindow -PassThru `
         -RedirectStandardInput $taskFile -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
