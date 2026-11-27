@@ -5,5 +5,6 @@ pub mod builtin;
 pub mod daemon;
 pub mod index;
 pub mod model;
+pub mod names;
 pub mod policy;
 pub mod storage;

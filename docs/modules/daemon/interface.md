@@ -202,6 +202,7 @@ pub struct SyncReport {
     pub uploaded: usize, pub downloaded: usize, pub local_deleted: usize,
     pub remote_trashed: usize, pub conflicts: usize, pub base_updated: usize,
     pub skipped: Vec<SkippedEntry>,       // 조용히 동기화되지 않는 파일을 남기지 않는다
+    pub unrepresentable: Vec<String>,     // 키로 나타낼 수 없는(UTF-8이 아닌) 로컬 이름, 손실 변환한 상대 경로
     pub final_etag: Option<ETag>,
 }
 
@@ -209,9 +210,10 @@ pub struct SkippedEntry { pub key: EntryKey, pub reason: SkipReason }
 
 pub enum SkipReason {
     Undecidable,                          // R4·R11·R12로 판정을 보류함
-    Unreadable,                           // 권한·잠금으로 읽지 못함
+    Unreadable,                           // 권한·잠금으로 읽지 못한 폴더
+    Symlink,                              // 따라가지 않는 심볼릭 링크·정션
     ChangedBeforeApply,                   // 직전 재확인에서 판정 당시와 달라짐
-    InvalidName,                          // 이 OS에서 쓸 수 없는 원격 이름
+    InvalidName(NameProblem),             // 이 OS에서 쓸 수 없는 원격 이름 (meari_core::names)
     CaseCollision,                        // 같은 폴더에서 대소문자만 다른 원격 이름 (Windows)
     FileTooLarge { size: u64, limit: u64 },
     Io(String),                           // 그 키 하나의 I/O 실패(블롭 없음, 해시 불일치 등)
@@ -224,6 +226,7 @@ pub enum EngineError {
     RemoteMismatch { registered: RemoteIdentity, configured: RemoteIdentity },
     CommitContention { attempts: u32 },   // 412 재판정 3회 초과
     FileChangedDuringUpload { path: String },
+    InvalidDeviceName { name: String, problem: NameProblem },   // Windows 규칙까지 검사
 }
 
 impl SyncEngine {
@@ -233,7 +236,7 @@ impl SyncEngine {
 ```
 
 ### 라운드 순서와 불변식
-1. **준비:** 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
+1. **준비:** 기기 이름 검사(`check_name(device_name, NameRules::Windows)`, 실패하면 `InvalidDeviceName`) → 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
 2. **세 쪽 수집:** 스캔(Local) → `list_entries`(Base) → 장부 `GET`(Remote, `MAX_MANIFEST_BYTES`로 읽기를 자름). 장부 `NotFound`는 그 볼트의 `last_etag`가 없고 Base도 비었을 때만 빈 장부로 본다. 그 밖의 `NotFound`는 `EmptyRemote` 승인 사유다.
 3. **제외 집합:** 표식 파일(`pyvenv.cfg` 등)은 세 쪽의 합집합으로 판단하고, 제외된 폴더의 하위와 내장 필터에 걸린 키, 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키, 읽을 수 없는 폴더의 하위를 **세 쪽 모두에서** 뺀 뒤 판정한다. 한쪽에서만 빼면 삭제로 판정되기 때문이다.
 4. **판정과 승인:** `SyncPlanner`로 판정한다. Base가 있는데 Local이나 Remote가 0개면 빈 쪽 사유, `Hold`면 Hold 사유. 사유가 하나라도 있으면 토큰(사유 태그들 + 정렬된 영향 `EntryKey` 목록의 BLAKE3 앞 12 hex)을 계산하고, `accept_token`이 그 토큰과 같지 않으면 `NeedsApproval`로 끝낸다(무변경). 같으면 이번 실행에 한해 모든 사유를 통과한다.
@@ -241,9 +244,10 @@ impl SyncEngine {
 6. **장부 커밋과 복구:** 새 장부의 `updated_at_ms = now_ms.max(읽은 장부의 updated_at_ms.saturating_add(1))`, `writer_device = device_name`. `If-Match`에는 이번 라운드에서 읽은 ETag를 쓴다(처음이면 `IfNotExists`). 커밋이 실패하면(412든 전송 오류든) 장부를 다시 읽는다.
    * 다시 읽은 장부가 이번 라운드에서 시도한 장부 중 하나와 같으면 그 시도가 커밋된 것으로 보고 그 계획으로 7을 진행한다.
    * 다르면 2부터 다시 판정한다. 커밋 시도는 라운드당 최대 3회, 넘으면 `CommitContention`.
+   * 다시 읽은 장부의 ETag가 커밋 조건으로 쓴 ETag와 같고(원격이 움직이지 않음) 실패가 `PreconditionFailed`가 아니면 경합이 아니다. 다시 시도하지 않고 원래 오류로 끝낸다(조건부 쓰기는 자동 재시도하지 않는다, engineering-rules §5.2).
    * `Unauthorized`면 바로 끝낸다. 다시 읽기도 실패하면 로컬·인덱스를 바꾸지 않고 오류로 끝낸다.
-7. **로컬 반영 (전역 단계 순서):** 로컬 삭제(폴더는 하위부터, 빈 폴더만) → 충돌 사본 이름 바꾸기 → 폴더 만들기 → 다운로드. 지우기·덮어쓰기·이름 바꾸기 직전에 판정 당시 상태와 같은지 다시 확인한다. 다운로드는 임시 파일 → `sync_all` → 해시 확인 → 수정 시각을 원격 `mtime_ns`로 설정 → 그 뒤 `metadata()`로 크기·시각 기록 → 새 경로는 대상이 없을 때만, 덮어쓰기는 재확인 통과 뒤에만 교체.
+7. **로컬 반영 (전역 단계 순서):** 로컬 삭제(폴더는 하위부터, 빈 폴더만) → 충돌 사본 이름 바꾸기 → 폴더 만들기 → 다운로드. 폴더 만들기에는 계획의 폴더뿐 아니라, 다운로드·충돌 대상의 조상 중 로컬에 없고 원격에 있는 폴더(R6으로 op 없이 남은 폴더)도 부모부터 포함한다. 이렇게 만든 폴더는 판정 보류로 보고하지 않고 인덱스에 폴더로 기록한다. 지우기·덮어쓰기·이름 바꾸기 직전에 판정 당시 상태와 같은지 다시 확인한다. 다운로드는 임시 파일 → `sync_all` → 해시 확인 → 수정 시각을 원격 `mtime_ns`로 설정 → 그 뒤 `metadata()`로 크기·시각 기록 → 새 경로는 대상이 없을 때만, 덮어쓰기는 재확인 통과 뒤에만 교체.
    * **건너뛰기 전파:** 한 키를 건너뛰면 같은 키의 뒤 단계와 그 하위의 생성류도 건너뛴다(충돌의 이름 바꾸기가 안 되면 원격본 다운로드도 안 함, R11 타입 변경에서 삭제가 안 되면 생성도 안 함).
    * **오류 범위:** 키 하나의 I/O 실패와 재확인 실패는 그 키만 `skipped`에 넣고 계속한다.
-8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다.
-9. **보고:** `skipped`에는 7의 건너뛴 키와, op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`), 3에서 이름 문제로 뺀 키를 담는다.
+8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 단 재확인에서 `ChangedBeforeApply`가 나온 키에 Base 행이 있으면, 그 행의 `local_hash`만 비워(`None`) 다음 스캔이 크기·시각이 같아도 파일을 다시 읽게 한다(해시 캐시 무효화). 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 이번 라운드에 반영하지 못한 원격 변경이 있을 수 있는 사유(`ChangedBeforeApply`, `Io`, `Undecidable`)로 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다. 매 라운드 그대로 반복되는 제외 사유(`Symlink`, `Unreadable`, `InvalidName`, `CaseCollision`, `FileTooLarge`)는 막지 않는다(막으면 `last_etag`가 영영 오르지 않는다).
+9. **보고:** `skipped`에는 7의 건너뛴 키와, op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`), 3에서 이름 문제로 뺀 키를 담는다. `NeedsApproval` 보고에도 제외 집합의 보고와 `FileTooLarge`를 담는다. 스캔이 키로 나타낼 수 없어 건너뛴 이름은 `unrepresentable`에 담는다.
