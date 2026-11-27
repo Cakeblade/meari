@@ -75,6 +75,29 @@ pub trait ObjectStore: Send + Sync {
 ### 인터페이스 계약 및 불변식
 1. **원자적 선행 조건 보장:** `WriteCondition::IfMatch(expected)`로 두 클라이언트가 동시에 같은 `key`에 `put_stream`을 호출했을 때, 최대 하나만 성공(`Ok(new_etag)`)하고 나머지는 반드시 `Err(StorageError::PreconditionFailed)`를 반환해야 한다.
 2. **키 생성 규칙 분리:** 블롭 키(`blobs/<algo_tag>/<prefix>/<hex_digest>`)와 장부 키(`vaults/<vault_id>/manifest`)는 순수 헬퍼 함수로 고정하여 어댑터마다 경로가 달라지지 않게 한다.
+3. **ETag의 의미:** 객체 내용이 바뀌면 ETag가 바뀐다. 같은 내용을 다시 쓰면 같은 ETag가 나올 수 있다(R2·S3의 단일 `PUT` ETag는 내용의 MD5다). 따라서 호출자는 "쓸 때마다 새 ETag"에 기대지 않는다. 장부는 커밋할 때마다 `updated_at_ms`가 커지므로 내용이 늘 달라진다(daemon/interface.md §5). "쓸 때마다 새 ETag"와 "지웠다 다시 만든 객체는 옛 ETag를 거부"는 `InMemoryObjectStore`만의 성질이다.
+4. **확정 조건:** `put_stream`은 `body`를 오류 없이 끝(EOF)까지 읽었고 읽은 바이트 수가 `content_len`과 같을 때만 객체를 확정한다. 읽기 오류나 길이 불일치면 오류를 돌려주고 그 키에 아무것도 남기지 않는다(기존 객체는 그대로, 멀티파트는 중단). 호출자는 이 성질을 이용해 업로드 중 내용 검증에 실패하면 읽기 오류를 내어 확정을 막는다.
+5. **조건부 쓰기 크기:** `IfMatch`·`IfNotExists` 쓰기는 한 번의 `PUT`으로 보내며 `content_len`이 `MAX_MANIFEST_BYTES`(§3) 이하여야 한다. 넘으면 `Other`.
+
+### S3 어댑터 (`S3ObjectStore`, M2)
+* **클라이언트 두 개:** 블롭용(멱등 요청 자동 재시도, 연결 타임아웃 + 유휴 타임아웃, 전체 시간 제한 없음)과 장부 조건부 쓰기용(자동 재시도 0, 전체 시간 제한 있음). 조건부 쓰기의 결과를 모르면 호출자가 다시 읽어 판단한다.
+* **큰 업로드:** `content_len`이 8 MiB 이하면 한 번의 `PUT`, 넘으면 8 MiB 파트로 멀티파트 스트리밍 업로드. 마지막을 뺀 모든 파트는 정확히 8 MiB(R2 요구). 실패하면 멀티파트를 중단한다. 파트 수 상한(10,000)을 넘는 크기는 `Other`.
+* **다운로드:** 응답 바디를 통째로 담지 않고 `ByteStream`으로 흘려 준다.
+* **요청 방식:** 경로 방식(path-style) 요청. 평문 HTTP는 설정에서 명시적으로 허용했을 때만(루프백 MinIO 등).
+* **오류 대응표** (`object_store` 0.14 기준):
+
+  | `object_store::Error` | `StorageError` |
+  |---|---|
+  | `NotFound` | `NotFound` |
+  | `Precondition`, `AlreadyExists` (조건부 쓰기에서만) | `PreconditionFailed` |
+  | `Precondition`, `AlreadyExists` (그 밖의 연산) | `Other` |
+  | `PermissionDenied`, `Unauthenticated` | `Unauthorized` |
+  | `Generic` 중 원인 사슬에 `HttpError`(연결·타임아웃·중단)가 있는 것 | `TransientNetwork` |
+  | 그 밖의 `Generic`, 나머지 변형 | `Other` |
+  | 성공 응답에 ETag가 없음 | `Other` |
+
+  `object_store`는 재시도를 다 쓴 오류의 HTTP 상태 코드를 공개하지 않아 5xx·429와 400을 구분할 수 없다. 그래서 전송 오류가 아닌 `Generic`은 모두 `Other`다.
+* **비밀값:** 비밀 키는 가린 뉴타입으로 들고, `S3ObjectStore`·`S3Config`의 `Debug`는 직접 구현한다(engineering-rules §5.1).
 
 ---
 
@@ -113,4 +136,5 @@ pub trait ManifestCodec: Send + Sync {
 ### 인터페이스 계약 및 불변식
 * **왕복 동치성 (Round-trip Equivalence):** `decode(encode(&m)) == m`이 항상 성립해야 하며, 인코딩 시 `entries`가 정렬되어 있지 않더라도 코덱(또는 생성자) 경계에서 `(parent_dir, name)` 정렬 상태를 강제한다.
 * **키 유일성:** `entries`에 같은 `(parent_dir, name)`이 둘 이상 있으면 `encode`·`decode` 모두 `CodecError::DuplicateEntry`로 거부한다(중복을 받아들이면 읽는 쪽이 그중 하나를 조용히 고르게 된다). 키는 바이트 단위로 비교한다: 대소문자만 다른 이름(`A.txt`·`a.txt`)과 다른 폴더의 같은 이름은 서로 다른 키다. `trash`는 같은 경로가 여러 번 지워질 수 있으므로 검사하지 않는다.
+* **크기 상한:** `meari-core`의 상수 `MAX_MANIFEST_BYTES`(64 MiB) 하나를 쓴다. `decode`는 압축을 푼 크기가 상한을 넘는 순간 멈추고 `CodecError::ManifestTooLarge { limit }`를 돌려준다(압축 폭탄 방지). `encode`도 결과가 상한을 넘으면 같은 오류를 돌려준다(자기가 못 읽는 장부를 쓰지 않도록). 원격 장부를 내려받는 쪽도 같은 상한으로 읽기를 자른다.
 * **다중 디코더 호환:** 새로운 기본 인코더 알고리즘으로 변경하더라도 `decode`는 이전 `Serializer ID`와 `Compressor ID` 조합을 읽을 수 있도록 유지해 무중단 전환을 보장한다.

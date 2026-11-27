@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -24,7 +24,11 @@ meari-engine = { path = "crates/meari-engine" }
 # Shared external crates
 async-trait = "0.1"
 blake3 = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+# S3-compatible client for R2 (M2, U1). The default `fs` feature is not needed.
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +36,7 @@ serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.13"

@@ -34,6 +34,22 @@ pub struct SearchQuery {
     pub keyword: String,                 // 대소문자 무시 파일명 부분/접두어 검색어
     pub limit: usize,
 }
+
+/// 볼트가 가리키는 원격 저장소 (M2). 생성할 때 정규화한다.
+pub struct RemoteIdentity {
+    pub endpoint: String,                // 스킴·호스트 소문자, 끝의 '/' 없음
+    pub bucket: String,
+}
+
+/// 볼트 등록 정보 (`vaults` 행)
+pub struct VaultRecord {
+    pub vault_id: String,
+    pub local_path: String,              // 호출자가 정규화(canonicalize)한 절대 경로
+    pub remote: RemoteIdentity,          // M2 추가
+    pub last_etag: Option<String>,
+    pub filter_preset: bool,
+    pub state: VaultState,
+}
 ```
 
 ### 트레이트 명세
@@ -71,12 +87,36 @@ pub trait StateIndex: Send + Sync {
         mutations: &[IndexMutation],
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
+
+    /// [볼트 등록] (M2) 새 볼트를 등록한다
+    fn register_vault(
+        &self,
+        vault_id: &str,
+        local_path: &str,
+        remote: &RemoteIdentity,
+    ) -> Result<(), IndexError>;
+
+    /// [볼트 조회] (M2) 미등록이면 Ok(None)
+    fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError>;
+
+    /// [볼트 목록] (M2) vault_id 오름차순
+    fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
+
+    /// [Base 전체] (M2) 볼트의 모든 항목을 (parent_dir, name) BINARY 오름차순으로 반환
+    fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
 }
 ```
 
 ### 성능 및 동작 계약
 1. **직속 리스팅 격리:** `list_dir`은 하위 손자 디렉터리를 순회해서는 안 되며, 결과 건수(`k`)에 비례하는 시간(`O(log N + k)` 이하) 안에 응답해야 한다.
 2. **원자성:** `apply_batch` 실행 중 오류가 발생하면 일부 행만 반영되지 않고 전체 변경이 롤백되어야 한다.
+3. **행은 Base만 (M2):** 인덱스의 `entries` 행은 마지막으로 원격과 합의한 항목(Base)만 담는다. 아직 원격에 올리지 않은 로컬 새 파일에는 행이 없다. 행의 `local_hash`·`size`·`mtime_ns`는 다음 스캔에서 해시를 재사용하기 위한 기록이다.
+4. **볼트 등록 (M2):**
+   * 같은 `vault_id`가 이미 있으면 `IndexError::VaultAlreadyExists`.
+   * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 경로 정규화(canonicalize)는 호출자가 한다.
+   * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
+5. **미등록 볼트:** `list_entries`·`apply_batch`는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
+6. **SQLite 파일 DB (M2):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 스키마 버전은 `PRAGMA user_version`으로 관리한다: 0(새 DB)이면 스키마를 만들고 1로 설정, 1이면 그대로, 1보다 크면 "더 새 버전이 만든 DB"로 열기를 거부(`IndexError::Backend`). 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
 
 ---
 
@@ -129,3 +169,81 @@ pub trait PathFilter: Send + Sync {
     fn evaluate(&self, ctx: &FilterContext<'_>) -> FilterDecision;
 }
 ```
+
+---
+
+## 5. 동기화 라운드 (`SyncEngine::sync_once`, M2)
+
+볼트 하나를 한 번 동기화한다. M2의 `meari sync`와 M3 데몬이 같은 라운드를 쓴다. 타입은 `meari-engine`에 두고, 아래 모양을 M2-d 계약 테스트로 고정한다(세부 이름은 그때 확정).
+
+### 입출력 모양
+```rust
+pub struct SyncOptions {
+    pub device_name: String,              // 충돌 사본 이름과 장부 writer_device. Windows 규칙까지 검증된 값
+    pub remote: RemoteIdentity,           // 이번 실행의 설정(정규화됨). 등록 값과 다르면 오류
+    pub safety_limits: SafetyThresholds,
+    pub accept_token: Option<String>,     // 사용자가 승인한 토큰
+}
+
+pub enum SyncOutcome {
+    Completed,
+    /// 원격·로컬·인덱스 무변경. 사유를 모두 모아 한 번에 보고한다
+    NeedsApproval { reasons: Vec<ApprovalReason>, token: String },
+}
+
+pub enum ApprovalReason {
+    Hold { reason: HoldReason, affected_count: usize, affected_bytes: u64, summary_path: String },
+    EmptyLocal { base_count: usize },     // Base가 있는데 로컬 루트가 비었다
+    EmptyRemote { base_count: usize },    // Base가 있는데 원격 장부가 비었다(또는 없다)
+}
+
+pub struct SyncReport {
+    pub outcome: SyncOutcome,
+    pub uploaded: usize, pub downloaded: usize, pub local_deleted: usize,
+    pub remote_trashed: usize, pub conflicts: usize, pub base_updated: usize,
+    pub skipped: Vec<SkippedEntry>,       // 조용히 동기화되지 않는 파일을 남기지 않는다
+    pub final_etag: Option<ETag>,
+}
+
+pub struct SkippedEntry { pub key: EntryKey, pub reason: SkipReason }
+
+pub enum SkipReason {
+    Undecidable,                          // R4·R11·R12로 판정을 보류함
+    Unreadable,                           // 권한·잠금으로 읽지 못함
+    ChangedBeforeApply,                   // 직전 재확인에서 판정 당시와 달라짐
+    InvalidName,                          // 이 OS에서 쓸 수 없는 원격 이름
+    CaseCollision,                        // 같은 폴더에서 대소문자만 다른 원격 이름 (Windows)
+    FileTooLarge { size: u64, limit: u64 },
+    Io(String),                           // 그 키 하나의 I/O 실패(블롭 없음, 해시 불일치 등)
+}
+
+pub enum EngineError {
+    // 하위 오류: Storage, Codec, Index, Io
+    VaultNotFound(String),
+    RootMissing(String),                  // 볼트 루트가 없거나 폴더가 아님
+    RemoteMismatch { registered: RemoteIdentity, configured: RemoteIdentity },
+    CommitContention { attempts: u32 },   // 412 재판정 3회 초과
+    FileChangedDuringUpload { path: String },
+}
+
+impl SyncEngine {
+    pub async fn sync_once(&self, vault_id: &str, options: &SyncOptions)
+        -> Result<SyncReport, EngineError>;
+}
+```
+
+### 라운드 순서와 불변식
+1. **준비:** 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
+2. **세 쪽 수집:** 스캔(Local) → `list_entries`(Base) → 장부 `GET`(Remote, `MAX_MANIFEST_BYTES`로 읽기를 자름). 장부 `NotFound`는 그 볼트의 `last_etag`가 없고 Base도 비었을 때만 빈 장부로 본다. 그 밖의 `NotFound`는 `EmptyRemote` 승인 사유다.
+3. **제외 집합:** 표식 파일(`pyvenv.cfg` 등)은 세 쪽의 합집합으로 판단하고, 제외된 폴더의 하위와 내장 필터에 걸린 키, 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키, 읽을 수 없는 폴더의 하위를 **세 쪽 모두에서** 뺀 뒤 판정한다. 한쪽에서만 빼면 삭제로 판정되기 때문이다.
+4. **판정과 승인:** `SyncPlanner`로 판정한다. Base가 있는데 Local이나 Remote가 0개면 빈 쪽 사유, `Hold`면 Hold 사유. 사유가 하나라도 있으면 토큰(사유 태그들 + 정렬된 영향 `EntryKey` 목록의 BLAKE3 앞 12 hex)을 계산하고, `accept_token`이 그 토큰과 같지 않으면 `NeedsApproval`로 끝낸다(무변경). 같으면 이번 실행에 한해 모든 사유를 통과한다.
+5. **블롭 선행 업로드:** 업로드·충돌 사본의 블롭을 먼저 올린다. 원격에 이미 있으면(`head`) 건너뛴다. 업로드는 파일 리더를 감싸 해시와 바이트 수를 세고, `content_len`에 닿았을 때 해시가 계획과 다르거나 바이트가 더 있으면 읽기 오류를 내어 저장소가 객체를 확정하지 못하게 한다(storage §2 확정 조건). 이 경우 라운드는 `FileChangedDuringUpload`로 중단한다. 그 밖의 업로드 실패도 라운드를 중단한다. 커밋 전 중단은 로컬·인덱스를 바꾸지 않는다.
+6. **장부 커밋과 복구:** 새 장부의 `updated_at_ms = now_ms.max(읽은 장부의 updated_at_ms.saturating_add(1))`, `writer_device = device_name`. `If-Match`에는 이번 라운드에서 읽은 ETag를 쓴다(처음이면 `IfNotExists`). 커밋이 실패하면(412든 전송 오류든) 장부를 다시 읽는다.
+   * 다시 읽은 장부가 이번 라운드에서 시도한 장부 중 하나와 같으면 그 시도가 커밋된 것으로 보고 그 계획으로 7을 진행한다.
+   * 다르면 2부터 다시 판정한다. 커밋 시도는 라운드당 최대 3회, 넘으면 `CommitContention`.
+   * `Unauthorized`면 바로 끝낸다. 다시 읽기도 실패하면 로컬·인덱스를 바꾸지 않고 오류로 끝낸다.
+7. **로컬 반영 (전역 단계 순서):** 로컬 삭제(폴더는 하위부터, 빈 폴더만) → 충돌 사본 이름 바꾸기 → 폴더 만들기 → 다운로드. 지우기·덮어쓰기·이름 바꾸기 직전에 판정 당시 상태와 같은지 다시 확인한다. 다운로드는 임시 파일 → `sync_all` → 해시 확인 → 수정 시각을 원격 `mtime_ns`로 설정 → 그 뒤 `metadata()`로 크기·시각 기록 → 새 경로는 대상이 없을 때만, 덮어쓰기는 재확인 통과 뒤에만 교체.
+   * **건너뛰기 전파:** 한 키를 건너뛰면 같은 키의 뒤 단계와 그 하위의 생성류도 건너뛴다(충돌의 이름 바꾸기가 안 되면 원격본 다운로드도 안 함, R11 타입 변경에서 삭제가 안 되면 생성도 안 함).
+   * **오류 범위:** 키 하나의 I/O 실패와 재확인 실패는 그 키만 `skipped`에 넣고 계속한다.
+8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다.
+9. **보고:** `skipped`에는 7의 건너뛴 키와, op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`), 3에서 이름 문제로 뺀 키를 담는다.

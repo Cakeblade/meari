@@ -67,14 +67,14 @@
      * [해결] 보류 결정 2 (문서 중복 정리): `CODING_STANDARDS.md`·`RUST_GUIDELINES.md`를 [engineering-rules.md](./engineering-rules.md) 하나로 흡수하고 공개 Rust 지침(Rust API Guidelines, Microsoft Pragmatic Rust Guidelines 등)으로 보충했다. 코드 주석 언어는 영어로 통일했다. `unwrap_used`·`expect_used` 린트를 추가했고(테스트는 `clippy.toml`로 예외), `todo`·`unimplemented` 린트는 M1-d가 끝나 `todo!()`가 모두 사라진 뒤 추가했다. [AGENTS.md](../AGENTS.md)는 린트로 강제할 수 없는 규칙만 남기도록 줄였다.
    * **M2 (진행 중):** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인. 단계 계획·결정 사항은 [plans/M2.md](./plans/M2.md)(v3, 2026-11-27 승인).
      * 사용자 확정 결정 U1~U8 (2026-11-27, [reviews/M2-plan-proposal.md](./reviews/M2-plan-proposal.md) §2 기준): U1 `object_store` 0.14(`aws`만), U2 R2 테스트 전용 버킷 + 그 버킷 전용 `Object Read & Write` 토큰(버킷 준비 완료), U3 환경 변수 + CLI 플래그, U4 외래 키 `ON DELETE CASCADE` + `user_version`, U5 승인 토큰 + 종료 코드 3, U6 볼트별 원격 식별자, U7 MSRV 1.89 + `File::try_lock`, U8 78 GiB 초과 파일은 건너뛰고 보고.
-     * M2-0 준비 (리드): 규범 보강(로그·비밀값, 네트워크, 파일시스템, 이름 검증), 계약 문서 갱신(storage·daemon interface, data-spec), MSRV·의존성 반영 ← **진행 중**
-     * M2-a 기반 보강: 장부 크기 상한, `StateIndex` 볼트 API·외래 키, `Blake3Hasher` 계약 테스트
+     * [완료] M2-0 준비 (리드): 규범 보강(engineering-rules §5.1 로그·비밀값, §5.2 네트워크, §5.3 파일시스템과 이름), 계약 문서 갱신(storage interface §2·§3, daemon interface §2·§5 동기화 라운드 신설, data-spec), MSRV 1.89, 의존성 추가와 `cargo fetch`
+     * M2-a 기반 보강: 장부 크기 상한, `StateIndex` 볼트 API·외래 키, `Blake3Hasher` 계약 테스트 ← **다음 차례 (사용자 승인 대기)**
      * M2-b S3 어댑터 (`object_store`, 공용 저장소 계약 묶음, 실제 R2 검증)
      * M2-c 로컬 파일시스템 계층 (스캐너, 원자적 반영 부품)
      * M2-d 동기화 라운드 (`SyncEngine::sync_once`: 순수 함수, 라운드 전반·후반)
      * M2-e CLI와 실제 R2 수동 확인
    * **현재 위치 (2026-11-27)**
-     * M2 계획 승인. M2-0 진행 중.
+     * M2 계획 승인, M2-0 완료. M2-0 커밋과 M2-a 시작 승인을 기다리는 중이다.
      * 이어서 할 때: 새 세션에서는 [CLAUDE.md](../CLAUDE.md)가 자동으로 읽힌다. [plans/M2.md](./plans/M2.md)의 해당 단계 절부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 어드바이저 검토(K1~K10)는 [plans/M2.md](./plans/M2.md)에 반영해 두었다.
      * 다른 PC 환경: [plans/M2.md](./plans/M2.md) "다른 PC에서 이어서 할 때". 워커를 쓰려면 Codex 데스크톱 앱(`gpt-6.1-sol`)이 필요하다. 워커 보고에 `[권한]` 경고가 뜨면 해당 파일을 `icacls <파일> /reset`으로 고친다.
      * R2 자격 증명 환경 변수: `MEARI_S3_ENDPOINT`·`MEARI_S3_REGION`(`auto`)·`MEARI_S3_BUCKET`·`MEARI_S3_ACCESS_KEY_ID`·`MEARI_S3_SECRET_ACCESS_KEY`·`MEARI_DEVICE_NAME`. 값은 저장소·OneDrive 폴더 안에 두지 않는다.

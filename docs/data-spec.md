@@ -26,13 +26,18 @@
 
 ## 3. 기본 로컬 인덱스 구현체: SQLite 스키마 (`state.db`)
 
-운영체제 데이터 경로에 위치하는 단일 SQLite DB(`WAL` 모드 활성화)에서 모든 볼트와 이슈 상태를 관리한다.
+운영체제 데이터 경로(Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`)에 위치하는 단일 SQLite DB(`WAL` 모드 활성화)에서 모든 볼트와 이슈 상태를 관리한다.
+
+* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 0(새 DB)이면 아래 스키마를 만들고 1로 설정, 1이면 그대로 열고, 1보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
+* **외래 키:** 연결마다 `PRAGMA foreign_keys = ON`. `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하며 볼트를 지우면 함께 지워진다(`ON DELETE CASCADE`).
 
 ### ① 볼트 등록 테이블 (`vaults`)
 ```sql
 CREATE TABLE vaults (
-    vault_id        TEXT PRIMARY KEY,
+    vault_id        TEXT PRIMARY KEY,       -- [a-z0-9_-], 오브젝트 키에 들어간다
     local_path      TEXT NOT NULL UNIQUE,   -- 정규화된 로컬 절대 경로
+    remote_endpoint TEXT NOT NULL,          -- 정규화된 S3 엔드포인트 (스킴·호스트 소문자, 끝 '/' 없음)
+    remote_bucket   TEXT NOT NULL,          -- 버킷 이름. 동기화 설정과 다르면 거부한다
     last_etag       TEXT,                   -- 마지막으로 동기화 완료한 원격 manifest의 ETag
     filter_preset   INTEGER NOT NULL DEFAULT 1, -- 기본 내장 필터 활성 여부
     state           INTEGER NOT NULL DEFAULT 0  -- 0: 정상, 1: 동기화 중, 2: 보류(Hold)
@@ -44,7 +49,7 @@ CREATE TABLE vaults (
 
 ```sql
 CREATE TABLE entries (
-    vault_id    TEXT NOT NULL,
+    vault_id    TEXT NOT NULL REFERENCES vaults(vault_id) ON DELETE CASCADE,
     parent_dir  TEXT NOT NULL,          -- 예: "" (루트), "2026/papers"
     name        TEXT NOT NULL,          -- 예: "draft.pdf", "figures"
     is_dir      INTEGER NOT NULL,       -- 1: 디렉터리, 0: 일반 파일
@@ -75,7 +80,7 @@ CREATE INDEX idx_entries_hash ON entries (base_hash) WHERE base_hash IS NOT NULL
 ```sql
 CREATE TABLE inbox_issues (
     issue_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    vault_id    TEXT NOT NULL,
+    vault_id    TEXT NOT NULL REFERENCES vaults(vault_id) ON DELETE CASCADE,
     kind        INTEGER NOT NULL,       -- 1: CONFLICT, 2: BLOCKED, 3: MASS_CHANGE_HOLD, 4: TRASH_FULL
     target_path TEXT NOT NULL,
     detail_msg  TEXT NOT NULL,
