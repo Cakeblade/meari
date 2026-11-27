@@ -49,7 +49,10 @@ impl ContentHasher for Blake3Hasher {
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
+            let chunk = buf.get(..n).ok_or_else(|| {
+                std::io::Error::other("reader reported more bytes than requested")
+            })?;
+            hasher.update(chunk);
             let read_bytes = u64::try_from(n).map_err(std::io::Error::other)?;
             total_bytes = total_bytes.saturating_add(read_bytes);
         }

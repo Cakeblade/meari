@@ -20,6 +20,7 @@ const VAULT_COLUMNS: &str =
     "vault_id, local_path, remote_endpoint, remote_bucket, last_etag, filter_preset, state";
 
 /// Default local index backed by a single WAL-mode `SQLite` database.
+#[derive(Debug)]
 pub struct SqliteStateIndex {
     conn: Mutex<Connection>,
 }

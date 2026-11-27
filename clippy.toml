@@ -1,10 +1,15 @@
-# Tests may use .expect("reason"), panic!, and dbg!, while .unwrap() stays banned
-# so failed assertions always carry context (engineering-rules §4).
+# Tests may use .expect("reason"), panic!, dbg!, print macros, and indexing, while .unwrap()
+# stays banned so failed assertions always carry context (engineering-rules §4).
+# These exemptions cover #[test] functions and #[cfg(test)] modules, not plain helper
+# functions in tests/*.rs (engineering-rules §7.2).
 # Lint levels live in the workspace Cargo.toml ([workspace.lints.clippy]).
 allow-expect-in-tests = true
 allow-unwrap-in-tests = false
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
+type-complexity-threshold = 200
 
 # Keep built-in valid doc identifiers ("..") and add Meari stack proper nouns
 # so clippy::doc_markdown does not force backticks on prose names.

@@ -14,6 +14,14 @@ pub struct DefaultSyncPlanner {
     namer: Arc<dyn ConflictNamer>,
 }
 
+impl std::fmt::Debug for DefaultSyncPlanner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DefaultSyncPlanner")
+            .finish_non_exhaustive()
+    }
+}
+
 impl DefaultSyncPlanner {
     pub fn new(namer: Arc<dyn ConflictNamer>) -> Self {
         Self { namer }

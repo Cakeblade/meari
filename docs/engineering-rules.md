@@ -234,6 +234,9 @@ cargo test --workspace
 # Cargo.toml
 [workspace.lints.rust]
 unsafe_code = "forbid"
+non_ascii_idents = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+missing_debug_implementations = "warn"   # 트레이트 객체를 담은 타입은 Debug를 직접 구현
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -246,6 +249,16 @@ todo = "deny"
 unimplemented = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+print_stdout = "deny"            # 출력은 tracing이나 명시한 writer로
+print_stderr = "deny"
+exit = "deny"                    # 종료는 바이너리의 ExitCode만
+mem_forget = "deny"
+await_holding_lock = "deny"
+let_underscore_must_use = "deny" # §4 오류를 삼키지 않는다
+indexing_slicing = "deny"        # §4 검증 없는 인덱싱 금지
+string_slice = "deny"            # 문자열 바이트 범위 자르기도 같은 이유로
+wildcard_enum_match_arm = "deny" # §3.2 enum을 _ =>나 이름 붙인 나머지 갈래로 뭉뚱그리지 않는다
+clone_on_ref_ptr = "deny"        # §5 Arc::clone(&x)로 공유를 드러낸다
 # 계약이 정한 이름·문서 형식과 겹치는 pedantic 항목만 끈다
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
@@ -258,12 +271,16 @@ allow-expect-in-tests = true
 allow-unwrap-in-tests = false
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
+type-complexity-threshold = 200
 doc-valid-idents = ["SQLite", "MinIO", "Cloudflare", "HTMX", ".."]
 disallowed-types = [
     { path = "tokio::sync::Mutex", reason = "prefer std::sync::Mutex unless the guard must be held across .await (engineering-rules §5)" },
 ]
 ```
 * `todo!()`·`unimplemented!()` 자리표시는 커밋하지 않는다. 계약 테스트를 먼저 쓸 때 필요한 뼈대도 구현을 맡기기 전 짧은 기간에만 두고, 그 사이 검증은 워커 실행 중에만 일어나므로 린트에 걸리지 않게 한다(뼈대가 필요하면 리드가 해당 작업과 같은 턴에 워커를 띄운다).
+* 이 구성은 공개 저장소 rust-magic-linter(AI 보조 개발용 엄격한 clippy 설정)를 참고해 2026-11-27에 보강했다. 그쪽에서 가져오지 않은 것과 이유: `panic_in_result_fn`(`Result`를 돌려주는 테스트의 `assert!`에 걸리는데 테스트 예외 설정이 없다. 프로덕션의 패닉은 `panic`·`unwrap_used` 등이 이미 막는다), `nursery`·`cargo` 그룹(오탐과 메타데이터 요구가 많다), `cognitive_complexity`(nursery. 프로덕션 코드는 기준 15에서 걸리는 곳이 없고 긴 시나리오 테스트만 걸린다. 함수 길이는 pedantic의 `too_many_lines`가 본다), 그쪽이 끄는 pedantic 항목들(`cast_*`, `doc_markdown` 등은 우리 규범상 켜 둔다).
 * 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 근본 원인을 고친다. 정말 불가피하면 가장 좁은 범위에 `#[expect(lint, reason = "...")]`로 이유를 남긴다(`#[expect]`는 경고가 사라지면 알려 준다). `unsafe`는 워크스페이스에서 `forbid`다.
 * `clippy.toml`의 테스트 예외는 `#[test]` 함수와 `#[cfg(test)]` 모듈에만 적용되고, 통합 테스트(`tests/*.rs`)의 일반 보조 함수에는 적용되지 않는다. 보조 함수는 `Result`를 돌려주고 `?`로 전파하는 것을 먼저 고려하고, 불가피한 `panic!`·`.expect()`에는 `#[expect(clippy::panic, reason = "...")]`처럼 이유를 남긴다(`assert!` 계열은 린트 대상이 아니다).
 

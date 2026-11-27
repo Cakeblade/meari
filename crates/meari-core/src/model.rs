@@ -1,7 +1,5 @@
 //! Common primitive data models, path helpers, and object key conventions.
 
-use std::fmt::Write as _;
-
 use serde::{Deserialize, Serialize};
 
 /// Object key for the lightweight remote vault directory index.
@@ -49,7 +47,12 @@ impl TaggedHash {
     pub fn hex_digest(&self) -> String {
         let mut out = String::with_capacity(self.digest.len() * 2);
         for byte in &self.digest {
-            let _ = write!(out, "{byte:02x}");
+            for nibble in [byte >> 4, byte & 0x0f] {
+                // A nibble is always below 16, so this always yields a lowercase digit.
+                if let Some(digit) = char::from_digit(u32::from(nibble), 16) {
+                    out.push(digit);
+                }
+            }
         }
         out
     }
@@ -113,7 +116,7 @@ pub fn join_rel_path(parent_dir: &str, name: &str) -> String {
 /// `blobs/<algo_tag>/<prefix>/<hex_digest>`.
 pub fn blob_object_key(hash: &TaggedHash) -> String {
     let hex = hash.hex_digest();
-    let prefix = if hex.len() >= 2 { &hex[..2] } else { &hex };
+    let prefix = hex.get(..2).unwrap_or(hex.as_str());
     format!("blobs/{}/{prefix}/{hex}", hash.algo)
 }
 

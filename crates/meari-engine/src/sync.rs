@@ -32,3 +32,10 @@ pub struct SyncEngine {
     pub hasher: Arc<dyn ContentHasher>,
     pub path_filter: Arc<dyn PathFilter>,
 }
+
+impl std::fmt::Debug for SyncEngine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is a swappable trait object without a meaningful Debug form.
+        formatter.debug_struct("SyncEngine").finish_non_exhaustive()
+    }
+}

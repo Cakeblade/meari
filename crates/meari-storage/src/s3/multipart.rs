@@ -11,9 +11,10 @@ pub(super) async fn upload(
     content_len: u64,
 ) -> Result<ETag, StorageError> {
     let result = upload_parts(upload, body, content_len).await;
-    if result.is_err() {
-        // Cleanup failure must not hide the original upload or body error.
-        let _ = upload.abort().await;
+    if result.is_err() && upload.abort().await.is_err() {
+        // Cleanup failure must not hide the original upload or body error. The bucket drops
+        // the leftover parts by its incomplete-upload lifecycle rule.
+        tracing::warn!("could not abort the failed multipart upload");
     }
     result
 }

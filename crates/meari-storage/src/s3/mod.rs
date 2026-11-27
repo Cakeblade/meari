@@ -67,7 +67,10 @@ impl ObjectStore for S3ObjectStore {
             Ok(meta) => head_meta(meta).map(Some),
             Err(error) => match map_error(error, Operation::Read) {
                 StorageError::NotFound => Ok(None),
-                other => Err(other),
+                error @ (StorageError::PreconditionFailed
+                | StorageError::TransientNetwork(_)
+                | StorageError::Unauthorized(_)
+                | StorageError::Other(_)) => Err(error),
             },
         }
     }
@@ -137,7 +140,10 @@ impl ObjectStore for S3ObjectStore {
             if let Err(error) = self.blobs.delete(&path).await {
                 match map_error(error, Operation::Delete) {
                     StorageError::NotFound => {}
-                    other => return Err(other),
+                    error @ (StorageError::PreconditionFailed
+                    | StorageError::TransientNetwork(_)
+                    | StorageError::Unauthorized(_)
+                    | StorageError::Other(_)) => return Err(error),
                 }
             }
         }

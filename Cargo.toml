@@ -43,6 +43,10 @@ zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+non_ascii_idents = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+# Public types should be debuggable; types holding trait objects implement Debug by hand.
+missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -58,6 +62,19 @@ todo = "deny"
 unimplemented = "deny"
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+# Output goes through tracing or explicit writers, and only the binary decides how to exit.
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+await_holding_lock = "deny"
+# Engineering rules made mechanical: no swallowed results (§4), no unchecked indexing or
+# string slicing (§4), no catch-all arms over enums (§3.2), explicit Arc::clone (§5).
+let_underscore_must_use = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+wildcard_enum_match_arm = "deny"
+clone_on_ref_ptr = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"

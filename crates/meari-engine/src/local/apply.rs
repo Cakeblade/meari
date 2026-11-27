@@ -56,6 +56,18 @@ pub struct Download<'a> {
     pub placement: Placement,
 }
 
+impl std::fmt::Debug for Download<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Download")
+            .field("key", self.key)
+            .field("expected_hash", self.expected_hash)
+            .field("remote_mtime_ns", &self.remote_mtime_ns)
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn write_file(
     root: &Path,
     mut download: Download<'_>,

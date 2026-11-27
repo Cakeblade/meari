@@ -23,6 +23,10 @@ impl Operation {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "object_store::Error is non_exhaustive, so its remaining variants need a catch-all"
+)]
 pub(super) fn map_error(error: Error, operation: Operation) -> StorageError {
     // External error text may carry request details, so messages use only fixed labels:
     // the operation and, for transport failures, the error kind.

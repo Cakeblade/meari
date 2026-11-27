@@ -281,26 +281,36 @@ fn check_payload(
     let key = EntryKey::new("", "x.txt");
     match op {
         Op::Nothing => {}
-        Op::Upload => assert_eq!(Some(&plan.uploads[0].entry), local, "{context}"),
-        Op::Download => assert_eq!(Some(&plan.downloads[0].entry), remote, "{context}"),
-        Op::LocalDelete => assert_eq!(plan.local_deletes[0], key, "{context}"),
-        Op::RemoteTrash => {
-            assert_eq!(Some(&plan.remote_trash_moves[0].entry), remote, "{context}");
-        }
+        Op::Upload => assert_eq!(plan.uploads.first().map(|op| &op.entry), local, "{context}"),
+        Op::Download => assert_eq!(
+            plan.downloads.first().map(|op| &op.entry),
+            remote,
+            "{context}"
+        ),
+        Op::LocalDelete => assert_eq!(plan.local_deletes.first(), Some(&key), "{context}"),
+        Op::RemoteTrash => assert_eq!(
+            plan.remote_trash_moves.first().map(|op| &op.entry),
+            remote,
+            "{context}"
+        ),
         Op::Conflict => {
-            let conflict = &plan.conflicts[0];
-            assert_eq!(Some(&conflict.local_entry), local, "{context}");
-            assert_eq!(Some(&conflict.remote_entry), remote, "{context}");
-            assert_eq!(conflict.conflict_copy_name, "x (dev).txt", "{context}");
+            let conflict = plan.conflicts.first();
+            assert_eq!(conflict.map(|op| &op.local_entry), local, "{context}");
+            assert_eq!(conflict.map(|op| &op.remote_entry), remote, "{context}");
+            assert_eq!(
+                conflict.map(|op| op.conflict_copy_name.as_str()),
+                Some("x (dev).txt"),
+                "{context}"
+            );
         }
-        Op::BaseOnly => assert_eq!(Some(&plan.base_only_updates[0]), local, "{context}"),
-        Op::BaseRemoval => assert_eq!(plan.base_removals[0], key, "{context}"),
+        Op::BaseOnly => assert_eq!(plan.base_only_updates.first(), local, "{context}"),
+        Op::BaseRemoval => assert_eq!(plan.base_removals.first(), Some(&key), "{context}"),
     }
 }
 
 fn assert_sorted(keys: &[EntryKey], list: &str) {
     assert!(
-        keys.windows(2).all(|pair| pair[0] < pair[1]),
+        keys.iter().zip(keys.iter().skip(1)).all(|(a, b)| a < b),
         "{list} not sorted: {keys:?}"
     );
 }

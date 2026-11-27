@@ -19,6 +19,17 @@ pub struct ScanInput<'a> {
     pub hasher: &'a dyn ContentHasher,
 }
 
+impl std::fmt::Debug for ScanInput<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScanInput")
+            .field("vault_id", &self.vault_id)
+            .field("root", &self.root)
+            .field("previous_entries", &self.previous.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ScanResult {
     pub entries: Vec<NodeSnapshot>,
