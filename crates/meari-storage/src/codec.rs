@@ -1,9 +1,11 @@
 //! Self-describing 7-byte envelope [`ManifestCodec`] implementation.
 
+use std::io::Read;
+
 use meari_core::model::{ManifestEntry, VaultManifest};
 use meari_core::storage::{
     CodecError, CompressorId, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SCHEMA_V1,
-    ManifestCodec, SerializerId,
+    MAX_MANIFEST_BYTES, ManifestCodec, SerializerId,
 };
 
 /// Default [`ManifestCodec`] configured with a target serializer and compressor.
@@ -31,7 +33,7 @@ impl ManifestCodec for EnvelopeManifestCodec {
         let compressor_id = supported_compressor_id(self.compressor)?;
         let serialized = serialize_manifest(manifest, self.serializer)?;
         let payload = compress_payload(serialized, self.compressor)?;
-        Ok(write_envelope(&payload, serializer_id, compressor_id))
+        write_envelope(&payload, serializer_id, compressor_id)
     }
 
     fn decode(&self, raw_bytes: &[u8]) -> Result<VaultManifest, CodecError> {
@@ -94,6 +96,7 @@ fn validate_unique_entries(entries: &[ManifestEntry]) -> Result<(), CodecError> 
 }
 
 fn compress_payload(payload: Vec<u8>, compressor: CompressorId) -> Result<Vec<u8>, CodecError> {
+    validate_manifest_size(payload.len())?;
     match compressor {
         CompressorId::None => Ok(payload),
         CompressorId::Zstd => zstd::stream::encode_all(payload.as_slice(), 0)
@@ -102,12 +105,30 @@ fn compress_payload(payload: Vec<u8>, compressor: CompressorId) -> Result<Vec<u8
     }
 }
 
-fn write_envelope(payload: &[u8], serializer_id: u8, compressor_id: u8) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(MANIFEST_HEADER_LEN.saturating_add(payload.len()));
+fn validate_manifest_size(length: usize) -> Result<(), CodecError> {
+    let length = u64::try_from(length).map_err(|_| CodecError::ManifestTooLarge {
+        limit: MAX_MANIFEST_BYTES,
+    })?;
+    if length > MAX_MANIFEST_BYTES {
+        return Err(CodecError::ManifestTooLarge {
+            limit: MAX_MANIFEST_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn write_envelope(
+    payload: &[u8],
+    serializer_id: u8,
+    compressor_id: u8,
+) -> Result<Vec<u8>, CodecError> {
+    let length = MANIFEST_HEADER_LEN.saturating_add(payload.len());
+    validate_manifest_size(length)?;
+    let mut bytes = Vec::with_capacity(length);
     bytes.extend_from_slice(&MANIFEST_MAGIC);
     bytes.extend_from_slice(&[MANIFEST_SCHEMA_V1, serializer_id, compressor_id]);
     bytes.extend_from_slice(payload);
-    bytes
+    Ok(bytes)
 }
 
 fn read_envelope(raw_bytes: &[u8]) -> Result<(SerializerId, CompressorId, &[u8]), CodecError> {
@@ -134,9 +155,21 @@ fn read_envelope(raw_bytes: &[u8]) -> Result<(SerializerId, CompressorId, &[u8])
 
 fn decompress_payload(payload: &[u8], compressor: CompressorId) -> Result<Vec<u8>, CodecError> {
     match compressor {
-        CompressorId::None => Ok(payload.to_vec()),
-        CompressorId::Zstd => zstd::stream::decode_all(payload)
-            .map_err(|error| CodecError::Compression(error.to_string())),
+        CompressorId::None => {
+            validate_manifest_size(payload.len())?;
+            Ok(payload.to_vec())
+        }
+        CompressorId::Zstd => {
+            let decoder = zstd::stream::read::Decoder::new(payload)
+                .map_err(|error| CodecError::Compression(error.to_string()))?;
+            let mut decompressed = Vec::new();
+            decoder
+                .take(MAX_MANIFEST_BYTES.saturating_add(1))
+                .read_to_end(&mut decompressed)
+                .map_err(|error| CodecError::Compression(error.to_string()))?;
+            validate_manifest_size(decompressed.len())?;
+            Ok(decompressed)
+        }
         CompressorId::Lz4 => Err(CodecError::UnsupportedCompressor(CompressorId::Lz4 as u8)),
     }
 }

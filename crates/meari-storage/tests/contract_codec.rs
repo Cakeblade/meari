@@ -3,7 +3,8 @@
 
 use meari_core::model::{ManifestEntry, TaggedHash, TrashEntry, VaultManifest};
 use meari_core::storage::{
-    CodecError, CompressorId, MANIFEST_MAGIC, MANIFEST_SCHEMA_V1, ManifestCodec, SerializerId,
+    CodecError, CompressorId, MANIFEST_MAGIC, MANIFEST_SCHEMA_V1, MAX_MANIFEST_BYTES,
+    ManifestCodec, SerializerId,
 };
 use meari_storage::codec::EnvelopeManifestCodec;
 
@@ -266,6 +267,70 @@ fn keys_differing_by_case_or_parent_are_distinct() {
     let codec = EnvelopeManifestCodec::default();
     let bytes = codec.encode(&manifest).expect("encode");
     assert_eq!(codec.decode(&bytes).expect("decode"), manifest);
+}
+
+fn is_too_large<T>(result: &Result<T, CodecError>) -> bool {
+    matches!(result, Err(CodecError::ManifestTooLarge { limit }) if *limit == MAX_MANIFEST_BYTES)
+}
+
+/// An envelope whose payload is the sample manifest as JSON, padded with trailing whitespace
+/// (still valid JSON) to exactly `payload_len` bytes.
+fn padded_json(
+    payload_len: usize,
+    compressor: CompressorId,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut payload = serde_json::to_vec(&sample_manifest())?;
+    if payload.len() > payload_len {
+        return Err("sample manifest is longer than the padding".into());
+    }
+    payload.resize(payload_len, b' ');
+    let mut raw = header(SerializerId::Json, compressor);
+    match compressor {
+        CompressorId::Zstd => raw.extend(zstd::encode_all(payload.as_slice(), 3)?),
+        CompressorId::None => raw.extend(payload),
+        CompressorId::Lz4 => return Err("LZ4 is not implemented".into()),
+    }
+    Ok(raw)
+}
+
+#[test]
+fn decompressed_size_is_capped() {
+    let limit = usize::try_from(MAX_MANIFEST_BYTES).expect("limit fits in usize");
+    let codec = EnvelopeManifestCodec::default();
+    for compressor in [CompressorId::Zstd, CompressorId::None] {
+        // Exactly at the limit: still a valid manifest.
+        let at_limit = padded_json(limit, compressor).expect("payload");
+        assert_eq!(
+            codec.decode(&at_limit).expect("decode at the limit"),
+            sample_manifest(),
+            "{compressor:?}"
+        );
+        // One byte over. With zstd this is a compression bomb: a few kilobytes that would
+        // inflate past the limit; decoding stops instead of allocating it all.
+        let over_limit = padded_json(limit + 1, compressor).expect("payload");
+        let result = codec.decode(&over_limit);
+        assert!(
+            is_too_large(&result),
+            "{compressor:?}: {:?}",
+            result.as_ref().map(|manifest| manifest.entries.len())
+        );
+    }
+}
+
+#[test]
+fn encode_refuses_a_manifest_readers_would_reject() {
+    // Compresses to almost nothing but would inflate past the limit when decoded, so the
+    // serialized size is what counts, not the compressed size.
+    let mut manifest = sample_manifest();
+    manifest.writer_device = "a".repeat(usize::try_from(MAX_MANIFEST_BYTES).expect("limit"));
+    for (serializer, compressor) in SUPPORTED {
+        let result = codec(serializer, compressor).encode(&manifest);
+        assert!(
+            is_too_large(&result),
+            "{serializer:?}/{compressor:?}: {:?}",
+            result.as_ref().map(Vec::len)
+        );
+    }
 }
 
 #[test]

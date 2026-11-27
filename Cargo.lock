@@ -1137,6 +1137,7 @@ dependencies = [
  "meari-core",
  "meari-index",
  "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

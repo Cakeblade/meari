@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use meari_core::builtin::{DefaultConflictNamer, DefaultSyncPlanner};
 use meari_core::daemon::ContentHasher;
-use meari_core::index::{IndexError, IndexMutation, StateIndex};
+use meari_core::index::{IndexError, IndexMutation, RemoteIdentity, StateIndex};
 use meari_core::model::{
     EntryKey, EntryRecord, ManifestEntry, NodeSnapshot, SyncStatus, TaggedHash, TrashEntry,
     VaultManifest, blob_object_key, manifest_object_key,
@@ -166,14 +166,9 @@ impl Device {
         let path = format!("/devices/{name}/{vault_id}");
         let index = tokio::task::spawn_blocking(move || -> TestResult<_> {
             let index = SqliteStateIndex::open_in_memory()?;
-            index.with_connection(|conn| {
-                conn.execute(
-                    "INSERT INTO vaults (vault_id, local_path) VALUES (?1, ?2)",
-                    [&vault, &path],
-                )
-                .map_err(|error| IndexError::Backend(error.to_string()))?;
-                Ok(())
-            })?;
+            let remote =
+                RemoteIdentity::new("https://example.r2.cloudflarestorage.com", "meari-test");
+            index.register_vault(&vault, &path, &remote)?;
             Ok(index)
         })
         .await??;

@@ -12,6 +12,8 @@ pub enum IndexError {
     VaultNotFound(String),
     #[error("vault path overlaps with existing vault: {0}")]
     OverlappingVaultPath(String),
+    #[error("vault already registered: {0}")]
+    VaultAlreadyExists(String),
     #[error("index backend error: {0}")]
     Backend(String),
 }
@@ -39,11 +41,55 @@ pub enum VaultState {
     Hold = 2,
 }
 
+/// Remote bucket a vault is bound to. The endpoint is normalized on construction so that
+/// registration and later comparisons agree on equivalent spellings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteIdentity {
+    endpoint: String,
+    bucket: String,
+}
+
+impl RemoteIdentity {
+    /// Lowercases the scheme and host, keeps any path as written, and drops trailing `/`.
+    pub fn new(endpoint: &str, bucket: &str) -> Self {
+        Self {
+            endpoint: normalize_endpoint(endpoint),
+            bucket: bucket.trim().to_owned(),
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let (host, path) = match rest.find('/') {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    format!(
+        "{}://{}{path}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    )
+}
+
 /// Local vault mapping record persisted in `vaults`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRecord {
     pub vault_id: String,
+    /// Absolute path canonicalized by the caller.
     pub local_path: String,
+    pub remote: RemoteIdentity,
     pub last_etag: Option<String>,
     pub filter_preset: bool,
     pub state: VaultState,
@@ -102,4 +148,23 @@ pub trait StateIndex: Send + Sync {
         mutations: &[IndexMutation],
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
+
+    /// Registers a vault. Fails with `VaultAlreadyExists` for a duplicate id and with
+    /// `OverlappingVaultPath` when `local_path` equals, contains, or lies inside another
+    /// vault's path, compared component by component.
+    fn register_vault(
+        &self,
+        vault_id: &str,
+        local_path: &str,
+        remote: &RemoteIdentity,
+    ) -> Result<(), IndexError>;
+
+    /// Looks up a registered vault; `Ok(None)` when it is not registered.
+    fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError>;
+
+    /// Lists registered vaults ordered by `vault_id`.
+    fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
+
+    /// Lists every entry of a vault (the Base) in binary `(parent_dir, name)` order.
+    fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
 }

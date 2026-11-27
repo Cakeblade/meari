@@ -142,7 +142,14 @@ pub enum CodecError {
     Compression(String),
     #[error("duplicate manifest entry key: parent {parent_dir:?}, name {name:?}")]
     DuplicateEntry { parent_dir: String, name: String },
+    #[error("manifest exceeds the size limit of {limit} bytes")]
+    ManifestTooLarge { limit: u64 },
 }
+
+/// Upper bound for a manifest in memory: the downloaded object, the decompressed payload,
+/// the serialized payload, and a conditional single `PUT` all use this one limit, so a writer
+/// never produces a manifest that readers refuse.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Swappable serializer/compressor contract for remote `VaultManifest` payloads.
 pub trait ManifestCodec: Send + Sync {

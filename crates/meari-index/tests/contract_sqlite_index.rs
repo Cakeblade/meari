@@ -1,7 +1,10 @@
 //! Contract tests for `SqliteStateIndex`
-//! (docs/modules/daemon/interface.md §2, docs/data-spec.md §3, docs/plans/M1.md D8).
+//! (docs/modules/daemon/interface.md §2, docs/data-spec.md §3, docs/plans/M1.md D8,
+//! docs/plans/M2.md M2-a).
 
-use meari_core::index::{IndexError, IndexMutation, SearchQuery, StateIndex};
+use meari_core::index::{
+    IndexError, IndexMutation, RemoteIdentity, SearchQuery, StateIndex, VaultRecord, VaultState,
+};
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash};
 use meari_index::sqlite::SqliteStateIndex;
 
@@ -12,21 +15,31 @@ fn backend(error: &rusqlite::Error) -> IndexError {
     IndexError::Backend(error.to_string())
 }
 
-/// An in-memory index with `VAULT` and `OTHER_VAULT` registered. Vault registration has no
-/// API until M2, so the rows are inserted with SQL.
+fn remote() -> RemoteIdentity {
+    RemoteIdentity::new("https://account.r2.cloudflarestorage.com", "meari-test")
+}
+
+/// An in-memory index with `VAULT` and `OTHER_VAULT` registered.
 fn index() -> Result<SqliteStateIndex, IndexError> {
     let index = SqliteStateIndex::open_in_memory()?;
-    index.with_connection(|conn| {
-        for vault in [VAULT, OTHER_VAULT] {
-            conn.execute(
-                "INSERT INTO vaults (vault_id, local_path) VALUES (?1, ?2)",
-                rusqlite::params![vault, format!("/vaults/{vault}")],
-            )
-            .map_err(|error| backend(&error))?;
-        }
-        Ok(())
-    })?;
+    for vault in [VAULT, OTHER_VAULT] {
+        index.register_vault(vault, &format!("/vaults/{vault}"), &remote())?;
+    }
     Ok(index)
+}
+
+fn count_rows(index: &SqliteStateIndex, sql: &str, vault: &str) -> Result<i64, IndexError> {
+    index.with_connection(|conn| {
+        conn.query_row(sql, [vault], |row| row.get(0))
+            .map_err(|error| backend(&error))
+    })
+}
+
+fn pragma(index: &SqliteStateIndex, name: &str) -> Result<i64, IndexError> {
+    index.with_connection(|conn| {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .map_err(|error| backend(&error))
+    })
 }
 
 fn hash(byte: u8) -> TaggedHash {
@@ -70,14 +83,10 @@ fn upsert_all(
 }
 
 fn last_etag(index: &SqliteStateIndex, vault: &str) -> Result<Option<String>, IndexError> {
-    index.with_connection(|conn| {
-        conn.query_row(
-            "SELECT last_etag FROM vaults WHERE vault_id = ?1",
-            [vault],
-            |row| row.get(0),
-        )
-        .map_err(|error| backend(&error))
-    })
+    let record = index
+        .get_vault(vault)?
+        .ok_or_else(|| IndexError::VaultNotFound(vault.to_owned()))?;
+    Ok(record.last_etag)
 }
 
 fn paths(records: &[EntryRecord]) -> Vec<(String, String)> {
@@ -370,4 +379,244 @@ fn unregistered_vault_is_rejected() {
         );
     }
     assert_eq!(index.get_entry("ghost", "", "a.txt").expect("get"), None);
+}
+
+#[test]
+fn vaults_register_and_read_back() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    let spelled = RemoteIdentity::new("HTTPS://Account.R2.CloudflareStorage.com/", "meari-test");
+    index
+        .register_vault("papers", "/data/papers", &spelled)
+        .expect("register papers");
+    index
+        .register_vault("notes", "/data/notes", &remote())
+        .expect("register notes");
+
+    assert_eq!(
+        index.get_vault("papers").expect("get"),
+        Some(VaultRecord {
+            vault_id: "papers".to_owned(),
+            local_path: "/data/papers".to_owned(),
+            remote: remote(),
+            last_etag: None,
+            filter_preset: true,
+            state: VaultState::Synced,
+        })
+    );
+    assert_eq!(index.get_vault("ghost").expect("get"), None);
+    let ids: Vec<String> = index
+        .list_vaults()
+        .expect("list")
+        .into_iter()
+        .map(|vault| vault.vault_id)
+        .collect();
+    assert_eq!(ids, ["notes", "papers"], "ordered by vault_id");
+
+    index
+        .apply_batch("papers", &[], Some("etag-1"))
+        .expect("record etag");
+    assert_eq!(
+        last_etag(&index, "papers").expect("etag"),
+        Some("etag-1".to_owned())
+    );
+}
+
+#[test]
+fn duplicate_vault_id_is_rejected() {
+    let index = index().expect("index");
+    let result = index.register_vault(VAULT, "/elsewhere/papers", &remote());
+    assert!(
+        matches!(&result, Err(IndexError::VaultAlreadyExists(id)) if id == VAULT),
+        "{result:?}"
+    );
+    assert_eq!(
+        index
+            .get_vault(VAULT)
+            .expect("get")
+            .expect("still registered")
+            .local_path,
+        "/vaults/papers",
+        "the first registration is kept"
+    );
+}
+
+#[test]
+fn overlapping_vault_paths_are_rejected_component_by_component() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    index
+        .register_vault("base", "/data/vault", &remote())
+        .expect("register base");
+    for (id, path) in [
+        ("same", "/data/vault"),
+        ("trailing", "/data/vault/"),
+        ("child", "/data/vault/sub"),
+        ("parent", "/data"),
+    ] {
+        let result = index.register_vault(id, path, &remote());
+        assert!(
+            matches!(result, Err(IndexError::OverlappingVaultPath(_))),
+            "{path}: {result:?}"
+        );
+        assert_eq!(index.get_vault(id).expect("get"), None, "{path} not stored");
+    }
+    // A shared string prefix is not containment.
+    index
+        .register_vault("sibling", "/data/vault2", &remote())
+        .expect("register sibling");
+    index
+        .register_vault("other", "/data/other", &remote())
+        .expect("register other");
+
+    // Windows paths use `\` between components.
+    let windows = SqliteStateIndex::open_in_memory().expect("index");
+    windows
+        .register_vault("base", r"C:\Users\me\Vault", &remote())
+        .expect("register base");
+    let result = windows.register_vault("child", r"C:\Users\me\Vault\Sub", &remote());
+    assert!(
+        matches!(result, Err(IndexError::OverlappingVaultPath(_))),
+        "{result:?}"
+    );
+    windows
+        .register_vault("sibling", r"C:\Users\me\Vault2", &remote())
+        .expect("register sibling");
+}
+
+#[test]
+fn list_entries_returns_the_whole_vault_in_key_order() {
+    let index = index().expect("index");
+    upsert_all(
+        &index,
+        VAULT,
+        &[
+            file("b", "x.txt", 1),
+            dir("", "b"),
+            file("", "Z.txt", 2),
+            file("", "a.txt", 3),
+            dir("", "a"),
+            file("a", "y.txt", 4),
+            file("a/deep", "z.txt", 5),
+        ],
+    )
+    .expect("upsert");
+    upsert_all(&index, OTHER_VAULT, &[file("", "other.txt", 6)]).expect("upsert");
+
+    // Binary (parent_dir, name) order, the same as `EntryKey`'s `Ord`: uppercase sorts before
+    // lowercase, and a shorter prefix sorts first.
+    assert_eq!(
+        paths(&index.list_entries(VAULT).expect("list")),
+        expected(&[
+            ("", "Z.txt"),
+            ("", "a"),
+            ("", "a.txt"),
+            ("", "b"),
+            ("a", "y.txt"),
+            ("a/deep", "z.txt"),
+            ("b", "x.txt"),
+        ])
+    );
+    let entries = index.list_entries(VAULT).expect("list");
+    assert_eq!(
+        entries.iter().find(|entry| entry.name == "y.txt"),
+        Some(&file("a", "y.txt", 4)),
+        "every field is returned"
+    );
+
+    let result = index.list_entries("ghost");
+    assert!(
+        matches!(&result, Err(IndexError::VaultNotFound(id)) if id == "ghost"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn foreign_keys_tie_rows_to_registered_vaults() {
+    let index = index().expect("index");
+    upsert_all(&index, VAULT, &[file("", "a.txt", 1)]).expect("upsert");
+
+    let orphan_entry = index.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO entries (vault_id, parent_dir, name, is_dir) VALUES ('ghost', '', 'x', 0)",
+            [],
+        )
+        .map_err(|error| backend(&error))
+    });
+    assert!(orphan_entry.is_err(), "entries need a registered vault");
+    let orphan_issue = index.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
+             VALUES ('ghost', 1, 'x', 'y', 0)",
+            [],
+        )
+        .map_err(|error| backend(&error))
+    });
+    assert!(orphan_issue.is_err(), "issues need a registered vault");
+
+    // Removing a vault removes its rows (ON DELETE CASCADE). There is no removal API until M4.
+    index
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
+                 VALUES (?1, 1, 'a.txt', 'conflict', 0)",
+                [VAULT],
+            )
+            .map_err(|error| backend(&error))?;
+            conn.execute("DELETE FROM vaults WHERE vault_id = ?1", [VAULT])
+                .map_err(|error| backend(&error))
+        })
+        .expect("delete vault");
+    assert_eq!(
+        count_rows(
+            &index,
+            "SELECT COUNT(*) FROM entries WHERE vault_id = ?1",
+            VAULT
+        )
+        .expect("count"),
+        0
+    );
+    assert_eq!(
+        count_rows(
+            &index,
+            "SELECT COUNT(*) FROM inbox_issues WHERE vault_id = ?1",
+            VAULT
+        )
+        .expect("count"),
+        0
+    );
+}
+
+#[test]
+fn file_database_tracks_its_schema_version() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.db");
+    {
+        let index = SqliteStateIndex::open(&path).expect("create");
+        assert_eq!(pragma(&index, "user_version").expect("pragma"), 1);
+        assert_eq!(pragma(&index, "foreign_keys").expect("pragma"), 1);
+        assert!(pragma(&index, "busy_timeout").expect("pragma") >= 5_000);
+        index
+            .register_vault(VAULT, "/vaults/papers", &remote())
+            .expect("register");
+    }
+
+    {
+        let reopened = SqliteStateIndex::open(&path).expect("reopen");
+        assert!(
+            reopened.get_vault(VAULT).expect("get").is_some(),
+            "data survives reopening"
+        );
+        assert_eq!(pragma(&reopened, "foreign_keys").expect("pragma"), 1);
+    }
+
+    // A database written by a newer schema is refused rather than guessed at.
+    rusqlite::Connection::open(&path)
+        .expect("raw open")
+        .execute_batch("PRAGMA user_version = 2")
+        .expect("bump version");
+    let result = SqliteStateIndex::open(&path);
+    assert!(
+        matches!(result, Err(IndexError::Backend(_))),
+        "{:?}",
+        result.as_ref().err()
+    );
 }

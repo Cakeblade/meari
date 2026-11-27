@@ -19,3 +19,4 @@ rusqlite.workspace = true
 [dev-dependencies]
 # Self-reference so integration tests (tests/) can use open_in_memory behind test-utils.
 meari-index = { workspace = true, features = ["test-utils"] }
+tempfile.workspace = true

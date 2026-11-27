@@ -136,5 +136,5 @@ pub trait ManifestCodec: Send + Sync {
 ### 인터페이스 계약 및 불변식
 * **왕복 동치성 (Round-trip Equivalence):** `decode(encode(&m)) == m`이 항상 성립해야 하며, 인코딩 시 `entries`가 정렬되어 있지 않더라도 코덱(또는 생성자) 경계에서 `(parent_dir, name)` 정렬 상태를 강제한다.
 * **키 유일성:** `entries`에 같은 `(parent_dir, name)`이 둘 이상 있으면 `encode`·`decode` 모두 `CodecError::DuplicateEntry`로 거부한다(중복을 받아들이면 읽는 쪽이 그중 하나를 조용히 고르게 된다). 키는 바이트 단위로 비교한다: 대소문자만 다른 이름(`A.txt`·`a.txt`)과 다른 폴더의 같은 이름은 서로 다른 키다. `trash`는 같은 경로가 여러 번 지워질 수 있으므로 검사하지 않는다.
-* **크기 상한:** `meari-core`의 상수 `MAX_MANIFEST_BYTES`(64 MiB) 하나를 쓴다. `decode`는 압축을 푼 크기가 상한을 넘는 순간 멈추고 `CodecError::ManifestTooLarge { limit }`를 돌려준다(압축 폭탄 방지). `encode`도 결과가 상한을 넘으면 같은 오류를 돌려준다(자기가 못 읽는 장부를 쓰지 않도록). 원격 장부를 내려받는 쪽도 같은 상한으로 읽기를 자른다.
+* **크기 상한:** `meari-core`의 상수 `MAX_MANIFEST_BYTES`(64 MiB) 하나를 쓴다. `decode`는 압축을 푼 크기가 상한을 넘는 순간 멈추고 `CodecError::ManifestTooLarge { limit }`를 돌려준다(압축 폭탄 방지). `encode`도 직렬화한 크기(압축 전)나 최종 결과가 상한을 넘으면 같은 오류를 돌려준다(압축으로 작아져도 읽는 쪽은 푼 크기로 거부하므로, 자기가 못 읽는 장부를 쓰지 않도록). 원격 장부를 내려받는 쪽도 같은 상한으로 읽기를 자른다.
 * **다중 디코더 호환:** 새로운 기본 인코더 알고리즘으로 변경하더라도 `decode`는 이전 `Serializer ID`와 `Compressor ID` 조합을 읽을 수 있도록 유지해 무중단 전환을 보장한다.

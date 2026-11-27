@@ -2,16 +2,22 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use meari_core::index::{IndexError, IndexMutation, SearchQuery, StateIndex};
+use meari_core::index::{
+    IndexError, IndexMutation, RemoteIdentity, SearchQuery, StateIndex, VaultRecord, VaultState,
+};
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash};
 use rusqlite::types::Value;
-use rusqlite::{Connection, Params, Row, params, params_from_iter};
+use rusqlite::{Connection, Params, Row, TransactionBehavior, params, params_from_iter};
 
 use crate::schema::INITIAL_SCHEMA_SQL;
 
+const SCHEMA_VERSION: i64 = 1;
 const ENTRY_COLUMNS: &str =
     "parent_dir, name, is_dir, base_hash, local_hash, size, mtime_ns, sync_status";
+const VAULT_COLUMNS: &str =
+    "vault_id, local_path, remote_endpoint, remote_bucket, last_etag, filter_preset, state";
 
 /// Default local index backed by a single WAL-mode `SQLite` database.
 pub struct SqliteStateIndex {
@@ -32,8 +38,35 @@ impl SqliteStateIndex {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, IndexError> {
-        conn.execute_batch(INITIAL_SCHEMA_SQL).map_err(backend)?;
+    fn init(mut conn: Connection) -> Result<Self, IndexError> {
+        conn.busy_timeout(Duration::from_secs(5)).map_err(backend)?;
+        conn.pragma_update(None, "foreign_keys", true)
+            .map_err(backend)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(backend)?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let version: i64 = transaction
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(backend)?;
+        match version {
+            0 => {
+                transaction
+                    .execute_batch(INITIAL_SCHEMA_SQL)
+                    .map_err(backend)?;
+                transaction
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(backend)?;
+            }
+            SCHEMA_VERSION => {}
+            value => {
+                return Err(IndexError::Backend(format!(
+                    "unsupported schema version: {value}"
+                )));
+            }
+        }
+        transaction.commit().map_err(backend)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -114,6 +147,44 @@ impl StateIndex for SqliteStateIndex {
             .map_err(|error| IndexError::Backend(format!("sqlite mutex poisoned: {error}")))?;
         apply_batch_transaction(&mut guard, vault_id, mutations, new_remote_etag)
     }
+
+    fn register_vault(
+        &self,
+        vault_id: &str,
+        local_path: &str,
+        remote: &RemoteIdentity,
+    ) -> Result<(), IndexError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|error| IndexError::Backend(format!("sqlite mutex poisoned: {error}")))?;
+        register_vault_transaction(&mut guard, vault_id, local_path, remote)
+    }
+
+    fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError> {
+        let sql = format!("SELECT {VAULT_COLUMNS} FROM vaults WHERE vault_id = ?1");
+        self.with_connection(|conn| {
+            let vaults = query_vaults(conn, &sql, [vault_id])?;
+            Ok(vaults.into_iter().next())
+        })
+    }
+
+    fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError> {
+        let sql = format!("SELECT {VAULT_COLUMNS} FROM vaults ORDER BY vault_id");
+        self.with_connection(|conn| query_vaults(conn, &sql, []))
+    }
+
+    fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError> {
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM entries WHERE vault_id = ?1 ORDER BY parent_dir, name"
+        );
+        self.with_connection(|conn| {
+            if !vault_exists(conn, vault_id)? {
+                return Err(IndexError::VaultNotFound(vault_id.to_owned()));
+            }
+            query_entries(conn, &sql, [vault_id])
+        })
+    }
 }
 
 fn query_entries(
@@ -149,14 +220,7 @@ fn apply_batch_transaction(
     const REMOVE_SQL: &str =
         "DELETE FROM entries WHERE vault_id = ?1 AND parent_dir = ?2 AND name = ?3";
     let transaction = conn.transaction().map_err(backend)?;
-    let vault_exists: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM vaults WHERE vault_id = ?1)",
-            [vault_id],
-            |row| row.get(0),
-        )
-        .map_err(backend)?;
-    if !vault_exists {
+    if !vault_exists(&transaction, vault_id)? {
         return Err(IndexError::VaultNotFound(vault_id.to_owned()));
     }
 
@@ -184,6 +248,107 @@ fn apply_batch_transaction(
             .map_err(backend)?;
     }
     transaction.commit().map_err(backend)
+}
+
+fn register_vault_transaction(
+    conn: &mut Connection,
+    vault_id: &str,
+    local_path: &str,
+    remote: &RemoteIdentity,
+) -> Result<(), IndexError> {
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(backend)?;
+    if vault_exists(&transaction, vault_id)? {
+        return Err(IndexError::VaultAlreadyExists(vault_id.to_owned()));
+    }
+    {
+        let mut statement = transaction
+            .prepare("SELECT local_path FROM vaults")
+            .map_err(backend)?;
+        let mut rows = statement.query([]).map_err(backend)?;
+        while let Some(row) = rows.next().map_err(backend)? {
+            let existing_path: String = row.get(0).map_err(backend)?;
+            if paths_overlap(local_path, &existing_path) {
+                return Err(IndexError::OverlappingVaultPath(existing_path));
+            }
+        }
+    }
+    transaction
+        .execute(
+            "INSERT INTO vaults (vault_id, local_path, remote_endpoint, remote_bucket)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![vault_id, local_path, remote.endpoint(), remote.bucket()],
+        )
+        .map_err(backend)?;
+    transaction.commit().map_err(backend)
+}
+
+fn vault_exists(conn: &Connection, vault_id: &str) -> Result<bool, IndexError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vaults WHERE vault_id = ?1)",
+        [vault_id],
+        |row| row.get(0),
+    )
+    .map_err(backend)
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    let left = path_components(left);
+    let right = path_components(right);
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+fn path_components(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|component| !component.is_empty())
+        .collect()
+}
+
+fn query_vaults(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> Result<Vec<VaultRecord>, IndexError> {
+    let mut statement = conn.prepare(sql).map_err(backend)?;
+    let mut rows = statement.query(params).map_err(backend)?;
+    let mut vaults = Vec::new();
+    while let Some(row) = rows.next().map_err(backend)? {
+        vaults.push(row_to_vault(row)?);
+    }
+    Ok(vaults)
+}
+
+fn row_to_vault(row: &Row<'_>) -> Result<VaultRecord, IndexError> {
+    let filter_preset: i64 = row.get("filter_preset").map_err(backend)?;
+    let filter_preset = match filter_preset {
+        0 => false,
+        1 => true,
+        value => {
+            return Err(IndexError::Backend(format!(
+                "invalid filter_preset value: {value}"
+            )));
+        }
+    };
+    let state: i64 = row.get("state").map_err(backend)?;
+    let state = match state {
+        0 => VaultState::Synced,
+        1 => VaultState::Syncing,
+        2 => VaultState::Hold,
+        value => {
+            return Err(IndexError::Backend(format!("invalid state value: {value}")));
+        }
+    };
+    let endpoint: String = row.get("remote_endpoint").map_err(backend)?;
+    let bucket: String = row.get("remote_bucket").map_err(backend)?;
+    Ok(VaultRecord {
+        vault_id: row.get("vault_id").map_err(backend)?,
+        local_path: row.get("local_path").map_err(backend)?,
+        remote: RemoteIdentity::new(&endpoint, &bucket),
+        last_etag: row.get("last_etag").map_err(backend)?,
+        filter_preset,
+        state,
+    })
 }
 
 fn row_to_entry(row: &Row<'_>) -> Result<EntryRecord, IndexError> {
@@ -285,4 +450,121 @@ fn status_from_code(code: i64) -> Result<SyncStatus, IndexError> {
 )]
 fn backend(error: rusqlite::Error) -> IndexError {
     IndexError::Backend(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SqliteStateIndex, backend, paths_overlap};
+    use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultState};
+    use rusqlite::{Connection, params};
+
+    #[test]
+    fn path_overlap_ignores_empty_components_and_preserves_case() {
+        for (left, right, overlaps) in [
+            ("/data//vault/", r"\data\vault\\sub", true),
+            (r"C:\Users\me\Vault", "C:/Users//me/Vault/", true),
+            ("/", "/data/vault", true),
+            ("/data/vault", "/data/Vault", false),
+            ("/data/vault", "/data/vault2", false),
+        ] {
+            assert_eq!(paths_overlap(left, right), overlaps, "{left}, {right}");
+            assert_eq!(paths_overlap(right, left), overlaps, "{right}, {left}");
+        }
+    }
+
+    #[test]
+    fn vault_rows_decode_states_and_reject_invalid_codes() {
+        let index = SqliteStateIndex::open_in_memory().expect("index");
+        index
+            .register_vault(
+                "vault",
+                "/vault",
+                &RemoteIdentity::new("https://host", "bucket"),
+            )
+            .expect("register");
+        for (filter, code, state) in [
+            (0, 0, VaultState::Synced),
+            (1, 1, VaultState::Syncing),
+            (0, 2, VaultState::Hold),
+        ] {
+            index
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE vaults SET filter_preset = ?1, state = ?2",
+                        params![filter, code],
+                    )
+                    .map_err(backend)
+                })
+                .expect("update codes");
+            let vault = index.get_vault("vault").expect("get").expect("vault");
+            assert_eq!(vault.filter_preset, filter == 1);
+            assert_eq!(vault.state, state);
+            assert_eq!(index.list_vaults().expect("list"), [vault]);
+        }
+        for (filter, state) in [(2, 0), (-1, 0), (1, 3), (1, -1)] {
+            index
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE vaults SET filter_preset = ?1, state = ?2",
+                        params![filter, state],
+                    )
+                    .map_err(backend)
+                })
+                .expect("update invalid codes");
+            assert!(matches!(
+                index.get_vault("vault"),
+                Err(IndexError::Backend(_))
+            ));
+            assert!(matches!(index.list_vaults(), Err(IndexError::Backend(_))));
+        }
+    }
+
+    #[test]
+    fn current_schema_version_does_not_recreate_missing_tables() {
+        let conn = Connection::open_in_memory().expect("connection");
+        conn.pragma_update(None, "user_version", super::SCHEMA_VERSION)
+            .expect("version");
+        let index = SqliteStateIndex::init(conn).expect("open current version");
+        let tables: i64 = index
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(backend)
+            })
+            .expect("table count");
+        assert_eq!(tables, 0, "opening version 1 must leave its schema intact");
+    }
+
+    #[test]
+    fn failed_schema_creation_rolls_back_tables_and_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).expect("connection");
+        conn.execute_batch("CREATE VIEW entries AS SELECT 1")
+            .expect("conflicting schema object");
+        assert!(matches!(
+            SqliteStateIndex::init(conn),
+            Err(IndexError::Backend(_))
+        ));
+
+        let conn = Connection::open(path).expect("reopen");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("table count");
+        assert_eq!(version, 0);
+        assert_eq!(
+            tables, 0,
+            "tables created before the failure must roll back"
+        );
+    }
 }
