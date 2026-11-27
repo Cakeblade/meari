@@ -3,3 +3,4 @@
 pub mod codec;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod memory;
+pub mod s3;

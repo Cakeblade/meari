@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use meari_core::storage::{ByteStream, ETag, HeadMeta, ObjectStore, StorageError, WriteCondition};
+use meari_core::storage::{
+    ByteStream, ETag, HeadMeta, MAX_MANIFEST_BYTES, ObjectStore, StorageError, WriteCondition,
+};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::RwLock;
 
@@ -49,12 +51,19 @@ impl ObjectStore for InMemoryObjectStore {
     async fn put_stream(
         &self,
         key: &str,
-        mut body: ByteStream,
+        body: ByteStream,
         content_len: u64,
         condition: WriteCondition,
     ) -> Result<ETag, StorageError> {
+        if !matches!(condition, WriteCondition::Unconditional) && content_len > MAX_MANIFEST_BYTES {
+            return Err(StorageError::Other(
+                "conditional write exceeds the manifest size limit".to_owned(),
+            ));
+        }
         let mut bytes = Vec::new();
-        body.read_to_end(&mut bytes)
+        // One byte past the declared length is enough to detect a long body.
+        body.take(content_len.saturating_add(1))
+            .read_to_end(&mut bytes)
             .await
             .map_err(|error| StorageError::Other(format!("body read failed: {error}")))?;
 
