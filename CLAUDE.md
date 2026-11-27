@@ -9,7 +9,7 @@
 | 역할 | 실체 | 하는 일 |
 |---|---|---|
 | 리드 | 이 세션 (Opus 5.5) | 단계 계획, 작업 명세 작성, 검증, 통합, 사용자와 대화, STATUS.md 갱신 |
-| 워커 | Codex CLI `gpt-6.1-sol` ([scripts/worker.ps1](scripts/worker.ps1)) | 명세 범위 구현 + 테스트. 워커 규칙은 [AGENTS.md](AGENTS.md) |
+| 워커 | Codex CLI `gpt-6.2-sol` ([scripts/worker.ps1](scripts/worker.ps1)) | 명세 범위 구현 + 테스트. 워커 규칙은 [AGENTS.md](AGENTS.md) |
 | 어드바이저 | `advisor` 서브에이전트 (Opus 5.5, 대화 맥락 없이 문서만 보고 판단) | 정해진 시점에만 자문. 코드를 고치지 않는다 |
 
 리드는 큰 구현을 직접 하지 않는다. 검증 중 발견한 몇 줄짜리 수정(포맷, 사소한 clippy 경고, 오타)은 직접 고쳐도 된다.
@@ -52,7 +52,8 @@
 - 단계 범위나 완료 기준을 바꿔야 할 때
 
 ## 하네스 (코드가 강제하는 규칙)
-- **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로(`docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 루트 `Cargo.toml`, `clippy.toml`, `rust-toolchain.toml`)의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다.
+- **워커 범위:** `scripts/worker.ps1`이 실행 전후를 비교해, `allow` 밖·`deny` 안·보호 경로의 변경을 실행 전 상태로 되돌린다. 워커가 만든 내용은 `<명세>.rejected/`에 남는다. 보호 경로: `docs/`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `scripts/`, `.gitignore`, 그리고 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`). git이 무시하는 `.cargo/` 설정과 `CARGO_HOME`의 `config.toml`도 실행 전후를 비교해 되돌린다. 의존성·린트 설정 변경은 리드가 직접 한다.
+- **린트 예외 보고:** 워커가 새로 단 `#[expect(...)]`는 스크립트 출력의 `[린트 예외]`에 모두 나온다. 리드가 이유를 검토하고, 코드로 고칠 수 있으면 후속 명세로 되돌린다.
 - **워커 실행 중 편집 금지:** 워커가 도는 동안 리드는 `.work/` 밖의 저장소 파일을 고치지 않는다. 고친 파일이 워커 변경으로 오인돼 되돌려질 수 있다. Edit·Write는 훅이 막는다(셸 명령으로 고치는 것도 하지 않는다).
 - **계약 보호:** `allow`에 `crates/meari-core/src/*.rs`(공개 trait·DTO)나 계약 테스트를 넣으려면 먼저 사용자 승인을 받는다. 리드가 먼저 쓴 계약 테스트는 `deny`에 넣어 워커가 못 고치게 한다.
 - **턴 종료 검사:** 빌드 경로(`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rust-toolchain.toml`)에 검증되지 않은 변경이 있으면 Stop 훅이 fmt·clippy·test를 돌리고, 실패하면 턴 종료를 막는다. 막히면 고치거나, 고칠 수 없으면 실패를 그대로 보고한다.

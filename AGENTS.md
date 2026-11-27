@@ -12,12 +12,13 @@
 - 코드 안의 글(주석, doc 주석, 에러·로그 메시지)은 영어로 쓴다. 주석은 "왜"가 필요한 곳에만 쓴다. 명세와 최종 보고는 한국어다.
 - 실패할 수 있는 일은 `Result`로 돌려준다. 프로덕션 코드에서 `unwrap`·`expect`는 린트가 막으니 `?`와 `let … else`로 처리한다. 숫자 변환은 `as` 대신 `TryFrom`·`saturating_*`를 쓴다.
 - `async` 함수 안에서 블로킹 작업(SQLite, 파일 I/O, 대용량 압축·해싱)을 하지 않는다. `tokio::task::spawn_blocking`을 쓴다.
-- 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 원인을 고친다.
+- 경고를 `#[allow(...)]`나 `unsafe`로 덮지 않고 원인을 고친다. `#[expect(lint, reason = "...")]`는 코드로 고칠 수 없을 때만(예: 외부 크레이트의 `#[non_exhaustive]` enum) 가장 좁은 범위에 달고, 보고의 "리드가 판단할 것"에 적는다. 새로 단 `#[expect]`는 실행이 끝나면 하네스가 리드에게 모두 알린다.
 
 ## 경계
 - 명세 맨 위 front matter의 `allow` 밖이거나 `deny`에 걸리는 파일은 고치지 않는다. 고쳐야 할 것 같으면 보고의 "리드가 판단할 것"에 적는다. 범위 밖 변경은 실행이 끝난 뒤 자동으로 되돌려진다.
 - `meari-core`의 공개 trait·DTO 시그니처와 `docs/` 아래 문서는 바꾸지 않는다. 명세가 명시적으로 허용한 경우만 예외다.
-- 새 외부 의존성을 추가하지 않는다. 루트 `Cargo.toml`의 `[workspace.dependencies]`에 있는 것만 쓴다.
+- **빌드·린트 설정은 고치지 않는다:** 모든 `Cargo.toml`(루트와 크레이트)과 `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/` 설정(저장소 안과 `CARGO_HOME` 모두). 명세의 `allow`가 그 경로를 덮어도 마찬가지이며, 바꾼 것은 실행이 끝나면 되돌려진다. 린트 수준을 바꾸거나 의존성·기능을 더해야 할 것 같으면 보고의 "리드가 판단할 것"에 적는다.
+- 새 외부 의존성을 추가하지 않는다. 이미 그 크레이트의 `Cargo.toml`에 있는 것만 쓴다.
 - git commit·push·branch·stash 같은 저장소 조작을 하지 않는다.
 - 계약 테스트가 틀려 보이면 우회하지 말고 멈춰서 보고한다.
 

@@ -25,7 +25,7 @@
 #>
 param(
     [Parameter(Mandatory)] [string] $Task,
-    [string] $Model = 'gpt-6.1-sol',
+    [string] $Model = 'gpt-6.2-sol',
     [string] $Effort,
     [double] $TimeoutMin = 30
 )
@@ -35,7 +35,18 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/verify.ps1')
 
 # 명세와 상관없이 워커가 바꿀 수 없는 경로. 바꿔야 하면 리드가 사용자 승인을 받고 직접 고친다.
-$ProtectedGlobs = @('docs/**', 'AGENTS.md', 'CLAUDE.md', '.claude/**', 'scripts/**', '.gitignore', 'Cargo.toml', 'clippy.toml', 'rust-toolchain.toml')
+# 빌드·린트 설정은 위치와 상관없이 보호한다. 크레이트 폴더의 clippy.toml은 루트 것보다 먼저 읽히고,
+# .cargo/config.toml의 rustflags는 린트 수준을 바꿀 수 있기 때문이다.
+$ProtectedGlobs = @(
+    'docs/**', 'AGENTS.md', 'CLAUDE.md', '.claude/**', 'scripts/**', '.gitignore',
+    '**/Cargo.toml', 'Cargo.lock', '**/clippy.toml', '**/.clippy.toml', '**/rustfmt.toml', '**/.rustfmt.toml',
+    '**/rust-toolchain.toml', '**/rust-toolchain', '**/.cargo/**'
+)
+# git이 무시하는 경로 중 변경을 감시할 것: cargo 설정 폴더(.cargo/는 .gitignore 대상이다).
+# 저장소 루트와 crates/ 아래만 본다(.work/ 아래 스냅샷 사본이 섞이지 않게).
+$WatchedIgnoredPathspecs = @(':(glob).cargo/**', ':(glob)crates/**/.cargo/**')
+# 워커에게 열려 있는 CARGO_HOME 안에서 빌드 플래그를 바꿀 수 있는 파일.
+$CargoHomeConfigNames = @('config.toml', 'config')
 
 function Invoke-WorkerTask {
     # 턴 종료 검사가 워커 실행 중임을 바로 알 수 있게 잠금을 가장 먼저 건다.
@@ -54,11 +65,14 @@ function Invoke-WorkerTask {
         if (-not $preflightFailure) {
             $unreadable = Get-SandboxUnreadableFiles $repoRoot
             $before = Save-Snapshot "$stem.snapshot"
+            $cargoHomeBefore = Save-CargoHomeConfig "$stem.snapshot"
             $run = Invoke-Codex $codex $codexArgs $taskFile "$stem.log" $timeout
             $changes = @(Get-WorkerChanges $before)
             $rejected = @($changes | Where-Object { -not (Test-InScope $_.Path $spec) })
             $accepted = @($changes | Where-Object { Test-InScope $_.Path $spec })
             foreach ($change in $rejected) { Undo-Change $change $before "$stem.snapshot" "$stem.rejected" }
+            $rejected += @(Undo-CargoHomeConfig $cargoHomeBefore "$stem.snapshot" "$stem.rejected")
+            $expectations = @(Get-NewLintExpectations $accepted $before "$stem.snapshot")
             $checks = @(Invoke-BuildChecks $repoRoot "$stem.verify.log")
             Save-FingerprintIfPassed $checks
         }
@@ -73,7 +87,7 @@ function Invoke-WorkerTask {
         exit 1
     }
 
-    Write-Report (Split-Path -Leaf $stem) $stem $run $accepted $rejected $checks $unreadable
+    Write-Report (Split-Path -Leaf $stem) $stem $run $accepted $rejected $checks $unreadable $expectations
     $checksFailed = [bool]($checks | Where-Object { -not $_.Passed })
     $ok = (-not $run.TimedOut) -and ($run.ExitCode -eq 0) -and ($rejected.Count -eq 0) -and (-not $checksFailed)
     exit $(if ($ok) { 0 } else { 1 })
@@ -132,7 +146,7 @@ function Get-CodexArgs([string] $resultFile) {
 
 # workspace-write 샌드박스는 저장소 밖에 쓸 수 없으므로, cargo가 쓰는 CARGO_HOME과 target-dir을 열어준다.
 function Get-CargoWritableDirs {
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $cargoHome = Get-CargoHome
     $metadata = cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $repoRoot 'Cargo.toml')
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata 실패: target-dir을 확인할 수 없습니다.' }
     $targetDir = ($metadata | ConvertFrom-Json).target_directory
@@ -150,6 +164,60 @@ function Save-Snapshot([string] $snapshotDir) {
         if ($state[$rel] -ne 'DELETED') { Copy-File (Join-Path $repoRoot $rel) (Join-Path $snapshotDir $rel) }
     }
     return $state
+}
+
+function Get-CargoHome {
+    if ($env:CARGO_HOME) { return $env:CARGO_HOME }
+    return Join-Path $env:USERPROFILE '.cargo'
+}
+
+# CARGO_HOME은 빌드를 위해 워커에게 열려 있다. 그 안의 cargo 설정은 모든 빌드의 플래그(린트 포함)를
+# 바꿀 수 있으므로 실행 전 상태를 남기고, 바뀌었으면 되돌린다.
+function Save-CargoHomeConfig([string] $snapshotDir) {
+    $state = @{}
+    foreach ($name in $CargoHomeConfigNames) {
+        $full = Join-Path (Get-CargoHome) $name
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            $state[$name] = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+            Copy-File $full (Join-Path $snapshotDir "CARGO_HOME/$name")
+        } else {
+            $state[$name] = 'DELETED'
+        }
+    }
+    return $state
+}
+
+function Undo-CargoHomeConfig([hashtable] $before, [string] $snapshotDir, [string] $rejectedDir) {
+    foreach ($name in $CargoHomeConfigNames) {
+        $full = Join-Path (Get-CargoHome) $name
+        $now = if (Test-Path -LiteralPath $full -PathType Leaf) { (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash } else { 'DELETED' }
+        if ($now -eq $before[$name]) { continue }
+        if ($now -ne 'DELETED') { Copy-File $full (Join-Path $rejectedDir "CARGO_HOME/$name") }
+        if ($before[$name] -eq 'DELETED') { Remove-Item -LiteralPath $full -Force }
+        else { Copy-File (Join-Path $snapshotDir "CARGO_HOME/$name") $full }
+        [pscustomobject]@{ Path = "CARGO_HOME/$name"; Kind = $(if ($now -eq 'DELETED') { 'D' } elseif ($before[$name] -eq 'DELETED') { 'A' } else { 'M' }) }
+    }
+}
+
+# 워커가 받아들여진 Rust 파일에 새로 단 #[expect(...)]·#![expect(...)] 줄. 린트 예외는 리드가 이유를 검토한다.
+function Get-NewLintExpectations($accepted, [hashtable] $before, [string] $snapshotDir) {
+    $pattern = '#!?\[expect\('
+    foreach ($change in $accepted | Where-Object { $_.Kind -ne 'D' -and $_.Path -like '*.rs' }) {
+        $previous = @(Get-PreviousLines $change $before $snapshotDir | Where-Object { $_ -match $pattern } | ForEach-Object { $_.Trim() })
+        Get-Content -Encoding UTF8 (Join-Path $repoRoot $change.Path) |
+            Where-Object { $_ -match $pattern -and $previous -notcontains $_.Trim() } |
+            ForEach-Object { "$($change.Path): $($_.Trim())" }
+    }
+}
+
+function Get-PreviousLines($change, [hashtable] $before, [string] $snapshotDir) {
+    if ($before.ContainsKey($change.Path)) {
+        if ($before[$change.Path] -eq 'DELETED') { return @() }
+        return @(Get-Content -Encoding UTF8 (Join-Path $snapshotDir $change.Path))
+    }
+    # 실행 전에 깨끗했던 추적 파일은 HEAD가 실행 전 내용이다.
+    if ($change.Kind -eq 'M') { return @(git -C $repoRoot -c core.quotepath=false show "HEAD:$($change.Path)") }
+    return @()
 }
 
 function Remove-SecretEnvironment {
@@ -207,7 +275,7 @@ function Save-FingerprintIfPassed($checks) {
     if ($fingerprint) { Save-PassedFingerprint $repoRoot $fingerprint }
 }
 
-function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $rejected, $checks, $unreadable) {
+function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $rejected, $checks, $unreadable, $expectations) {
     $codexState = if ($run.TimedOut) { '시간 초과로 중단' } elseif ($run.ExitCode -eq 0) { '완료' } else { "실패 (exit $($run.ExitCode))" }
     Write-Output "[worker] $taskName — Codex: $codexState"
     if ($unreadable.Count) {
@@ -219,6 +287,10 @@ function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $reje
     if ($rejected.Count) {
         Write-Output "[범위] 허용 범위 밖이라 되돌린 변경 $($rejected.Count)개 (워커가 만든 내용: $stem.rejected)"
         $rejected | ForEach-Object { Write-Output "  $($_.Kind) $($_.Path)" }
+    }
+    if ($expectations.Count) {
+        Write-Output "[린트 예외] 워커가 새로 단 #[expect] $($expectations.Count)개 — 리드가 이유를 검토한다"
+        $expectations | ForEach-Object { Write-Output "  $_" }
     }
     Write-Output "[검증] $(Format-CheckSummary $checks) (전체 출력: $stem.verify.log)"
     $failed = $checks | Where-Object { -not $_.Passed } | Select-Object -First 1
@@ -234,7 +306,10 @@ function Write-Report([string] $taskName, [string] $stem, $run, $accepted, $reje
 }
 
 function Get-DirtyFiles {
-    return git -C $repoRoot -c core.quotepath=false ls-files --modified --deleted --others --exclude-standard | Sort-Object -Unique
+    $files = @(git -C $repoRoot -c core.quotepath=false ls-files --modified --deleted --others --exclude-standard)
+    # git이 무시하는 파일은 위 목록에 없으므로, 감시할 무시 경로(.cargo 설정)를 따로 더한다.
+    $files += @(git -C $repoRoot -c core.quotepath=false ls-files --others --ignored --exclude-standard -- @WatchedIgnoredPathspecs)
+    return $files | Where-Object { $_ } | Sort-Object -Unique
 }
 
 function Get-FileState([string] $rel) {
