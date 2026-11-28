@@ -401,6 +401,9 @@ fn vaults_register_and_read_back() {
             last_etag: None,
             filter_preset: true,
             state: VaultState::Synced,
+            last_synced_at_ms: None,
+            last_error: None,
+            watch_error: None,
         })
     );
     assert_eq!(index.get_vault("ghost").expect("get"), None);
@@ -741,7 +744,7 @@ fn file_database_tracks_its_schema_version() {
     let path = dir.path().join("state.db");
     {
         let index = SqliteStateIndex::open(&path).expect("create");
-        assert_eq!(pragma(&index, "user_version").expect("pragma"), 1);
+        assert_eq!(pragma(&index, "user_version").expect("pragma"), 2);
         assert_eq!(pragma(&index, "foreign_keys").expect("pragma"), 1);
         assert!(pragma(&index, "busy_timeout").expect("pragma") >= 5_000);
         index
@@ -761,7 +764,7 @@ fn file_database_tracks_its_schema_version() {
     // A database written by a newer schema is refused rather than guessed at.
     rusqlite::Connection::open(&path)
         .expect("raw open")
-        .execute_batch("PRAGMA user_version = 2")
+        .execute_batch("PRAGMA user_version = 3")
         .expect("bump version");
     let result = SqliteStateIndex::open(&path);
     assert!(

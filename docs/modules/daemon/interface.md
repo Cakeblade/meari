@@ -218,6 +218,7 @@ pub trait IssueInbox: Send + Sync {
      * 데몬이 켜져 있는지는 호출자(CLI)가 확인한다(데몬이 꺼져 있으면 부르지 않고 `meari sync --accept`를 안내).
    * **`acknowledge`:** 열린 비보류 이슈를 `Acknowledged`로 닫는다. 보류 이슈는 `IssueActionNotAllowed`(보류는 결재하거나 원인을 없애야 풀린다). 닫힌 이슈는 `IssueClosed`.
    * **목록 순서:** `list_issues`는 `issue_id` 내림차순이다.
+   * **검사 순서:** `request_approval`과 `acknowledge`는 같은 순서로 검사한다: 없음(`IssueNotFound`) → 닫힘(`IssueClosed`) → 허용되지 않는 동작(`IssueActionNotAllowed`). M4에서 HTTP 상태 코드로 옮길 때 같은 상황이 같은 오류가 된다.
 
 ---
 

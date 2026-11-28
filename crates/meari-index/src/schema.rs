@@ -1,6 +1,28 @@
-//! Initial `SQLite` DDL matching `docs/data-spec.md`.
+//! `SQLite` schema matching `docs/data-spec.md`.
 
-pub const INITIAL_SCHEMA_SQL: &str = r"
+macro_rules! v2_schema_sql {
+    () => {
+        r"
+ALTER TABLE vaults ADD COLUMN last_synced_at_ms INTEGER;
+ALTER TABLE vaults ADD COLUMN last_error TEXT;
+ALTER TABLE vaults ADD COLUMN watch_error TEXT;
+ALTER TABLE inbox_issues ADD COLUMN approval_token TEXT;
+ALTER TABLE inbox_issues ADD COLUMN requested_action INTEGER;
+
+UPDATE vaults SET state = 0 WHERE state = 1;
+
+CREATE UNIQUE INDEX idx_issues_open_hold ON inbox_issues (vault_id)
+    WHERE kind = 3 AND resolved = 0;
+CREATE UNIQUE INDEX idx_issues_open_target ON inbox_issues (vault_id, kind, target_path)
+    WHERE resolved = 0;
+"
+    };
+}
+
+pub(crate) const MIGRATE_V1_SQL: &str = v2_schema_sql!();
+
+pub const INITIAL_SCHEMA_SQL: &str = concat!(
+    r"
 CREATE TABLE IF NOT EXISTS vaults (
     vault_id        TEXT PRIMARY KEY,
     local_path      TEXT NOT NULL UNIQUE,
@@ -40,4 +62,6 @@ CREATE TABLE IF NOT EXISTS inbox_issues (
     created_at  INTEGER NOT NULL,
     resolved    INTEGER NOT NULL DEFAULT 0
 );
-";
+",
+    v2_schema_sql!()
+);
