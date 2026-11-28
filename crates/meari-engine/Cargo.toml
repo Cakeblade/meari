@@ -12,8 +12,6 @@ workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 meari-core.workspace = true
-meari-index.workspace = true
-meari-storage.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
