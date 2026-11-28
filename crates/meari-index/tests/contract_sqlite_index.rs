@@ -483,6 +483,156 @@ fn overlapping_vault_paths_are_rejected_component_by_component() {
 }
 
 #[test]
+fn vault_paths_that_cannot_be_compared_are_rejected() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    for path in [
+        "",
+        "vault",
+        "./vault",
+        "data/vault",
+        "C:",
+        "C:vault",
+        "/data/../vault",
+        "/data/./vault",
+        r"C:\data\..\vault",
+        r"\\?\C:\data\.",
+        // A bare root has no components, so it would overlap every other path.
+        "/",
+        r"\\",
+        r"\\?\UNC\",
+    ] {
+        let result = index.register_vault("bad", path, &remote());
+        assert!(
+            matches!(&result, Err(IndexError::InvalidVaultPath(rejected)) if rejected == path),
+            "{path:?}: {result:?}"
+        );
+    }
+    assert_eq!(index.list_vaults().expect("list"), []);
+
+    // The path check runs before the duplicate-id check.
+    index
+        .register_vault("papers", "/data/papers", &remote())
+        .expect("register papers");
+    let result = index.register_vault("papers", "relative", &remote());
+    assert!(
+        matches!(result, Err(IndexError::InvalidVaultPath(_))),
+        "{result:?}"
+    );
+
+    // Rooted spellings are accepted on every OS; the value is stored as given.
+    for (id, path) in [
+        ("drive", r"C:\Vault"),
+        ("drive_slash", "D:/Vault"),
+        ("unc", r"\\server\share\vault"),
+        ("verbatim_volume", r"\\?\Volume{0f1e}\vault"),
+        ("dots_in_names", "/data/..hidden/.vault"),
+    ] {
+        index
+            .register_vault(id, path, &remote())
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert_eq!(
+            index
+                .get_vault(id)
+                .expect("get")
+                .expect("stored")
+                .local_path,
+            path
+        );
+    }
+}
+
+#[test]
+fn extended_length_prefixes_do_not_hide_overlap() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    index
+        .register_vault("plain", r"C:\Users\me\Vault", &remote())
+        .expect("register plain");
+    index
+        .register_vault("share", r"\\server\share\vault", &remote())
+        .expect("register share");
+    for (id, path) in [
+        ("verbatim_same", r"\\?\C:\Users\me\Vault"),
+        ("verbatim_child", r"\\?\C:\Users\me\Vault\Sub"),
+        ("verbatim_parent", r"\\?\C:\Users"),
+        ("verbatim_unc_child", r"\\?\UNC\server\share\vault\sub"),
+        ("verbatim_unc_parent", r"\\?\UNC\server\share"),
+    ] {
+        let result = index.register_vault(id, path, &remote());
+        assert!(
+            matches!(result, Err(IndexError::OverlappingVaultPath(_))),
+            "{path}: {result:?}"
+        );
+    }
+    index
+        .register_vault("verbatim_sibling", r"\\?\C:\Users\me\Vault2", &remote())
+        .expect("a sibling with a prefix is not containment");
+
+    // A stored prefixed path blocks plain spellings too.
+    let prefixed = SqliteStateIndex::open_in_memory().expect("index");
+    prefixed
+        .register_vault("verbatim", r"\\?\D:\Data", &remote())
+        .expect("register verbatim");
+    prefixed
+        .register_vault("verbatim_unc", r"\\?\UNC\nas\home", &remote())
+        .expect("register verbatim unc");
+    for (id, path) in [
+        ("plain_child", r"D:\Data\x"),
+        ("unc_child", r"\\nas\home\x"),
+    ] {
+        let result = prefixed.register_vault(id, path, &remote());
+        assert!(
+            matches!(result, Err(IndexError::OverlappingVaultPath(_))),
+            "{path}: {result:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_compares_vault_paths_without_case() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    index
+        .register_vault("base", r"C:\Users\Me\Vault", &remote())
+        .expect("register base");
+    index
+        .register_vault("accented", r"C:\Données", &remote())
+        .expect("register accented");
+    for (id, path) in [
+        ("lower", r"c:\users\me\vault"),
+        ("upper_child", r"C:\USERS\ME\VAULT\Sub"),
+        ("parent", r"c:\Users"),
+        ("verbatim", r"\\?\c:\users\me\VAULT"),
+        ("accented_child", r"C:\DONNÉES\x"),
+    ] {
+        let result = index.register_vault(id, path, &remote());
+        assert!(
+            matches!(result, Err(IndexError::OverlappingVaultPath(_))),
+            "{path}: {result:?}"
+        );
+    }
+    index
+        .register_vault("sibling", r"c:\users\me\vault2", &remote())
+        .expect("register sibling");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn other_systems_compare_vault_paths_with_case() {
+    let index = SqliteStateIndex::open_in_memory().expect("index");
+    index
+        .register_vault("base", "/data/vault", &remote())
+        .expect("register base");
+    for (id, path) in [
+        ("upper", "/data/Vault"),
+        ("upper_parent", "/DATA/vault/sub"),
+    ] {
+        index
+            .register_vault(id, path, &remote())
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+    }
+}
+
+#[test]
 fn list_entries_returns_the_whole_vault_in_key_order() {
     let index = index().expect("index");
     upsert_all(

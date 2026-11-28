@@ -111,9 +111,10 @@ pub trait StateIndex: Send + Sync {
 1. **직속 리스팅 격리:** `list_dir`은 하위 손자 디렉터리를 순회해서는 안 되며, 결과 건수(`k`)에 비례하는 시간(`O(log N + k)` 이하) 안에 응답해야 한다.
 2. **원자성:** `apply_batch` 실행 중 오류가 발생하면 일부 행만 반영되지 않고 전체 변경이 롤백되어야 한다.
 3. **행은 Base만 (M2):** 인덱스의 `entries` 행은 마지막으로 원격과 합의한 항목(Base)만 담는다. 아직 원격에 올리지 않은 로컬 새 파일에는 행이 없다. 행의 `local_hash`·`size`·`mtime_ns`는 다음 스캔에서 해시를 재사용하기 위한 기록이다.
-4. **볼트 등록 (M2):**
+4. **볼트 등록 (M2):** 아래 순서로 검사한다.
+   * `local_path`가 비었거나, 루트에서 시작하지 않거나(`/`·`\`로도, `C:\`·`C:/` 같은 드라이브 문자로도 시작하지 않음), 구성 요소가 하나도 없거나(`/`·`\\`·`\\?\UNC\`처럼 루트 표기뿐이면 모든 경로와 겹친다고 판정된다), `.`·`..` 구성 요소가 있으면 `IndexError::InvalidVaultPath`. 이 판정은 OS와 무관하다. 정규화(canonicalize)와 OS별 절대 경로 판정은 호출자가 하고, 인덱스는 포함 관계 비교가 무의미해지는 값만 막는다.
    * 같은 `vault_id`가 이미 있으면 `IndexError::VaultAlreadyExists`.
-   * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 경로 정규화(canonicalize)는 호출자가 한다.
+   * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 구분자는 모든 OS에서 `/`와 `\`이고 빈 구성 요소는 무시한다. 비교 전에 Windows 확장 경로 접두어를 벗긴다: `\\?\` 다음이 드라이브 문자면(`\\?\C:\…`) 접두어를 떼고, `\\?\UNC\server\…`는 `\\server\…`로 본다. 그 밖의 `\\?\…`는 그대로 둔다. Windows에서는 구성 요소를 유니코드 소문자로 바꿔 대소문자를 무시하고, 다른 OS에서는 구분한다. 저장하는 값은 받은 그대로다.
    * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
 5. **미등록 볼트:** `list_entries`·`apply_batch`는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
 6. **SQLite 파일 DB (M2):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 스키마 버전은 `PRAGMA user_version`으로 관리한다: 0(새 DB)이면 스키마를 만들고 1로 설정, 1이면 그대로, 1보다 크면 "더 새 버전이 만든 DB"로 열기를 거부(`IndexError::Backend`). 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.

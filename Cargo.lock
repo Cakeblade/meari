@@ -1100,6 +1100,7 @@ dependencies = [
  "meari-engine",
  "meari-index",
  "meari-storage",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -12,6 +12,8 @@ pub enum IndexError {
     VaultNotFound(String),
     #[error("vault path overlaps with existing vault: {0}")]
     OverlappingVaultPath(String),
+    #[error("vault path must be rooted and free of `.` or `..` components: {0:?}")]
+    InvalidVaultPath(String),
     #[error("vault already registered: {0}")]
     VaultAlreadyExists(String),
     #[error("index backend error: {0}")]
@@ -149,9 +151,11 @@ pub trait StateIndex: Send + Sync {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
 
-    /// Registers a vault. Fails with `VaultAlreadyExists` for a duplicate id and with
-    /// `OverlappingVaultPath` when `local_path` equals, contains, or lies inside another
-    /// vault's path, compared component by component.
+    /// Registers a vault. Checks run in this order: `InvalidVaultPath` when `local_path` is
+    /// empty, does not start at a root (`/`, `\`, or a drive such as `C:\`), is only a root
+    /// with no components, or has a `.` or `..` component; `VaultAlreadyExists` for a duplicate id; `OverlappingVaultPath` when
+    /// `local_path` equals, contains, or lies inside another vault's path, compared component
+    /// by component with extended-length prefixes ignored (case-insensitive on Windows).
     fn register_vault(
         &self,
         vault_id: &str,

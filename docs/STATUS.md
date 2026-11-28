@@ -65,17 +65,17 @@
      * M1 평가서 [reviews/M1-review.md](./reviews/M1-review.md)를 리드가 코드와 대조해 검토했다(`busy_timeout` 지적만 사실과 다름: rusqlite가 연결마다 5초를 건다). 사용자 결정: 장부 중복 키 거부 반영(M1-r-01, 워크스페이스 테스트 59개), 외래 키는 M2에서 볼트 API와 함께(→ M2 U4로 확정).
      * [해결] 보류 결정 1 (D3 보강의 계약 반영): 파일↔폴더 타입 변경 규칙(D3)과 b-02 보강 2건을 계약 문서 [sync-policy/interface.md](./modules/sync-policy/interface.md) §2에 R11(타입 변경)·R12(판정 보류의 전파)로 넣고, R6의 적용 범위(폴더를 지우는 판정만)를 명시했다.
      * [해결] 보류 결정 2 (문서 중복 정리): `CODING_STANDARDS.md`·`RUST_GUIDELINES.md`를 [engineering-rules.md](./engineering-rules.md) 하나로 흡수하고 공개 Rust 지침(Rust API Guidelines, Microsoft Pragmatic Rust Guidelines 등)으로 보충했다. 코드 주석 언어는 영어로 통일했다. `unwrap_used`·`expect_used` 린트를 추가했고(테스트는 `clippy.toml`로 예외), `todo`·`unimplemented` 린트는 M1-d가 끝나 `todo!()`가 모두 사라진 뒤 추가했다. [AGENTS.md](../AGENTS.md)는 린트로 강제할 수 없는 규칙만 남기도록 줄였다.
-   * **M2 (진행 중):** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인. 단계 계획·결정 사항은 [plans/M2.md](./plans/M2.md)(v3, 2026-11-27 승인).
+   * **M2 (완료, 2026-11-28):** 실제 Cloudflare R2 연동 및 단일 볼트 수동 동기화 CLI (`meari sync`) 동작 확인. 단계 계획·결정 사항은 [plans/M2.md](./plans/M2.md)(v3, 2026-11-27 승인).
      * 사용자 확정 결정 U1~U8 (2026-11-27, [reviews/M2-plan-proposal.md](./reviews/M2-plan-proposal.md) §2 기준): U1 `object_store` 0.14(`aws`만), U2 R2 테스트 전용 버킷 + 그 버킷 전용 `Object Read & Write` 토큰(버킷 준비 완료), U3 환경 변수 + CLI 플래그, U4 외래 키 `ON DELETE CASCADE` + `user_version`, U5 승인 토큰 + 종료 코드 3, U6 볼트별 원격 식별자, U7 MSRV 1.89 + `File::try_lock`, U8 78 GiB 초과 파일은 건너뛰고 보고.
      * [완료] M2-0 준비 (리드): 규범 보강(engineering-rules §5.1 로그·비밀값, §5.2 네트워크, §5.3 파일시스템과 이름), 계약 문서 갱신(storage interface §2·§3, daemon interface §2·§5 동기화 라운드 신설, data-spec), MSRV 1.89, 의존성 추가와 `cargo fetch`
      * [완료] M2-a 기반 보강: 장부 크기 상한(압축 폭탄 차단), `StateIndex` 볼트 API·외래 키·`user_version`, `RemoteIdentity`, `Blake3Hasher` 계약 테스트 (워크스페이스 테스트 77개)
      * [완료] M2-b S3 어댑터 (`object_store`, 공용 저장소 계약 묶음 11개, 멀티파트). 워크스페이스 테스트 108개, 실제 R2에서 S3 계약 테스트 11개 통과(100 MiB 왕복, 동시 조건부 쓰기 정확히 1개 성공)
      * [완료] M2-c 로컬 파일시스템 계층 (스캐너, 원자적 반영 부품, 외부 검토 반영). 워크스페이스 테스트 140개
      * [완료] M2-d 동기화 라운드 (`SyncEngine::sync_once`, 순수 판단 `round/`, 이름 검증 `meari-core::names`, 외부 검토 반영 d-03). 워크스페이스 테스트 184개, 장애 주입 통합 테스트 포함
-     * M2-e CLI와 실제 R2 수동 확인 ← **다음 차례 (사용자 승인 대기)** (`SyncEngine::sync_once`: 순수 함수, 라운드 전반·후반)
-     * M2-e CLI와 실제 R2 수동 확인
-   * **현재 위치 (2026-11-27)**
-     * M2-0~M2-d 완료(M2-c까지 커밋됨, M2-c 커밋 `7ce59e3`). M2-d 커밋과 M2-e 시작 승인을 기다리는 중이다.
+     * [완료] M2-e CLI와 실제 R2 수동 확인 (`meari vault add/list`·`sync --accept`·`inspect-manifest`, 볼트 경로 검사 보강). 워크스페이스 테스트 212개, WSL Linux에서도 통과. 실제 R2에서 점검표 6개(Windows 기기 둘 + Linux 기기 하나) 통과
+   * **현재 위치 (2026-11-28)**
+     * M2 완료(M2-0~M2-e). M2-e 커밋 승인과 M3 계획 착수를 기다리는 중이다.
+     * Linux 확인: 이 PC의 WSL2 Ubuntu 22.04에 Rust와 C 컴파일러가 있다. 저장소 `.cargo/config.toml`의 Windows `target-dir`은 `CARGO_TARGET_DIR=$HOME/.cache/meari-target`으로 덮어 쓴다. Linux 전용 테스트는 Windows에서 컴파일되지 않으므로, 단계마다 WSL에서도 `cargo test --workspace`를 돌린다.
      * 운영 변경 (2026-11-28): 워커 모델을 `gpt-6.2-sol`로 바꿨다. 린트를 보강했다(rust-magic-linter 참고, 채택·비채택 이유는 [engineering-rules.md](./engineering-rules.md) §7.2). 워커 하네스가 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`, `CARGO_HOME`의 cargo 설정)을 되돌리고, 워커가 새로 단 `#[expect]`를 리드에게 알린다.
      * 실제 R2 테스트: 사용자 환경 변수 `MEARI_S3_TEST_*`(이 PC에 설정됨)로 `cargo test -p meari-storage --test contract_s3_store -- --ignored`. 워커 스크립트는 이 변수들을 Codex에 넘기지 않는다.
      * 이어서 할 때: 새 세션에서는 [CLAUDE.md](../CLAUDE.md)가 자동으로 읽힌다. [plans/M2.md](./plans/M2.md)의 해당 단계 절부터 시작한다. `.work/`(작업 명세·워커 로그·어드바이저 기록)는 git에 없으므로 다른 PC에는 없을 수 있다. 어드바이저 검토(K1~K10)는 [plans/M2.md](./plans/M2.md)에 반영해 두었다.

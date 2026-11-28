@@ -1,5 +1,6 @@
 //! SQLite-backed [`StateIndex`] implementation.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -155,6 +156,7 @@ impl StateIndex for SqliteStateIndex {
         local_path: &str,
         remote: &RemoteIdentity,
     ) -> Result<(), IndexError> {
+        validate_vault_path(local_path)?;
         let mut guard = self
             .conn
             .lock()
@@ -251,6 +253,22 @@ fn apply_batch_transaction(
     transaction.commit().map_err(backend)
 }
 
+fn validate_vault_path(path: &str) -> Result<(), IndexError> {
+    let normalized = strip_extended_path_prefix(path);
+    let rooted = normalized.starts_with(['/', '\\'])
+        || (starts_with_drive(&normalized)
+            && matches!(normalized.as_bytes().get(2), Some(b'/' | b'\\')));
+    // A bare root has no components and would overlap every other vault path.
+    let has_components = path_components(&normalized).next().is_some();
+    if !rooted
+        || !has_components
+        || path_components(&normalized).any(|component| matches!(component, "." | ".."))
+    {
+        return Err(IndexError::InvalidVaultPath(path.to_owned()));
+    }
+    Ok(())
+}
+
 fn register_vault_transaction(
     conn: &mut Connection,
     vault_id: &str,
@@ -270,7 +288,7 @@ fn register_vault_transaction(
         let mut rows = statement.query([]).map_err(backend)?;
         while let Some(row) = rows.next().map_err(backend)? {
             let existing_path: String = row.get(0).map_err(backend)?;
-            if paths_overlap(local_path, &existing_path) {
+            if paths_overlap(local_path, &existing_path, cfg!(windows)) {
                 return Err(IndexError::OverlappingVaultPath(existing_path));
             }
         }
@@ -294,16 +312,43 @@ fn vault_exists(conn: &Connection, vault_id: &str) -> Result<bool, IndexError> {
     .map_err(backend)
 }
 
-fn paths_overlap(left: &str, right: &str) -> bool {
-    let left = path_components(left);
-    let right = path_components(right);
-    left.starts_with(&right) || right.starts_with(&left)
+fn paths_overlap(left: &str, right: &str, ignore_case: bool) -> bool {
+    let left = strip_extended_path_prefix(left);
+    let right = strip_extended_path_prefix(right);
+    // Zip stops at the shorter path, so matching pairs imply containment in either direction.
+    path_components(&left)
+        .zip(path_components(&right))
+        .all(|(left, right)| {
+            if ignore_case {
+                left.to_lowercase() == right.to_lowercase()
+            } else {
+                left == right
+            }
+        })
 }
 
-fn path_components(path: &str) -> Vec<&str> {
+fn strip_extended_path_prefix(path: &str) -> Cow<'_, str> {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(path);
+    };
+    if starts_with_drive(rest) {
+        return Cow::Borrowed(rest);
+    }
+    if let Some((prefix, tail)) = rest.split_at_checked(4)
+        && prefix.eq_ignore_ascii_case(r"UNC\")
+    {
+        return Cow::Owned(format!(r"\\{tail}"));
+    }
+    Cow::Borrowed(path)
+}
+
+fn starts_with_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
+fn path_components(path: &str) -> impl Iterator<Item = &str> {
     path.split(['/', '\\'])
         .filter(|component| !component.is_empty())
-        .collect()
 }
 
 fn query_vaults(
@@ -455,21 +500,84 @@ fn backend(error: rusqlite::Error) -> IndexError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SqliteStateIndex, backend, paths_overlap};
+    use super::{
+        SqliteStateIndex, backend, paths_overlap, strip_extended_path_prefix, validate_vault_path,
+    };
     use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultState};
     use rusqlite::{Connection, params};
 
     #[test]
-    fn path_overlap_ignores_empty_components_and_preserves_case() {
+    fn path_overlap_ignores_empty_components() {
         for (left, right, overlaps) in [
             ("/data//vault/", r"\data\vault\\sub", true),
             (r"C:\Users\me\Vault", "C:/Users//me/Vault/", true),
             ("/", "/data/vault", true),
-            ("/data/vault", "/data/Vault", false),
             ("/data/vault", "/data/vault2", false),
+            (r"\\?\unc\server\share", r"\\server\share\vault", true),
         ] {
-            assert_eq!(paths_overlap(left, right), overlaps, "{left}, {right}");
-            assert_eq!(paths_overlap(right, left), overlaps, "{right}, {left}");
+            for ignore_case in [false, true] {
+                assert_eq!(
+                    paths_overlap(left, right, ignore_case),
+                    overlaps,
+                    "{left}, {right}"
+                );
+                assert_eq!(
+                    paths_overlap(right, left, ignore_case),
+                    overlaps,
+                    "{right}, {left}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_overlap_obeys_case_rule() {
+        for (left, right) in [
+            ("/data/vault", "/data/Vault"),
+            (r"C:\Données", r"\\?\c:\DONNÉES\sub"),
+        ] {
+            assert!(!paths_overlap(left, right, false), "{left}, {right}");
+            assert!(paths_overlap(left, right, true), "{left}, {right}");
+        }
+    }
+
+    #[test]
+    fn extended_prefixes_are_stripped_from_drive_and_unc_paths() {
+        for (path, normalized) in [
+            (r"\\?\unc\server\share", r"\\server\share"),
+            (r"\\?\C:", "C:"),
+            (r"\\?\c:/vault", "c:/vault"),
+            (r"\\?\Volume{0f1e}\vault", r"\\?\Volume{0f1e}\vault"),
+        ] {
+            assert_eq!(strip_extended_path_prefix(path), normalized, "{path}");
+        }
+    }
+
+    #[test]
+    fn vault_path_validation_checks_the_root_after_stripping_prefixes() {
+        for path in [
+            r"\\?\C:",
+            r"\\?\C:vault",
+            r"\\?\unc\server\..\vault",
+            "1:/vault",
+            "É:/vault",
+            r"\\",
+            r"\\?\unc\",
+            "//",
+        ] {
+            let result = validate_vault_path(path);
+            assert!(
+                matches!(&result, Err(IndexError::InvalidVaultPath(rejected)) if rejected == path),
+                "{path}: {result:?}"
+            );
+        }
+        for path in [
+            "C:/",
+            r"\\?\c:/vault",
+            r"\\?\unc\server\share",
+            r"\..hidden\.vault",
+        ] {
+            assert!(validate_vault_path(path).is_ok(), "{path}");
         }
     }
 
