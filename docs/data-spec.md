@@ -28,7 +28,18 @@
 
 운영체제 데이터 경로(Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`)에 위치하는 단일 SQLite DB(`WAL` 모드 활성화)에서 모든 볼트와 이슈 상태를 관리한다.
 
-* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 0(새 DB)이면 아래 스키마를 만들고 1로 설정, 1이면 그대로 열고, 1보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
+* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 현재 버전은 2(M3)다.
+  * 0(새 DB)이면 아래 스키마를 만들고 2로 설정한다.
+  * 1(M2)이면 아래 "v1 → v2 이전"을 한다.
+  * 2면 그대로 연다.
+  * 2보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
+* **v1 → v2 이전 (M3):**
+  * **백업:** 이전 트랜잭션에 들어가기 전에 `VACUUM INTO '<state.db가 있는 폴더>/state.db.v1-backup'`으로 일관된 백업을 만든다. WAL 모드라 `state.db` 파일만 복사하면 `-wal`의 내용이 빠진다. 백업 파일이 이미 있으면 그대로 두고 새로 만들지 않는다(가장 오래된 v1 백업을 지킨다). M2 바이너리는 v2 DB를 열지 않으므로, 되돌리려면 이 백업을 쓴다.
+  * **이전:** `IMMEDIATE` 트랜잭션 안에서 버전을 다시 읽고(동시에 연 다른 프로세스가 먼저 옮겼을 수 있음) 아래를 한 번에 적용한다. 실패하면 전체가 롤백되고 버전은 1로 남는다.
+    * 새 열을 `ALTER TABLE … ADD COLUMN`으로 테이블 끝에 붙인다(새로 만든 v2 스키마와 열 순서가 같다).
+    * `vaults.state`의 1(동기화 중)을 0으로 되돌린다.
+    * 부분 유일 인덱스를 만든다.
+    * `user_version`을 2로 설정한다.
 * **외래 키:** 연결마다 `PRAGMA foreign_keys = ON`. `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하며 볼트를 지우면 함께 지워진다(`ON DELETE CASCADE`).
 
 ### ① 볼트 등록 테이블 (`vaults`)
@@ -40,9 +51,15 @@ CREATE TABLE vaults (
     remote_bucket   TEXT NOT NULL,          -- 버킷 이름. 동기화 설정과 다르면 거부한다
     last_etag       TEXT,                   -- 마지막으로 동기화 완료한 원격 manifest의 ETag
     filter_preset   INTEGER NOT NULL DEFAULT 1, -- 기본 내장 필터 활성 여부
-    state           INTEGER NOT NULL DEFAULT 0  -- 0: 정상, 1: 동기화 중, 2: 보류(Hold)
+    state           INTEGER NOT NULL DEFAULT 0, -- 0: 정상, 2: 보류(Hold). 1(동기화 중)은 v2부터 쓰지 않는다
+    last_synced_at_ms INTEGER,              -- v2: 마지막으로 끝까지 돈 라운드의 시각 (아직 없으면 NULL)
+    last_error      TEXT,                   -- v2: 마지막 라운드의 오류 메시지 (그 뒤 라운드가 끝까지 돌면 NULL)
+    watch_error     TEXT                    -- v2: 파일 감시를 걸지 못한 이유 (정상이면 NULL)
 );
 ```
+
+* **"동기화 중"은 기록하지 않는다 (v2):** 프로세스가 라운드 도중 죽으면 그 값이 남아 거짓이 된다. 지금 라운드가 도는지는 그 볼트의 잠금 파일(`locks/<vault_id>.lock`)이 잠겨 있는지로 판단한다.
+* **`last_error`와 `watch_error`는 출처가 다르다:** 라운드 결과는 `last_error`에만, 감시 상태는 `watch_error`에만 쓴다. 라운드가 성공해도 감시 실패 기록은 지워지지 않는다.
 
 ### ② 파일 및 디렉터리 기준 상태 테이블 (`entries`)
 `WITHOUT ROWID` 클러스터형 B-Tree를 사용하여 같은 폴더(`parent_dir`)에 속한 직속 파일과 하위 폴더 행들이 디스크 페이지 상에 물리적으로 나란히 모이도록 강제한다.
@@ -85,9 +102,21 @@ CREATE TABLE inbox_issues (
     target_path TEXT NOT NULL,
     detail_msg  TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    resolved    INTEGER NOT NULL DEFAULT 0
+    resolved    INTEGER NOT NULL DEFAULT 0, -- 0: 열림, 1: 완료, 2: 확인함, 3: 대체됨 (v1은 0·1만 썼다)
+    approval_token   TEXT,                  -- v2: MASS_CHANGE_HOLD의 승인 토큰 (그 밖의 종류는 NULL)
+    requested_action INTEGER                -- v2: 결재 요청. NULL: 없음, 1: approve_sync
 );
+
+-- v2: 볼트마다 열린 보류 이슈는 하나
+CREATE UNIQUE INDEX idx_issues_open_hold ON inbox_issues (vault_id)
+    WHERE kind = 3 AND resolved = 0;
+-- v2: 같은 대상의 같은 종류 이슈는 열린 것이 하나 (충돌 사본 중복 방지)
+CREATE UNIQUE INDEX idx_issues_open_target ON inbox_issues (vault_id, kind, target_path)
+    WHERE resolved = 0;
 ```
+
+* **이슈 행은 만든 뒤 내용을 바꾸지 않는다 (v2):** 바뀌는 것은 `resolved`와 `requested_action`뿐이다. 보류 판정이 바뀌면 옛 이슈를 3(대체됨)으로 닫고 새 행을 연다. 그래서 이슈 id로 결재하면 언제나 사람이 본 토큰을 승인한다.
+* **결재 요청:** `requested_action`은 열린 보류 이슈에만 붙고, 데몬이 켜져 있을 때만 기록한다. 데몬은 시작할 때 남아 있는 결재 요청을 지운다(꺼진 사이에 쌓인 결재가 나중에 갑자기 실행되지 않게).
 
 ---
 

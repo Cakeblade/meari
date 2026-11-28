@@ -48,7 +48,25 @@ pub struct VaultRecord {
     pub remote: RemoteIdentity,          // M2 추가
     pub last_etag: Option<String>,
     pub filter_preset: bool,
-    pub state: VaultState,
+    pub state: VaultState,               // Synced | Hold (Syncing은 v2부터 기록하지 않는다)
+    pub last_synced_at_ms: Option<i64>,  // M3: 마지막으로 끝까지 돈 라운드의 시각
+    pub last_error: Option<String>,      // M3: 마지막 라운드의 오류 (라운드 결과만 쓴다)
+    pub watch_error: Option<String>,     // M3: 파일 감시를 걸지 못한 이유 (감시 상태만 쓴다)
+}
+
+/// 끝난 라운드 하나의 기록 (M3). `record_round`가 한 트랜잭션으로 반영한다
+pub enum RoundRecord {
+    /// 라운드가 끝까지 돌았다(`SyncOutcome::Completed`)
+    Completed { at_ms: i64, conflict_copies: Vec<ConflictCopyRecord> },
+    /// 승인이 필요해 무변경으로 멈췄다(`SyncOutcome::NeedsApproval`)
+    NeedsApproval { at_ms: i64, token: String, target_path: String, detail: String },
+    /// 오류로 끝났다
+    Failed { message: String },
+}
+
+pub struct ConflictCopyRecord {
+    pub copy_path: String,               // 이 기기가 만든 충돌 사본의 볼트 상대 경로
+    pub detail: String,
 }
 ```
 
@@ -104,8 +122,63 @@ pub trait StateIndex: Send + Sync {
 
     /// [Base 전체] (M2) 볼트의 모든 항목을 (parent_dir, name) BINARY 오름차순으로 반환
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
+
+    /// [라운드 기록] (M3) 끝난 라운드의 볼트 상태와 이슈를 한 트랜잭션으로 반영 (아래 7번)
+    fn record_round(&self, vault_id: &str, record: &RoundRecord) -> Result<(), IndexError>;
+
+    /// [감시 상태] (M3) 감시 실패 이유를 기록한다. None이면 지운다
+    fn set_watch_error(&self, vault_id: &str, error: Option<&str>) -> Result<(), IndexError>;
 }
 ```
+
+### 이슈 보관함 (`IssueInbox`, M3)
+사람이 보고 결재·확인하는 이슈를 다룬다. 같은 `state.db`를 쓰므로 기본 구현은 `SqliteStateIndex`가 함께 구현한다. 데몬·CLI(M3)와 HTTP API(M4)가 같은 메서드를 부른다.
+
+```rust
+/// 이슈가 닫힌 방식. `inbox_issues.resolved`에 저장한다(0은 열림)
+pub enum IssueResolution {
+    Completed = 1,                       // 바라던 라운드가 끝까지 돌았다(보류 해제, 결재 실행)
+    Acknowledged = 2,                    // 사람이 확인했다(충돌 사본)
+    Superseded = 3,                      // 새 판정이 대체했다. 결재할 수 없다
+}
+
+pub struct InboxIssue {
+    pub issue_id: i64,
+    pub vault_id: String,
+    pub kind: IssueKind,                 // Conflict | Blocked | MassChangeHold | TrashThreshold
+    pub target_path: String,
+    pub detail_msg: String,
+    pub created_at_ms: i64,
+    pub approval_token: Option<String>,  // MassChangeHold만
+    pub approval_requested: bool,
+    pub resolution: Option<IssueResolution>,  // None이면 열림
+}
+
+pub trait IssueInbox: Send + Sync {
+    /// 이슈 목록, 최근 것부터. include_resolved가 거짓이면 열린 것만
+    fn list_issues(&self, include_resolved: bool) -> Result<Vec<InboxIssue>, IndexError>;
+
+    /// 이슈 하나. 없으면 Ok(None)
+    fn get_issue(&self, issue_id: i64) -> Result<Option<InboxIssue>, IndexError>;
+
+    /// 열린 보류 이슈에 결재를 요청한다(이미 요청돼 있으면 그대로 성공)
+    fn request_approval(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
+
+    /// 결재가 요청된 열린 보류 이슈들 (데몬 우편함)
+    fn pending_approvals(&self) -> Result<Vec<InboxIssue>, IndexError>;
+
+    /// 모든 결재 요청을 지우고 지운 개수를 돌려준다 (데몬 시작)
+    fn clear_approval_requests(&self) -> Result<usize, IndexError>;
+
+    /// 보류가 아닌 열린 이슈를 확인 처리한다
+    fn acknowledge(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
+}
+```
+
+새 오류(M3):
+- `IndexError::IssueNotFound(i64)`
+- `IndexError::IssueClosed { issue_id, resolution, replaced_by: Option<i64> }`: `replaced_by`는 대체된 보류 이슈일 때 그 볼트에서 지금 열려 있는 보류 이슈의 id다.
+- `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류가 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하려 할 때.
 
 ### 성능 및 동작 계약
 1. **직속 리스팅 격리:** `list_dir`은 하위 손자 디렉터리를 순회해서는 안 되며, 결과 건수(`k`)에 비례하는 시간(`O(log N + k)` 이하) 안에 응답해야 한다.
@@ -117,7 +190,34 @@ pub trait StateIndex: Send + Sync {
    * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 구분자는 모든 OS에서 `/`와 `\`이고 빈 구성 요소는 무시한다. 비교 전에 Windows 확장 경로 접두어를 벗긴다: `\\?\` 다음이 드라이브 문자면(`\\?\C:\…`) 접두어를 떼고, `\\?\UNC\server\…`는 `\\server\…`로 본다. 그 밖의 `\\?\…`는 그대로 둔다. Windows에서는 구성 요소를 유니코드 소문자로 바꿔 대소문자를 무시하고, 다른 OS에서는 구분한다. 저장하는 값은 받은 그대로다.
    * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
 5. **미등록 볼트:** `list_entries`·`apply_batch`는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
-6. **SQLite 파일 DB (M2):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 스키마 버전은 `PRAGMA user_version`으로 관리한다: 0(새 DB)이면 스키마를 만들고 1로 설정, 1이면 그대로, 1보다 크면 "더 새 버전이 만든 DB"로 열기를 거부(`IndexError::Backend`). 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
+6. **SQLite 파일 DB (M2, M3에서 v2):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
+   * **스키마 버전**은 `PRAGMA user_version`으로 관리한다([data-spec.md](../../data-spec.md) §3).
+     * 0(새 DB)이면 v2 스키마를 만들고 2로 설정한다.
+     * 1이면 `VACUUM INTO` 백업 뒤 v2로 옮긴다.
+     * 2면 그대로 연다.
+     * 2보다 크면 "더 새 버전이 만든 DB"로 열기를 거부한다(`IndexError::Backend`).
+   * **쓰기 트랜잭션은 모두 `IMMEDIATE`(M3):** WAL에서 읽기로 시작한 트랜잭션을 쓰기로 올릴 때 다른 프로세스가 먼저 썼으면, `busy_timeout`을 거치지 않고 바로 `SQLITE_BUSY`가 난다. 데몬과 CLI가 같은 DB에 쓰기 때문이다.
+7. **라운드 기록 (`record_round`, M3):** 한 트랜잭션 안에서 아래를 반영한다. 미등록 볼트면 `VaultNotFound`.
+   * `Completed`:
+     * 상태를 `Synced`로, `last_synced_at_ms`를 `at_ms`로 두고 `last_error`를 지운다.
+     * 그 볼트의 열린 보류 이슈가 있으면 `Completed`로 닫고 결재 요청을 지운다. CLI `sync --accept`로 풀었거나 원인이 사라진 경우도 이 경로다.
+     * 충돌 사본마다 `Conflict` 이슈를 연다. 같은 경로의 열린 충돌 이슈가 이미 있으면 새로 열지 않는다.
+   * `NeedsApproval`:
+     * 상태를 `Hold`로 두고 `last_error`를 지운다(오류가 아니다).
+     * 열린 보류 이슈가 없으면 연다(`approval_token` = 토큰, `created_at_ms` = `at_ms`).
+     * 열린 보류 이슈의 토큰이 같으면 그대로 둔다(결재 요청도 유지).
+     * 토큰이 다르면 옛 이슈를 `Superseded`로 닫고(결재 요청도 함께 사라진다) 새 이슈를 연다.
+   * `Failed`: `last_error`만 바꾼다. 상태와 이슈는 그대로다(결재 요청도 유지되어 다음 시도에서 다시 쓴다).
+   * `last_etag`와 `entries`는 건드리지 않는다(`apply_batch`의 몫).
+8. **이슈 보관함 (`IssueInbox`, M3):**
+   * **불변 행:** 이슈 행은 만든 뒤 내용(종류·대상·내용·토큰)을 바꾸지 않는다. 바뀌는 것은 해결 상태와 결재 요청뿐이다. 그래서 이슈 id로 결재하면 언제나 그 이슈를 본 사람이 본 토큰이 승인된다.
+   * **불변식:** 볼트마다 열린 보류 이슈는 하나이고, 같은 (볼트, 종류, 대상)의 열린 이슈는 하나다(부분 유일 인덱스로 DB가 강제한다).
+   * **`request_approval`:**
+     * 열린 보류 이슈에만 된다. 닫힌 이슈는 `IssueClosed`이고, 대체된 경우 `replaced_by`에 지금 열린 보류 이슈 id를 담는다.
+     * 보류가 아닌 이슈는 `IssueActionNotAllowed`.
+     * 데몬이 켜져 있는지는 호출자(CLI)가 확인한다(데몬이 꺼져 있으면 부르지 않고 `meari sync --accept`를 안내).
+   * **`acknowledge`:** 열린 비보류 이슈를 `Acknowledged`로 닫는다. 보류 이슈는 `IssueActionNotAllowed`(보류는 결재하거나 원인을 없애야 풀린다). 닫힌 이슈는 `IssueClosed`.
+   * **목록 순서:** `list_issues`는 `issue_id` 내림차순이다.
 
 ---
 
@@ -204,7 +304,21 @@ pub struct SyncReport {
     pub remote_trashed: usize, pub conflicts: usize, pub base_updated: usize,
     pub skipped: Vec<SkippedEntry>,       // 조용히 동기화되지 않는 파일을 남기지 않는다
     pub unrepresentable: Vec<String>,     // 키로 나타낼 수 없는(UTF-8이 아닌) 로컬 이름, 손실 변환한 상대 경로
+    pub conflict_copies: Vec<EntryKey>,   // M3: 이번 라운드에 이 기기가 실제로 만든 충돌 사본(이름 바꾸기 성공), 키 순
     pub final_etag: Option<ETag>,
+}
+
+/// 라운드 하나의 실행 제어 (M3). `sync_once`는 기본값으로 `sync_once_with`를 부른다
+pub struct RoundControl {
+    pub cancel: CancellationToken,        // tokio-util. 아래 6·7번의 구간 규칙대로 멈춘다
+    pub deferred: BTreeSet<EntryKey>,     // 이번 라운드에서 세 쪽 모두에서 뺄 키 (3번)
+    pub transfers: TransferLimits,        // 전송 허가 (5·7번)
+}
+
+/// 전송 허가. 여러 라운드가 같은 값을 나눠 쓸 수 있다(Arc)
+pub struct TransferLimits {
+    pub all: Arc<Semaphore>,              // 모든 블롭 전송 (기본 8)
+    pub large: Arc<Semaphore>,            // 멀티파트 기준(8 MiB) 이상 파일 추가 허가 (기본 2)
 }
 
 pub struct SkippedEntry { pub key: EntryKey, pub reason: SkipReason }
@@ -218,6 +332,8 @@ pub enum SkipReason {
     CaseCollision,                        // 같은 폴더에서 대소문자만 다른 원격 이름 (Windows)
     FileTooLarge { size: u64, limit: u64 },
     Io(String),                           // 그 키 하나의 I/O 실패(블롭 없음, 해시 불일치 등)
+    Cancelled,                            // M3: 커밋 뒤 취소로 받지 못한 다운로드
+    Deferred,                             // M3: RoundControl.deferred로 이번 라운드에서 뺀 키
 }
 
 pub enum EngineError {
@@ -226,29 +342,134 @@ pub enum EngineError {
     RootMissing(String),                  // 볼트 루트가 없거나 폴더가 아님
     RemoteMismatch { registered: RemoteIdentity, configured: RemoteIdentity },
     CommitContention { attempts: u32 },   // 412 재판정 3회 초과
-    FileChangedDuringUpload { path: String },
+    FileChangedDuringUpload { key: EntryKey },   // M3: 경로 문자열 대신 키 (메시지는 상대 경로)
     InvalidDeviceName { name: String, problem: NameProblem },   // Windows 규칙까지 검사
+    Cancelled,                            // M3: 커밋 전 취소. 원격·로컬·인덱스 무변경
 }
 
 impl SyncEngine {
     pub async fn sync_once(&self, vault_id: &str, options: &SyncOptions)
         -> Result<SyncReport, EngineError>;
+
+    /// M3: 취소·미룬 키·전송 허가를 받는 라운드. 순서와 불변식은 sync_once와 같다
+    pub async fn sync_once_with(&self, vault_id: &str, options: &SyncOptions, control: &RoundControl)
+        -> Result<SyncReport, EngineError>;
 }
 ```
+`sync_once`는 취소하지 않는 토큰, 빈 미룬 키, 허가 1·1(M2와 같은 차례 전송)로 `sync_once_with`를 부른다.
 
 ### 라운드 순서와 불변식
 1. **준비:** 기기 이름 검사(`check_name(device_name, NameRules::Windows)`, 실패하면 `InvalidDeviceName`) → 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
 2. **세 쪽 수집:** 스캔(Local) → `list_entries`(Base) → 장부 `GET`(Remote, `MAX_MANIFEST_BYTES`로 읽기를 자름). 장부 `NotFound`는 그 볼트의 `last_etag`가 없고 Base도 비었을 때만 빈 장부로 본다. 그 밖의 `NotFound`는 `EmptyRemote` 승인 사유다.
-3. **제외 집합:** 표식 파일(`pyvenv.cfg` 등)은 세 쪽의 합집합으로 판단하고, 제외된 폴더의 하위와 내장 필터에 걸린 키, 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키, 읽을 수 없는 폴더의 하위를 **세 쪽 모두에서** 뺀 뒤 판정한다. 한쪽에서만 빼면 삭제로 판정되기 때문이다.
+3. **제외 집합:** 표식 파일(`pyvenv.cfg` 등)은 세 쪽의 합집합으로 판단한다. 다음 키를 **세 쪽 모두에서** 뺀 뒤 판정한다. 한쪽에서만 빼면 삭제로 판정되기 때문이다.
+   * 제외된 폴더의 하위, 내장 필터에 걸린 키.
+   * 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키.
+   * 읽을 수 없는 폴더의 하위.
+   * `RoundControl.deferred`의 키와 그 하위(M3, `Deferred`로 보고).
 4. **판정과 승인:** `SyncPlanner`로 판정한다. Base가 있는데 Local이나 Remote가 0개면 빈 쪽 사유, `Hold`면 Hold 사유. 사유가 하나라도 있으면 토큰(사유 태그들 + 정렬된 영향 `EntryKey` 목록의 BLAKE3 앞 12 hex)을 계산하고, `accept_token`이 그 토큰과 같지 않으면 `NeedsApproval`로 끝낸다(무변경). 같으면 이번 실행에 한해 모든 사유를 통과한다.
 5. **블롭 선행 업로드:** 업로드·충돌 사본의 블롭을 먼저 올린다. 원격에 이미 있으면(`head`) 건너뛴다. 업로드는 파일 리더를 감싸 해시와 바이트 수를 세고, `content_len`에 닿았을 때 해시가 계획과 다르거나 바이트가 더 있으면 읽기 오류를 내어 저장소가 객체를 확정하지 못하게 한다(storage §2 확정 조건). 이 경우 라운드는 `FileChangedDuringUpload`로 중단한다. 그 밖의 업로드 실패도 라운드를 중단한다. 커밋 전 중단은 로컬·인덱스를 바꾸지 않는다.
+   * **병렬(M3):** 같은 해시는 한 번만 올린다. `head`와 업로드는 전송 허가 안에서 동시에 한다. 허가는 멀티파트 기준 이상 파일이면 `large` → `all` 순서로 얻는다(순서를 고정해 교착을 막는다). 첫 오류가 나면 나머지 전송을 버린다. 동시에 여러 오류가 나면 `Unauthorized` → `FileChangedDuringUpload` → 그 밖의 순서로 하나를 돌려준다.
+   * **취소(M3):** 2번의 장부 읽기부터 여기까지는 커밋 전 구간이다. 취소되면 진행 중인 요청을 버리고 `EngineError::Cancelled`로 끝낸다(무변경).
 6. **장부 커밋과 복구:** 새 장부의 `updated_at_ms = now_ms.max(읽은 장부의 updated_at_ms.saturating_add(1))`, `writer_device = device_name`. `If-Match`에는 이번 라운드에서 읽은 ETag를 쓴다(처음이면 `IfNotExists`). 커밋이 실패하면(412든 전송 오류든) 장부를 다시 읽는다.
    * 다시 읽은 장부가 이번 라운드에서 시도한 장부 중 하나와 같으면 그 시도가 커밋된 것으로 보고 그 계획으로 7을 진행한다.
    * 다르면 2부터 다시 판정한다. 커밋 시도는 라운드당 최대 3회, 넘으면 `CommitContention`.
    * 다시 읽은 장부의 ETag가 커밋 조건으로 쓴 ETag와 같고(원격이 움직이지 않음) 실패가 `PreconditionFailed`가 아니면 경합이 아니다. 다시 시도하지 않고 원래 오류로 끝낸다(조건부 쓰기는 자동 재시도하지 않는다, engineering-rules §5.2).
    * `Unauthorized`면 바로 끝낸다. 다시 읽기도 실패하면 로컬·인덱스를 바꾸지 않고 오류로 끝낸다.
+   * **취소하지 않는 구간(M3):** 조건부 커밋 요청과 결과를 알기 위한 다시 읽기는 취소를 보지 않는다(engineering-rules §5.4). 이 구간에 취소가 걸리면 커밋 결과가 정해진 뒤에 판단한다. 커밋됐으면 7·8번을 진행하고, 커밋되지 않았으면 다시 판정하지 않고 `Cancelled`로 끝낸다.
 7. **로컬 반영 (전역 단계 순서):** 로컬 삭제(폴더는 하위부터, 빈 폴더만) → 충돌 사본 이름 바꾸기 → 폴더 만들기 → 다운로드. 폴더 만들기에는 계획의 폴더뿐 아니라, 다운로드·충돌 대상의 조상 중 로컬에 없고 원격에 있는 폴더(R6으로 op 없이 남은 폴더)도 부모부터 포함한다. 이렇게 만든 폴더는 판정 보류로 보고하지 않고 인덱스에 폴더로 기록한다. 지우기·덮어쓰기·이름 바꾸기 직전에 판정 당시 상태와 같은지 다시 확인한다. 다운로드는 임시 파일 → `sync_all` → 해시 확인 → 수정 시각을 원격 `mtime_ns`로 설정 → 그 뒤 `metadata()`로 크기·시각 기록 → 새 경로는 대상이 없을 때만, 덮어쓰기는 재확인 통과 뒤에만 교체.
    * **건너뛰기 전파:** 한 키를 건너뛰면 같은 키의 뒤 단계와 그 하위의 생성류도 건너뛴다(충돌의 이름 바꾸기가 안 되면 원격본 다운로드도 안 함, R11 타입 변경에서 삭제가 안 되면 생성도 안 함).
    * **오류 범위:** 키 하나의 I/O 실패와 재확인 실패는 그 키만 `skipped`에 넣고 계속한다.
-8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 단 재확인에서 `ChangedBeforeApply`가 나온 키에 Base 행이 있으면, 그 행의 `local_hash`만 비워(`None`) 다음 스캔이 크기·시각이 같아도 파일을 다시 읽게 한다(해시 캐시 무효화). 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 이번 라운드에 반영하지 못한 원격 변경이 있을 수 있는 사유(`ChangedBeforeApply`, `Io`, `Undecidable`)로 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다. 매 라운드 그대로 반복되는 제외 사유(`Symlink`, `Unreadable`, `InvalidName`, `CaseCollision`, `FileTooLarge`)는 막지 않는다(막으면 `last_etag`가 영영 오르지 않는다).
-9. **보고:** `skipped`에는 7의 건너뛴 키와, op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`), 3에서 이름 문제로 뺀 키를 담는다. `NeedsApproval` 보고에도 제외 집합의 보고와 `FileTooLarge`를 담는다. 스캔이 키로 나타낼 수 없어 건너뛴 이름은 `unrepresentable`에 담는다.
+   * **병렬 다운로드(M3):** 지우기·이름 바꾸기·폴더 단계는 차례로 끝낸다. 그 뒤 다운로드마다 배치와 막힘을 미리 계산하고, 다운로드끼리만 전송 허가 안에서 동시에 한다. 결과는 키 순으로 모아 8번의 변이가 결정적이게 한다.
+   * **커밋 뒤 취소(M3):** 지우기·이름 바꾸기·폴더 만들기와 8번은 취소와 상관없이 끝까지 한다. 다운로드는 파일 경계에서 멈춘다. 시작하지 않은 다운로드는 `Cancelled`로 건너뛴다. 사본 이름을 바꾼 뒤 원격본 다운로드만 취소됐으면, 다음 라운드는 Base=옛것·Local=없음·Remote=수정본으로 보고 R9로 복구 다운로드한다.
+8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 단 재확인에서 `ChangedBeforeApply`가 나온 키에 Base 행이 있으면, 그 행의 `local_hash`만 비워(`None`) 다음 스캔이 크기·시각이 같아도 파일을 다시 읽게 한다(해시 캐시 무효화). 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 이번 라운드에 반영하지 못한 원격 변경이 있을 수 있는 사유(`ChangedBeforeApply`, `Io`, `Undecidable`, M3의 `Cancelled`·`Deferred`)로 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다. 매 라운드 그대로 반복되는 제외 사유(`Symlink`, `Unreadable`, `InvalidName`, `CaseCollision`, `FileTooLarge`)는 막지 않는다(막으면 `last_etag`가 영영 오르지 않는다).
+9. **보고:** `skipped`에는 다음을 담는다.
+   * 7의 건너뛴 키.
+   * op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`).
+   * 3에서 이름 문제로 뺀 키, M3에서 미룬 키(`Deferred`).
+   * `NeedsApproval` 보고에도 제외 집합의 보고와 `FileTooLarge`를 담는다.
+   * 스캔이 키로 나타낼 수 없어 건너뛴 이름은 `unrepresentable`에 담는다.
+   * `conflict_copies`에는 이름 바꾸기에 성공한 충돌 사본의 키를 담는다(데몬이 이슈로 남긴다).
+
+---
+
+## 6. 데몬 런타임 (M3)
+
+`meari daemon`이 등록된 볼트를 계속 동기화하는 규칙이다. 판단은 `meari-engine::daemon`의 순수 함수로 두고 계약 테스트로 고정한다. 판단은 셋이다: 스케줄러, 오류 분류, 라운드 결과 → 기록. 런타임(감시자·볼트 작업 루프·감독자)은 그 판단을 실행만 한다. CLI `meari sync`도 라운드 결과를 같은 순수 함수로 기록한다.
+
+### 구성
+* **감독자:** 데몬 잠금, 볼트 목록, 우편함, 전역 전송 허가(`TransferLimits`), 종료.
+* **볼트 작업 루프:** 볼트 하나. 스케줄러 + 라운드(`sync_once_with`) + 장부 폴링 + 결과 기록.
+* **스케줄러(순수):**
+  * 입력: 로컬 변경 표시(경로 포함), 폴링 결과, 라운드 결과, 결재 요청, 밖에서 풀린 보류, 현재 시각(`Instant`).
+  * 출력: 지금 라운드를 돌지(그 라운드의 결재 토큰과 미룬 키 포함), 다음에 깨어날 시각, 볼트 상태.
+  * 벽시계는 읽지 않는다.
+* **이벤트 원천:** trait이다. 실제 구현은 `notify`이고, 테스트는 채널로 이벤트를 넣는다.
+
+### 기본값
+| 항목 | 기본값 | 바꾸는 곳 |
+|---|---|---|
+| 모아치기 | 마지막 이벤트 뒤 2초 조용하면, 첫 이벤트 뒤 늦어도 30초 | `--debounce` |
+| 장부 폴링 | 15초. `HEAD` 하나의 시간 제한 10초. 실패하면 간격을 두 배씩, 최대 5분 | `--poll-interval` |
+| 안전 스캔 | 15분(감시를 걸지 못한 볼트는 1분) | |
+| 곧 다시 시도 (일시적 건너뛰기) | 30초부터 두 배씩, 최대 5분 | |
+| 일시 오류 재시도 | 5초부터 두 배씩, 최대 5분 | |
+| 볼트 잠금 바쁨 | 5초 고정 | |
+| 볼트별 설정 오류 재확인 | 10분 | |
+| 보류 중 다시 판정 | 최소 30초 간격 | |
+| 미룬 키 대기 | 30초부터 두 배씩 최대 5분, 그 경로의 마지막 이벤트 뒤 30초와 둘 중 늦은 쪽 | |
+| 우편함 읽기 | 5초 | |
+| 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
+| 종료 유예 | 30초 | |
+
+### 트리거와 라운드
+1. **트리거:** 거른 로컬 이벤트, 폴링 ETag가 "본 ETag"와 다름, 결재 요청, 밖에서 풀린 보류, 미룬 키 만료, 안전 스캔, 재시도 시각. 모두 같은 전체 라운드를 부른다(증분 스캔 없음).
+2. **한 번에 하나:** 볼트 하나의 라운드는 한 번에 하나다. 도는 동안 온 트리거는 표시만 해 두고, 끝나면 한 번 더 돈다.
+3. **"본 ETag":** 마지막으로 `Completed` 또는 `NeedsApproval`로 끝난 라운드의 `final_etag`다. 오류로 끝나면 바꾸지 않는다. 폴링은 인덱스의 `last_etag`가 아니라 이것과 비교한다. 판정 보류 키 때문에 `last_etag`가 오르지 않아도 폴링마다 라운드를 돌지 않게 하려는 것이다.
+4. **곧 다시 시도:** 라운드가 `ChangedBeforeApply`·`Io`·`Undecidable`·`Unreadable`·`Cancelled`로 키를 건너뛰었으면 재시도 시각을 잡는다. 잠긴 파일은 잠금이 풀려도 이벤트가 오지 않으므로 이것이 파일 잠금 재시도다.
+5. **미룬 키:** 라운드가 `FileChangedDuringUpload { key }`로 끝나면 그 키를 미루고 곧바로 다시 돈다. 같은 키가 다시 미뤄지면 대기 시간을 늘린다. 만료 시각은 깨어날 시각에 들어간다.
+
+### 오류 분류
+분류는 `_` 없는 `match`로 쓴다(새 오류 변형이 생기면 컴파일이 알려 준다).
+| 분류 | 오류 | 처리 |
+|---|---|---|
+| 일시 | 저장소 전송 오류·`Other`(5xx·429 포함)·`NotFound`, `CommitContention`, I/O, 인덱스 백엔드 오류 | 재시도 간격을 늘린다. `last_error` 기록 |
+| 잠금 바쁨 | 볼트 잠금을 다른 프로세스(CLI)가 쥠 | 5초 뒤 다시. 기록하지 않는다 |
+| 미룸 | `FileChangedDuringUpload` | 위 5번 |
+| 취소 | `Cancelled` | 종료 중이므로 기록하지 않는다 |
+| 볼트 설정 | `Unauthorized`, `RemoteMismatch`, 장부 해석 오류, `RootMissing`, `VaultNotFound`, 라운드 내부 오류(`RoundError`) | 10분마다 다시 확인. `last_error` 기록 |
+| 데몬 설정 | 기동 때 환경 변수 누락, 기기 이름 규칙 위반(`InvalidDeviceName`) | 데몬을 시작하지 않고 종료 코드 1. 라운드에서 `InvalidDeviceName`이 나오면 볼트 설정으로 다룬다 |
+
+성공하면(`Completed`·`NeedsApproval`) 재시도 간격을 초기화한다.
+
+### 보류와 결재 (§2 7·8번과 함께)
+1. **보류:** `NeedsApproval`이면 `record_round(NeedsApproval)`로 기록하고 그 볼트는 `Hold`다. 보류 중에도 트리거가 오면 다시 판정만 한다(결재 토큰 없음, 무변경, 최소 30초 간격). 판정이 바뀌면 §2 7번대로 이슈가 대체된다. 보류는 그 볼트 전체를 멈춘다(다른 기기의 변경도 받지 않는다).
+2. **결재:** 우편함이 `pending_approvals`에서 이 볼트의 이슈를 찾으면 그 이슈의 토큰을 `accept_token`으로 곧바로 라운드를 돈다. 결과는 §2 7번대로 기록된다.
+   * 끝까지 돌면 이슈가 해결된다.
+   * 다른 토큰으로 다시 보류되면 대체된다.
+   * 오류면 결재 요청이 남아 다음 시도에 다시 쓴다.
+3. **밖에서 풀림:** 메모리에서 보류 중인 볼트의 열린 보류 이슈가 DB에서 사라졌으면(CLI `sync --accept`가 풀었음) 메모리의 보류도 풀고 라운드를 한 번 돈다.
+4. **데몬 시작:** `clear_approval_requests`로 꺼져 있던 사이에 남은 결재 요청을 지운다(지운 개수를 로그로 남긴다).
+
+### 감시
+* 볼트 루트를 재귀로 감시하고, 심볼릭 링크는 따라가지 않는다(`follow_symlinks(false)`).
+* **버리는 이벤트:**
+  * 접근 이벤트(`EventKind::Access`, Linux의 `OPEN`·`CLOSE_NOWRITE`).
+  * 볼트 루트 기준 경로의 구성 요소 중 하나라도 내장 필터(`PathFilter`)가 이름만으로 거르는 것. 조상은 폴더로, 마지막 구성 요소는 지금 있으면 그 종류로, 없으면 파일로 판단하고, 표식 파일 목록은 비운다.
+  * 반영 중인 임시 파일(`.meari-*.tmp`).
+* **"변경 있음"으로 보는 것:** `Flag::Rescan`(이벤트 넘침)과 감시 오류 이벤트.
+* **다시 걸기:** 안전 스캔마다, 그리고 `RootMissing`에서 회복할 때 감시를 다시 건다. Windows `notify`는 알 수 없는 오류나 감시 폴더 삭제에서 조용히 감시를 해제한다.
+* **감시 실패:** 감시를 걸지 못하면 `set_watch_error`로 기록하고 그 볼트는 1분마다 안전 스캔한다. 다시 걸리면 지운다.
+
+### 잠금
+* **데몬 잠금:** `locks/daemon.lock`은 데몬이 사는 동안 쥔다. 같은 상태 폴더에 데몬은 하나다.
+* **볼트 잠금:** `locks/<vault_id>.lock`은 라운드 동안만 쥔다. 라운드 사이에는 CLI `sync`가 돌 수 있다.
+* **잠겨 있는지 보기**(`meari status`, `inbox approve`): 아무것도 만들지 않는다. 파일이 없으면 "안 잠김"이고, 있으면 읽기 전용으로 열어 `try_lock_shared`로 본다.
+* **배타 잠금 얻기**(데몬 시작, 라운드, CLI `sync`): 막히면 최대 1초 동안 짧게 다시 시도한 뒤 실패한다. 보기 쪽의 순간적인 공유 잠금과 부딪혀 오판하지 않게 하려는 것이다.
+
+### 종료와 시간
+* **종료:** [engineering-rules.md](../../engineering-rules.md) §5.4의 순서를 따른다. 받는 신호는 다음과 같다.
+  * Windows: Ctrl+C·Ctrl+Break, 창 닫기·로그오프·시스템 종료. 마지막 셋은 OS 유예가 짧아 비정상 종료 안전성에 기댄다.
+  * Linux: SIGINT·SIGTERM.
+* **잠들기:** 스케줄러가 낸 깨어날 시각으로 `sleep_until`한다. 몰아서 깨우는 `interval`은 쓰지 않는다.
+* **절전 재개:** 벽시계와 단조 시계의 차이가 갑자기 벌어지면 재개로 보고, 재시도 간격을 초기화한 뒤 바로 폴링한다.
+* **로그:** 건너뛴 키는 디버그 수준으로만 남기고, 볼트의 건너뛴 키 집합이 바뀔 때만 경고한다.

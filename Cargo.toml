@@ -27,6 +27,9 @@ blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+# Filesystem change notifications for the daemon (M3, V2). 9.x needs Rust 1.91; the only default
+# feature is macOS-specific.
+notify = { version = "8.2", default-features = false }
 # S3-compatible client for R2 (M2, U1). The default `fs` feature is not needed.
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 postcard = { version = "1", features = ["alloc"] }
