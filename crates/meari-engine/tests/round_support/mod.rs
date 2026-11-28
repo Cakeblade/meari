@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use meari_core::builtin::{
@@ -20,7 +21,10 @@ use meari_core::storage::{
     ByteStream, ETag, HeadMeta, ManifestCodec, ObjectStore, StorageError, WriteCondition,
 };
 use meari_engine::hasher::Blake3Hasher;
-use meari_engine::sync::{EngineError, SyncEngine, SyncOptions, SyncReport};
+use meari_engine::sync::{
+    EngineError, LARGE_TRANSFER_BYTES, RoundControl, SyncEngine, SyncOptions, SyncReport,
+    TransferLimits,
+};
 use meari_index::sqlite::SqliteStateIndex;
 use meari_storage::codec::EnvelopeManifestCodec;
 use tokio::io::AsyncReadExt as _;
@@ -52,6 +56,19 @@ pub fn options(device: &str) -> SyncOptions {
 
 pub fn blake(bytes: &[u8]) -> TaggedHash {
     TaggedHash::new(hash_algo::BLAKE3, blake3::hash(bytes).as_bytes().to_vec())
+}
+
+/// Object key of the blob holding `bytes`.
+pub fn blob_key(bytes: &[u8]) -> String {
+    blob_object_key(&blake(bytes))
+}
+
+/// Controls the daemon will use: 8 transfers, 2 of them large; never cancelled, nothing deferred.
+pub fn parallel() -> RoundControl {
+    RoundControl {
+        transfers: TransferLimits::new(8, 2),
+        ..RoundControl::default()
+    }
 }
 
 /// A device: its own vault folder and local index, sharing one remote store.
@@ -124,12 +141,27 @@ impl Device {
         Ok(tree)
     }
 
+    /// A round with parallel transfers (`parallel()`), never cancelled.
     pub async fn sync(&self) -> Result<SyncReport, EngineError> {
-        self.engine.sync_once(VAULT, &options(&self.name)).await
+        self.sync_with(&options(&self.name)).await
     }
 
     pub async fn sync_with(&self, options: &SyncOptions) -> Result<SyncReport, EngineError> {
-        self.engine.sync_once(VAULT, options).await
+        self.engine
+            .sync_once_with(VAULT, options, &parallel())
+            .await
+    }
+
+    /// A round under explicit controls (cancellation, deferred keys, permits).
+    pub async fn sync_controlled(&self, control: &RoundControl) -> Result<SyncReport, EngineError> {
+        self.engine
+            .sync_once_with(VAULT, &options(&self.name), control)
+            .await
+    }
+
+    /// `sync_once` itself: default controls, one transfer at a time.
+    pub async fn sync_serial(&self) -> Result<SyncReport, EngineError> {
+        self.engine.sync_once(VAULT, &options(&self.name)).await
     }
 
     pub fn last_etag(&self) -> TestResult<Option<String>> {
@@ -213,10 +245,26 @@ pub enum Fault {
     RejectCommits,
     /// The next conditional manifest write fails with this error without being applied.
     FailCommit(StorageError),
-    /// Run this right before the next blob download is handed out.
-    BeforeBlobGet(Box<dyn FnOnce() + Send>),
-    /// Run this right before the next blob upload reads its body.
-    BeforeBlobPut(Box<dyn FnOnce() + Send>),
+    /// Run `hook` right before a blob download is handed out: the blob under `key`, or the first
+    /// one when `key` is `None` (with parallel transfers, "first" is whichever starts first).
+    BeforeBlobGet {
+        key: Option<String>,
+        hook: Box<dyn FnOnce() + Send>,
+    },
+    /// Run `hook` right before a blob upload reads its body (same `key` rule).
+    BeforeBlobPut {
+        key: Option<String>,
+        hook: Box<dyn FnOnce() + Send>,
+    },
+    /// The upload of the blob under `key` fails with `error` and stores nothing.
+    FailBlobPut { key: String, error: StorageError },
+    /// Run this right before the next conditional manifest write (the commit), which then
+    /// proceeds normally.
+    BeforeCommit(Box<dyn FnOnce() + Send>),
+}
+
+fn targets(wanted: Option<&String>, key: &str) -> bool {
+    wanted.is_none_or(|wanted| wanted == key)
 }
 
 pub struct FaultStore {
@@ -279,8 +327,9 @@ impl ObjectStore for FaultStore {
 
     async fn get_stream(&self, key: &str) -> Result<(HeadMeta, ByteStream), StorageError> {
         if is_blob(key)
-            && let Some(Fault::BeforeBlobGet(hook)) =
-                self.take_if(|fault| matches!(fault, Fault::BeforeBlobGet(_)))?
+            && let Some(Fault::BeforeBlobGet { hook, .. }) = self.take_if(
+                |fault| matches!(fault, Fault::BeforeBlobGet { key: wanted, .. } if targets(wanted.as_ref(), key)),
+            )?
         {
             hook();
         }
@@ -296,11 +345,29 @@ impl ObjectStore for FaultStore {
     ) -> Result<ETag, StorageError> {
         let conditional_manifest =
             is_manifest(key) && !matches!(condition, WriteCondition::Unconditional);
-        if is_blob(key)
-            && let Some(Fault::BeforeBlobPut(hook)) =
-                self.take_if(|fault| matches!(fault, Fault::BeforeBlobPut(_)))?
-        {
-            hook();
+        if is_blob(key) {
+            match self.take_if(|fault| match fault {
+                Fault::BeforeBlobPut { key: wanted, .. } => targets(wanted.as_ref(), key),
+                Fault::FailBlobPut { key: wanted, .. } => wanted == key,
+                Fault::CompetingCommit(_)
+                | Fault::LoseCommitReply(_)
+                | Fault::RejectCommits
+                | Fault::FailCommit(_)
+                | Fault::BeforeBlobGet { .. }
+                | Fault::BeforeCommit(_) => false,
+            })? {
+                Some(Fault::BeforeBlobPut { hook, .. }) => hook(),
+                Some(Fault::FailBlobPut { error, .. }) => return Err(error),
+                Some(
+                    Fault::CompetingCommit(_)
+                    | Fault::LoseCommitReply(_)
+                    | Fault::RejectCommits
+                    | Fault::FailCommit(_)
+                    | Fault::BeforeBlobGet { .. }
+                    | Fault::BeforeCommit(_),
+                )
+                | None => {}
+            }
         }
         if !conditional_manifest {
             return self
@@ -310,6 +377,11 @@ impl ObjectStore for FaultStore {
         }
         self.conditional_manifest_writes
             .fetch_add(1, Ordering::SeqCst);
+        if let Some(Fault::BeforeCommit(hook)) =
+            self.take_if(|fault| matches!(fault, Fault::BeforeCommit(_)))?
+        {
+            hook();
+        }
         let fault = self.take_if(|fault| {
             matches!(
                 fault,
@@ -343,12 +415,162 @@ impl ObjectStore for FaultStore {
             }
             Some(Fault::RejectCommits) => Err(StorageError::PreconditionFailed),
             Some(Fault::FailCommit(error)) => Err(error),
-            Some(Fault::BeforeBlobGet(_) | Fault::BeforeBlobPut(_)) | None => {
+            Some(
+                Fault::BeforeBlobGet { .. }
+                | Fault::BeforeBlobPut { .. }
+                | Fault::FailBlobPut { .. }
+                | Fault::BeforeCommit(_),
+            )
+            | None => {
                 self.inner
                     .put_stream(key, body, content_len, condition)
                     .await
             }
         }
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
+        self.inner.delete_batch(keys).await
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transfer counting
+
+/// Most blob transfers seen in flight at once, and blob uploads that reached the store by key.
+#[derive(Clone, Debug, Default)]
+pub struct TransferCounts {
+    pub max_puts: usize,
+    pub max_large_puts: usize,
+    pub max_gets: usize,
+    pub max_large_gets: usize,
+    pub puts_by_key: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct InFlight {
+    puts: usize,
+    large_puts: usize,
+    gets: usize,
+    large_gets: usize,
+    counts: TransferCounts,
+}
+
+/// Wraps a store and holds every blob transfer for `delay`, so transfers the round runs
+/// concurrently overlap and show up in the maxima. Not for cancellation tests: a dropped
+/// transfer would stay counted.
+pub struct CountingStore {
+    inner: Arc<dyn ObjectStore>,
+    delay: Duration,
+    state: Mutex<InFlight>,
+}
+
+impl CountingStore {
+    pub fn new(inner: Arc<dyn ObjectStore>, delay: Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            state: Mutex::new(InFlight::default()),
+        }
+    }
+
+    pub fn counts(&self) -> TestResult<TransferCounts> {
+        Ok(self.lock()?.counts.clone())
+    }
+
+    /// Starts a new measurement (between devices or phases).
+    pub fn reset(&self) -> TestResult {
+        self.lock()?.counts = TransferCounts::default();
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, InFlight>, StorageError> {
+        self.state
+            .lock()
+            .map_err(|_| StorageError::Other("counting lock poisoned".to_owned()))
+    }
+
+    fn begin(&self, upload: bool, large: bool, key: &str) -> Result<(), StorageError> {
+        let mut state = self.lock()?;
+        if upload {
+            state.puts += 1;
+            state.counts.max_puts = state.counts.max_puts.max(state.puts);
+            if large {
+                state.large_puts += 1;
+                state.counts.max_large_puts = state.counts.max_large_puts.max(state.large_puts);
+            }
+            *state.counts.puts_by_key.entry(key.to_owned()).or_default() += 1;
+        } else {
+            state.gets += 1;
+            state.counts.max_gets = state.counts.max_gets.max(state.gets);
+            if large {
+                state.large_gets += 1;
+                state.counts.max_large_gets = state.counts.max_large_gets.max(state.large_gets);
+            }
+        }
+        Ok(())
+    }
+
+    fn end(&self, upload: bool, large: bool) -> Result<(), StorageError> {
+        let mut guard = self.lock()?;
+        let state = &mut *guard;
+        let (all, large_count) = if upload {
+            (&mut state.puts, &mut state.large_puts)
+        } else {
+            (&mut state.gets, &mut state.large_gets)
+        };
+        *all = all.saturating_sub(1);
+        if large {
+            *large_count = large_count.saturating_sub(1);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CountingStore {
+    async fn head(&self, key: &str) -> Result<Option<HeadMeta>, StorageError> {
+        self.inner.head(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<(HeadMeta, ByteStream), StorageError> {
+        if !is_blob(key) {
+            return self.inner.get_stream(key).await;
+        }
+        let large = self
+            .inner
+            .head(key)
+            .await?
+            .is_some_and(|meta| meta.size >= LARGE_TRANSFER_BYTES);
+        self.begin(false, large, key)?;
+        tokio::time::sleep(self.delay).await;
+        let result = self.inner.get_stream(key).await;
+        self.end(false, large)?;
+        result
+    }
+
+    async fn put_stream(
+        &self,
+        key: &str,
+        body: ByteStream,
+        content_len: u64,
+        condition: WriteCondition,
+    ) -> Result<ETag, StorageError> {
+        if !is_blob(key) {
+            return self
+                .inner
+                .put_stream(key, body, content_len, condition)
+                .await;
+        }
+        let large = content_len >= LARGE_TRANSFER_BYTES;
+        self.begin(true, large, key)?;
+        tokio::time::sleep(self.delay).await;
+        let result = self
+            .inner
+            .put_stream(key, body, content_len, condition)
+            .await;
+        self.end(true, large)?;
+        result
     }
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {

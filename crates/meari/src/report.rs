@@ -119,6 +119,8 @@ impl Display for SkipMessage<'_> {
                 write!(f, "file is too large: {size} bytes (limit {limit} bytes)")
             }
             SkipReason::Io(message) => write!(f, "I/O error: {message}"),
+            SkipReason::Cancelled => f.write_str("stopped before downloading; next round retries"),
+            SkipReason::Deferred => f.write_str("left for a later round while it keeps changing"),
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::round::{self, ApprovalReason, ExclusionInput, SkipReason, SkippedEntr
 
 use super::manifest::RemoteManifest;
 use super::report::Skipped;
-use super::{SyncEngine, SyncOptions, SyncOutcome, SyncReport};
+use super::{RoundControl, SyncEngine, SyncOptions, SyncOutcome, SyncReport};
 
 const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 10_000;
 
@@ -18,6 +18,7 @@ pub(super) struct RoundInput<'a> {
     pub(super) vault_id: &'a str,
     pub(super) root: &'a Path,
     pub(super) options: &'a SyncOptions,
+    pub(super) control: &'a RoundControl,
     pub(super) scan: &'a ScanResult,
     pub(super) local_limits: &'a [SkippedEntry],
     pub(super) base: &'a [NodeSnapshot],
@@ -63,7 +64,7 @@ pub(super) fn limit_local_files(entries: &mut [NodeSnapshot]) -> Vec<SkippedEntr
 impl SyncEngine {
     pub(super) fn plan_round(&self, input: &RoundInput<'_>, remote: &RemoteManifest) -> Draft {
         let remote_entries = round::remote_snapshots(&remote.manifest);
-        let excluded = round::exclusions(ExclusionInput {
+        let mut excluded = round::exclusions(ExclusionInput {
             vault_id: input.vault_id,
             local_excluded: &input.scan.excluded,
             local: &input.scan.entries,
@@ -72,15 +73,29 @@ impl SyncEngine {
             filter: self.path_filter.as_ref(),
             rules: NameRules::for_this_os(),
         });
+        let deferred = excluded.add_deferred(
+            &input.control.deferred,
+            [&input.scan.entries, input.base, &remote_entries],
+        );
         let sides = EligibleSnapshots {
             base: excluded.retain(input.base),
             local: excluded.retain(&input.scan.entries),
             remote: excluded.retain(&remote_entries),
         };
         let (mut plan, reasons) = self.plan_with_reasons(input, &sides, remote.etag.is_none());
+        if !input.control.deferred.is_empty() {
+            // The planner cannot see a deferred sibling when choosing a conflict copy name.
+            plan.conflicts.retain(|op| {
+                let copy = EntryKey::new(&op.local_entry.parent_dir, &op.conflict_copy_name);
+                !input.control.deferred.contains(&copy)
+            });
+        }
         let mut skipped = Skipped::from_entries(excluded.skipped);
         for entry in input.local_limits {
             skipped.insert(entry.key.clone(), entry.reason.clone());
+        }
+        for key in deferred {
+            skipped.insert(key, SkipReason::Deferred);
         }
         if !reasons.is_empty() {
             let token = round::approval_token(&reasons, &plan);
@@ -95,6 +110,7 @@ impl SyncEngine {
                     base_updated: 0,
                     skipped: skipped.into_entries(),
                     unrepresentable: input.scan.unrepresentable.clone(),
+                    conflict_copies: Vec::new(),
                     final_etag: remote.etag.clone(),
                 });
             }

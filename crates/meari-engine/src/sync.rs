@@ -4,29 +4,31 @@ mod apply;
 mod manifest;
 mod plan;
 mod report;
+mod transfer;
 mod upload;
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use meari_core::daemon::{ContentHasher, PathFilter};
 use meari_core::index::{RemoteIdentity, StateIndex, VaultRecord};
-use meari_core::model::{EntryRecord, manifest_object_key};
+use meari_core::model::{EntryKey, EntryRecord, manifest_object_key};
 use meari_core::names::{NameProblem, NameRules, check_name};
 use meari_core::policy::{ConflictNamer, GcPlanner, SafetyThresholds, SyncPlan, SyncPlanner};
-use meari_core::storage::{ETag, ManifestCodec, ObjectStore, StorageError};
+use meari_core::storage::{ETag, ManifestCodec, ObjectStore};
 use thiserror::Error;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::local::scan::{ScanError, ScanInput, ScanResult, scan_vault};
 use crate::round::{
     self, Applied, ApprovalReason, LocalResult, RoundError, SkipReason, SkippedEntry,
 };
 
-use self::manifest::{CommitResult, RemoteManifest};
-use self::plan::{Draft, PlannedRound};
-
-const MAX_COMMIT_ATTEMPTS: u32 = 3;
+use self::manifest::PreparedRound;
 
 /// Top-level synchronization engine errors.
 #[derive(Debug, Error)]
@@ -50,10 +52,14 @@ pub enum EngineError {
     },
     #[error("manifest commit contention after {attempts} attempts")]
     CommitContention { attempts: u32 },
-    #[error("local file changed during upload: {path}")]
-    FileChangedDuringUpload { path: String },
+    #[error("local file changed during upload: {}", .key.to_rel_path())]
+    FileChangedDuringUpload { key: EntryKey },
     #[error("invalid device name {name:?}: {problem:?}")]
     InvalidDeviceName { name: String, problem: NameProblem },
+    /// Cancelled before the manifest commit; the remote, the local folder, and the index are
+    /// unchanged.
+    #[error("sync round cancelled before the manifest commit")]
+    Cancelled,
     #[error(transparent)]
     Round(#[from] RoundError),
 }
@@ -86,7 +92,73 @@ pub struct SyncReport {
     pub base_updated: usize,
     pub skipped: Vec<SkippedEntry>,
     pub unrepresentable: Vec<String>,
+    /// Conflict copies this device created in this round (rename succeeded), in key order.
+    pub conflict_copies: Vec<EntryKey>,
     pub final_etag: Option<ETag>,
+}
+
+/// Execution controls of one round (`docs/modules/daemon/interface.md` §5, M3).
+#[derive(Clone, Debug, Default)]
+pub struct RoundControl {
+    /// Cancels the round under the rules of engineering-rules §5.4.
+    pub cancel: CancellationToken,
+    /// Keys left out of this round on every side (reported as `SkipReason::Deferred`).
+    pub deferred: BTreeSet<EntryKey>,
+    pub transfers: TransferLimits,
+}
+
+impl RoundControl {
+    async fn wait_before_commit<T>(
+        &self,
+        vault_id: &str,
+        stage: &str,
+        work: impl Future<Output = Result<T, EngineError>>,
+    ) -> Result<T, EngineError> {
+        let result = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(EngineError::Cancelled),
+            result = work => result,
+        };
+        self.check_cancelled(vault_id, stage)?;
+        result
+    }
+
+    fn check_cancelled(&self, vault_id: &str, stage: &str) -> Result<(), EngineError> {
+        if self.cancel.is_cancelled() {
+            tracing::info!(vault_id, stage, "sync round cancelled");
+            return Err(EngineError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Transfer permits; rounds may share one value to bound transfers across vaults.
+#[derive(Clone, Debug)]
+pub struct TransferLimits {
+    /// Every blob transfer holds one of these.
+    pub all: Arc<Semaphore>,
+    /// Files of `LARGE_TRANSFER_BYTES` or more also hold one of these, taken before `all`.
+    pub large: Arc<Semaphore>,
+}
+
+/// Size from which a transfer counts as large: the S3 adapter's multipart threshold.
+pub const LARGE_TRANSFER_BYTES: u64 = 8 * 1024 * 1024;
+
+impl TransferLimits {
+    /// Permits for `all` transfers and for `large` ones; zero is raised to one.
+    pub fn new(all: usize, large: usize) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(all.max(1))),
+            large: Arc::new(Semaphore::new(large.max(1))),
+        }
+    }
+}
+
+impl Default for TransferLimits {
+    /// One transfer at a time, as `sync_once` did in M2.
+    fn default() -> Self {
+        Self::new(1, 1)
+    }
 }
 
 /// Composable synchronization engine accepting trait implementations for every swappable boundary.
@@ -108,42 +180,68 @@ impl std::fmt::Debug for SyncEngine {
     }
 }
 
-enum PreparedRound {
-    NeedsApproval(SyncReport),
-    Ready {
-        planned: PlannedRound,
-        etag: Option<ETag>,
-    },
-}
-
 impl SyncEngine {
+    /// One round with default controls: never cancelled, nothing deferred, one transfer at a time.
     pub async fn sync_once(
         &self,
         vault_id: &str,
         options: &SyncOptions,
     ) -> Result<SyncReport, EngineError> {
+        self.sync_once_with(vault_id, options, &RoundControl::default())
+            .await
+    }
+
+    /// One round under `control` (cancellation, deferred keys, transfer permits).
+    pub async fn sync_once_with(
+        &self,
+        vault_id: &str,
+        options: &SyncOptions,
+        control: &RoundControl,
+    ) -> Result<SyncReport, EngineError> {
+        control.check_cancelled(vault_id, "preparing vault")?;
         check_name(&options.device_name, NameRules::Windows).map_err(|problem| {
             EngineError::InvalidDeviceName {
                 name: options.device_name.clone(),
                 problem,
             }
         })?;
-        let vault = self.prepare_vault(vault_id, options).await?;
+        let vault = control
+            .wait_before_commit(
+                vault_id,
+                "preparing vault",
+                self.prepare_vault(vault_id, options),
+            )
+            .await?;
         let root = Path::new(&vault.local_path);
-        let previous = self.read_base(vault_id).await?;
-        let mut scan = self.scan_local(vault_id, root, &previous).await?;
+        let previous = control
+            .wait_before_commit(vault_id, "reading index", self.read_base(vault_id))
+            .await?;
+        let mut scan = control
+            .wait_before_commit(
+                vault_id,
+                "scanning local files",
+                self.scan_local(vault_id, root, &previous),
+            )
+            .await?;
         for path in &scan.unrepresentable {
             tracing::warn!(vault_id, path = %path, "sync entry skipped due to non-UTF-8 name");
         }
         let local_limits = plan::limit_local_files(&mut scan.entries);
         let base = round::base_snapshots(&previous);
         let manifest_key = manifest_object_key(vault_id);
-        let remote = self.read_manifest(&manifest_key).await?;
+        let remote = control
+            .wait_before_commit(
+                vault_id,
+                "reading manifest",
+                self.read_manifest(&manifest_key),
+            )
+            .await?;
 
         let input = plan::RoundInput {
             vault_id,
             root,
             options,
+            control,
             scan: &scan,
             local_limits: &local_limits,
             base: &base,
@@ -153,9 +251,7 @@ impl SyncEngine {
             PreparedRound::NeedsApproval(report) => return Ok(report),
             PreparedRound::Ready { planned, etag } => (planned, etag),
         };
-        let applied = self
-            .apply_local(root, &scan.entries, &planned.plan, &planned.ancestor_dirs)
-            .await;
+        let applied = self.apply_local(&input, &mut planned).await;
         let report = report::completed_report(
             &planned.plan,
             planned.skipped,
@@ -223,76 +319,6 @@ impl SyncEngine {
         })
     }
 
-    async fn prepare_round(
-        &self,
-        input: &plan::RoundInput<'_>,
-        manifest_key: &str,
-        mut remote: RemoteManifest,
-    ) -> Result<PreparedRound, EngineError> {
-        let mut attempts = Vec::new();
-        let mut attempt_count = 0;
-        loop {
-            let planned = match self.plan_round(input, &remote) {
-                Draft::NeedsApproval(report) => {
-                    tracing::info!(vault_id = input.vault_id, "sync approval required");
-                    return Ok(PreparedRound::NeedsApproval(report));
-                }
-                Draft::Ready(planned) => planned,
-            };
-            if !planned.has_remote_changes() {
-                return Ok(PreparedRound::Ready {
-                    planned,
-                    etag: remote.etag,
-                });
-            }
-            if attempt_count == MAX_COMMIT_ATTEMPTS {
-                return Err(EngineError::CommitContention {
-                    attempts: attempt_count,
-                });
-            }
-            self.upload_blobs(input.vault_id, input.root, &planned.plan)
-                .await?;
-            let manifest = manifest::build_manifest(&remote, &planned.plan, input.options)?;
-            attempt_count += 1;
-            let condition = remote.write_condition();
-            let (attempted, error) = match self
-                .commit_manifest(manifest_key, manifest, condition)
-                .await?
-            {
-                CommitResult::Committed(etag) => {
-                    return Ok(PreparedRound::Ready {
-                        planned,
-                        etag: Some(etag),
-                    });
-                }
-                CommitResult::Recheck { manifest, error } => (manifest, error),
-            };
-            tracing::debug!(
-                vault_id = input.vault_id,
-                key = manifest_key,
-                attempt = attempt_count,
-                "rechecking manifest after commit error"
-            );
-            attempts.push((attempted, planned));
-            let latest = self.read_manifest(manifest_key).await?;
-            if latest.etag.is_some()
-                && let Some(index) = attempts
-                    .iter()
-                    .position(|(manifest, _)| manifest == &latest.manifest)
-            {
-                let (_, planned) = attempts.swap_remove(index);
-                return Ok(PreparedRound::Ready {
-                    planned,
-                    etag: latest.etag,
-                });
-            }
-            if latest.etag == remote.etag && !matches!(error, StorageError::PreconditionFailed) {
-                return Err(error.into());
-            }
-            remote = latest;
-        }
-    }
-
     async fn update_index(
         &self,
         vault_id: &str,
@@ -308,7 +334,11 @@ impl SyncEngine {
             !report.skipped.iter().any(|entry| {
                 matches!(
                     entry.reason,
-                    SkipReason::ChangedBeforeApply | SkipReason::Io(_) | SkipReason::Undecidable
+                    SkipReason::ChangedBeforeApply
+                        | SkipReason::Io(_)
+                        | SkipReason::Undecidable
+                        | SkipReason::Cancelled
+                        | SkipReason::Deferred
                 )
             })
         });

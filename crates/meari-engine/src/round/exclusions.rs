@@ -15,8 +15,15 @@ pub enum SkipReason {
     ChangedBeforeApply,
     InvalidName(NameProblem),
     CaseCollision,
-    FileTooLarge { size: u64, limit: u64 },
+    FileTooLarge {
+        size: u64,
+        limit: u64,
+    },
     Io(String),
+    /// A download that cancellation stopped before it started (M3).
+    Cancelled,
+    /// A key the caller left out of this round with `RoundControl::deferred` (M3).
+    Deferred,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,9 +75,26 @@ impl fmt::Debug for Exclusions {
 impl Exclusions {
     /// Checks the key and each ancestor directory against the shared exclusion set.
     pub fn excludes(&self, key: &EntryKey) -> bool {
-        self.keys.contains(key)
-            || ancestors(&key.parent_dir)
-                .any(|(parent, name)| self.keys.contains(&EntryKey::new(parent, name)))
+        contains_key_or_ancestor(&self.keys, key)
+    }
+
+    pub(crate) fn add_deferred(
+        &mut self,
+        deferred: &BTreeSet<EntryKey>,
+        sides: [&[NodeSnapshot]; 3],
+    ) -> BTreeSet<EntryKey> {
+        if deferred.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut keys = deferred.clone();
+        for key in sides.into_iter().flatten().map(NodeSnapshot::key) {
+            if contains_key_or_ancestor(deferred, &key) {
+                keys.insert(key);
+            }
+        }
+        keys.retain(|key| !self.excludes(key));
+        self.keys.extend(deferred.iter().cloned());
+        keys
     }
 
     /// Keeps the eligible snapshots in their original order.
@@ -81,6 +105,12 @@ impl Exclusions {
             .cloned()
             .collect()
     }
+}
+
+fn contains_key_or_ancestor(keys: &BTreeSet<EntryKey>, key: &EntryKey) -> bool {
+    keys.contains(key)
+        || ancestors(&key.parent_dir)
+            .any(|(parent, name)| keys.contains(&EntryKey::new(parent, name)))
 }
 
 fn ancestors(parent_dir: &str) -> impl Iterator<Item = (&str, &str)> {

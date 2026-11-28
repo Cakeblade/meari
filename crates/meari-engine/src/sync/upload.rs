@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -5,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use meari_core::model::{NodeSnapshot, TaggedHash, blob_object_key, hash_algo};
+use futures_util::stream::FuturesUnordered;
+use meari_core::model::{EntryKey, NodeSnapshot, TaggedHash, blob_object_key, hash_algo};
 use meari_core::policy::SyncPlan;
 use meari_core::storage::WriteCondition;
 use tokio::fs::{self, File};
@@ -13,7 +15,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::round::RoundError;
 
-use super::{EngineError, SyncEngine};
+use super::{EngineError, SyncEngine, TransferLimits, transfer};
 
 const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -23,7 +25,11 @@ impl SyncEngine {
         vault_id: &str,
         root: &Path,
         plan: &SyncPlan,
+        limits: &TransferLimits,
     ) -> Result<(), EngineError> {
+        let mut seen = BTreeSet::new();
+        let failed = AtomicBool::new(false);
+        let uploads = FuturesUnordered::new();
         for entry in plan
             .uploads
             .iter()
@@ -31,9 +37,15 @@ impl SyncEngine {
             .chain(plan.conflicts.iter().map(|op| &op.local_entry))
             .filter(|entry| !entry.is_dir)
         {
-            self.upload_file(vault_id, root, entry).await?;
+            let hash = entry
+                .content_hash
+                .as_ref()
+                .ok_or_else(|| RoundError::MissingHash(entry.key()))?;
+            if seen.insert(hash) {
+                uploads.push(self.upload_file(vault_id, root, entry, hash, limits, &failed));
+            }
         }
-        Ok(())
+        transfer::finish_uploads(uploads, &failed).await
     }
 
     async fn upload_file(
@@ -41,17 +53,26 @@ impl SyncEngine {
         vault_id: &str,
         root: &Path,
         entry: &NodeSnapshot,
+        hash: &TaggedHash,
+        limits: &TransferLimits,
+        failed: &AtomicBool,
     ) -> Result<(), EngineError> {
-        let hash = entry
-            .content_hash
-            .as_ref()
-            .ok_or_else(|| RoundError::MissingHash(entry.key()))?;
-        let key = blob_object_key(hash);
-        if self.store.head(&key).await?.is_some() {
+        if failed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let path = entry.key().to_rel_path();
-        let file = open_local_file(root, &path).await?;
+        let _permits = limits.acquire(entry.size).await.map_err(io::Error::other)?;
+        if failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let key = blob_object_key(hash);
+        if self.store.head(&key).await?.is_some() || failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let entry_key = entry.key();
+        let file = open_local_file(root, &entry_key).await?;
+        if failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let changed = Arc::new(AtomicBool::new(false));
         let reader = VerifyingReader::new(file, hash, entry.size, Arc::clone(&changed))?;
         let result = self
@@ -64,7 +85,7 @@ impl SyncEngine {
             )
             .await;
         if changed.load(Ordering::Relaxed) {
-            return Err(EngineError::FileChangedDuringUpload { path });
+            return Err(EngineError::FileChangedDuringUpload { key: entry_key });
         }
         result?;
         tracing::debug!(vault_id, key, bytes = entry.size, "blob uploaded");
@@ -72,23 +93,24 @@ impl SyncEngine {
     }
 }
 
-async fn open_local_file(root: &Path, relative: &str) -> Result<File, EngineError> {
+async fn open_local_file(root: &Path, entry_key: &EntryKey) -> Result<File, EngineError> {
+    let relative = entry_key.to_rel_path();
     let mut path = PathBuf::from(root);
-    let mut components = Path::new(relative).components().peekable();
+    let mut components = Path::new(&relative).components().peekable();
     if components.peek().is_none() {
         return Err(invalid_upload_path().into());
     }
-    require_local_type(&path, relative, true).await?;
+    require_local_type(&path, entry_key, true).await?;
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
             return Err(invalid_upload_path().into());
         };
         path.push(name);
-        require_local_type(&path, relative, components.peek().is_some()).await?;
+        require_local_type(&path, entry_key, components.peek().is_some()).await?;
     }
     File::open(path)
         .await
-        .map_err(|error| local_open_error(error, relative))
+        .map_err(|error| local_open_error(error, entry_key))
 }
 
 fn invalid_upload_path() -> io::Error {
@@ -97,12 +119,12 @@ fn invalid_upload_path() -> io::Error {
 
 async fn require_local_type(
     path: &Path,
-    relative: &str,
+    entry_key: &EntryKey,
     directory: bool,
 ) -> Result<(), EngineError> {
     let metadata = fs::symlink_metadata(path)
         .await
-        .map_err(|error| local_open_error(error, relative))?;
+        .map_err(|error| local_open_error(error, entry_key))?;
     let expected_type = if directory {
         metadata.is_dir()
     } else {
@@ -110,19 +132,19 @@ async fn require_local_type(
     };
     if !expected_type {
         return Err(EngineError::FileChangedDuringUpload {
-            path: relative.to_owned(),
+            key: entry_key.clone(),
         });
     }
     Ok(())
 }
 
-fn local_open_error(error: io::Error, relative: &str) -> EngineError {
+fn local_open_error(error: io::Error, entry_key: &EntryKey) -> EngineError {
     if matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     ) {
         EngineError::FileChangedDuringUpload {
-            path: relative.to_owned(),
+            key: entry_key.clone(),
         }
     } else {
         EngineError::Io(error)

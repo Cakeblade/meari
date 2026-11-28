@@ -9,7 +9,18 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::round;
 
-use super::{EngineError, SyncEngine, SyncOptions};
+use super::plan::{Draft, PlannedRound, RoundInput};
+use super::{EngineError, SyncEngine, SyncOptions, SyncReport};
+
+const MAX_COMMIT_ATTEMPTS: u32 = 3;
+
+pub(super) enum PreparedRound {
+    NeedsApproval(SyncReport),
+    Ready {
+        planned: PlannedRound,
+        etag: Option<ETag>,
+    },
+}
 
 pub(super) struct RemoteManifest {
     pub(super) manifest: VaultManifest,
@@ -29,22 +40,108 @@ impl RemoteManifest {
         }
     }
 
-    pub(super) fn write_condition(&self) -> WriteCondition {
+    fn write_condition(&self) -> WriteCondition {
         self.etag
             .clone()
             .map_or(WriteCondition::IfNotExists, WriteCondition::IfMatch)
     }
 }
 
-pub(super) enum CommitResult {
-    Committed(ETag),
-    Recheck {
-        manifest: VaultManifest,
-        error: StorageError,
-    },
-}
-
 impl SyncEngine {
+    pub(super) async fn prepare_round(
+        &self,
+        input: &RoundInput<'_>,
+        manifest_key: &str,
+        mut remote: RemoteManifest,
+    ) -> Result<PreparedRound, EngineError> {
+        let mut attempts = Vec::new();
+        let control = input.control;
+        let vault_id = input.vault_id;
+        for attempt_count in 0..=MAX_COMMIT_ATTEMPTS {
+            control.check_cancelled(vault_id, "planning")?;
+            let draft = self.plan_round(input, &remote);
+            control.check_cancelled(vault_id, "planning")?;
+            let planned = match draft {
+                Draft::NeedsApproval(report) => {
+                    tracing::info!(vault_id, "sync approval required");
+                    return Ok(PreparedRound::NeedsApproval(report));
+                }
+                Draft::Ready(planned) => planned,
+            };
+            if !planned.has_remote_changes() {
+                return Ok(PreparedRound::Ready {
+                    planned,
+                    etag: remote.etag,
+                });
+            }
+            if attempt_count == MAX_COMMIT_ATTEMPTS {
+                break;
+            }
+            control
+                .wait_before_commit(
+                    vault_id,
+                    "uploading blobs",
+                    self.upload_blobs(vault_id, input.root, &planned.plan, &control.transfers),
+                )
+                .await?;
+            let manifest = build_manifest(&remote, &planned.plan, input.options)?;
+            let (manifest, raw, size) = control
+                .wait_before_commit(
+                    vault_id,
+                    "encoding manifest",
+                    self.encode_manifest(manifest),
+                )
+                .await?;
+            let condition = remote.write_condition();
+            control.check_cancelled(vault_id, "before manifest commit")?;
+            let error = match self
+                .store
+                .put_stream(manifest_key, Box::pin(Cursor::new(raw)), size, condition)
+                .await
+            {
+                Ok(etag) => {
+                    return Ok(PreparedRound::Ready {
+                        planned,
+                        etag: Some(etag),
+                    });
+                }
+                Err(error @ StorageError::Unauthorized(_)) => {
+                    control.check_cancelled(vault_id, "committing manifest")?;
+                    return Err(error.into());
+                }
+                Err(error) => error,
+            };
+
+            tracing::debug!(
+                vault_id,
+                key = manifest_key,
+                attempt = attempt_count + 1,
+                "rechecking manifest after commit error"
+            );
+            attempts.push((manifest, planned));
+            let latest = self.read_manifest(manifest_key).await?;
+            if latest.etag.is_some()
+                && let Some(index) = attempts
+                    .iter()
+                    .position(|(manifest, _)| manifest == &latest.manifest)
+            {
+                let (_, planned) = attempts.swap_remove(index);
+                return Ok(PreparedRound::Ready {
+                    planned,
+                    etag: latest.etag,
+                });
+            }
+            control.check_cancelled(vault_id, "rechecking manifest commit")?;
+            if latest.etag == remote.etag && !matches!(error, StorageError::PreconditionFailed) {
+                return Err(error.into());
+            }
+            remote = latest;
+        }
+        Err(EngineError::CommitContention {
+            attempts: MAX_COMMIT_ATTEMPTS,
+        })
+    }
+
     pub(super) async fn read_manifest(&self, key: &str) -> Result<RemoteManifest, EngineError> {
         let (meta, body) = match self.store.get_stream(key).await {
             Ok(object) => object,
@@ -66,12 +163,10 @@ impl SyncEngine {
         })
     }
 
-    pub(super) async fn commit_manifest(
+    async fn encode_manifest(
         &self,
-        key: &str,
         manifest: VaultManifest,
-        condition: WriteCondition,
-    ) -> Result<CommitResult, EngineError> {
+    ) -> Result<(VaultManifest, Vec<u8>, u64), EngineError> {
         let codec = Arc::clone(&self.codec);
         let (manifest, raw) = tokio::task::spawn_blocking(move || {
             let raw = codec.encode(&manifest)?;
@@ -80,19 +175,11 @@ impl SyncEngine {
         .await
         .map_err(io::Error::other)??;
         let size = manifest_size(&raw)?;
-        match self
-            .store
-            .put_stream(key, Box::pin(Cursor::new(raw)), size, condition)
-            .await
-        {
-            Ok(etag) => Ok(CommitResult::Committed(etag)),
-            Err(error @ StorageError::Unauthorized(_)) => Err(error.into()),
-            Err(error) => Ok(CommitResult::Recheck { manifest, error }),
-        }
+        Ok((manifest, raw, size))
     }
 }
 
-pub(super) fn build_manifest(
+fn build_manifest(
     remote: &RemoteManifest,
     plan: &SyncPlan,
     options: &SyncOptions,

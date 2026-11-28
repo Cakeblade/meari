@@ -85,8 +85,25 @@ pub(super) fn completed_report(
         base_updated: plan.base_only_updates.len() + plan.base_removals.len(),
         skipped: skipped.into_entries(),
         unrepresentable,
+        conflict_copies: conflict_copy_keys(plan, applied),
         final_etag: etag,
     }
+}
+
+fn conflict_copy_keys(plan: &SyncPlan, applied: &Applied) -> Vec<EntryKey> {
+    let mut copies: Vec<_> = plan
+        .conflicts
+        .iter()
+        .filter(|op| {
+            applied
+                .conflicts
+                .get(&op.remote_entry.key())
+                .is_some_and(|result| result.rename == LocalResult::Done)
+        })
+        .map(|op| EntryKey::new(&op.local_entry.parent_dir, &op.conflict_copy_name))
+        .collect();
+    copies.sort_unstable();
+    copies
 }
 
 pub(super) fn retain_applied_mutations(

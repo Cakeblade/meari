@@ -1,6 +1,11 @@
-//! Contract tests for `SyncEngine::sync_once` on real folders
+//! Contract tests for the sync round on real folders
 //! (docs/modules/daemon/interface.md §5, docs/plans/M2.md M2-d, K1–K10, U5, U6).
+//! Since M3-b every scenario runs with parallel transfers (`Device::sync` uses 8 and 2 permits).
 
+#[expect(
+    dead_code,
+    reason = "The shared round support also serves the M3 controls tests (transfer counting)"
+)]
 mod round_support;
 
 use std::sync::Arc;
@@ -13,8 +18,8 @@ use meari_engine::round::{ApprovalReason, SkipReason, SkippedEntry};
 use meari_engine::sync::{EngineError, SyncOutcome, SyncReport};
 use meari_storage::memory::InMemoryObjectStore;
 use round_support::{
-    ContentEtagStore, Device, Fault, FaultStore, TestResult, VAULT, blake, encode, options,
-    put_blob, remote_manifest,
+    ContentEtagStore, Device, Fault, FaultStore, TestResult, VAULT, blake, blob_key, encode,
+    options, put_blob, remote_manifest,
 };
 
 fn shared_store() -> Arc<dyn ObjectStore> {
@@ -373,17 +378,20 @@ async fn file_changed_during_upload_stops_before_the_commit() {
     a.write("draft.txt", b"as scanned").expect("write");
     let path = a.path("draft.txt");
     faults
-        .set(Fault::BeforeBlobPut(Box::new(move || {
-            // The editor saves again while the round uploads.
-            if let Err(error) = std::fs::write(&path, b"saved again, longer than before") {
-                eprintln!("could not edit during upload: {error}");
-            }
-        })))
+        .set(Fault::BeforeBlobPut {
+            key: Some(blob_key(b"as scanned")),
+            hook: Box::new(move || {
+                // The editor saves again while the round uploads.
+                if let Err(error) = std::fs::write(&path, b"saved again, longer than before") {
+                    eprintln!("could not edit during upload: {error}");
+                }
+            }),
+        })
         .expect("arm");
 
     let result = a.sync().await;
     assert!(
-        matches!(&result, Err(EngineError::FileChangedDuringUpload { path }) if path.ends_with("draft.txt")),
+        matches!(&result, Err(EngineError::FileChangedDuringUpload { key }) if *key == EntryKey::new("", "draft.txt")),
         "{result:?}"
     );
     let (etag_after, _) = remote_manifest(inner.as_ref())
@@ -417,11 +425,14 @@ async fn local_edit_during_download_is_kept_and_reported() {
     a.sync().await.expect("a uploads edit");
     let path = b.path("a.txt");
     faults
-        .set(Fault::BeforeBlobGet(Box::new(move || {
-            if let Err(error) = std::fs::write(&path, b"edited on B meanwhile") {
-                eprintln!("could not edit during download: {error}");
-            }
-        })))
+        .set(Fault::BeforeBlobGet {
+            key: Some(blob_key(b"v2 from A")),
+            hook: Box::new(move || {
+                if let Err(error) = std::fs::write(&path, b"edited on B meanwhile") {
+                    eprintln!("could not edit during download: {error}");
+                }
+            }),
+        })
         .expect("arm");
 
     let report = b.sync().await.expect("round finishes");

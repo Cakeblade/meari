@@ -2,33 +2,42 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use meari_core::model::{EntryKey, NodeSnapshot, blob_object_key};
 use meari_core::policy::SyncPlan;
 
 use crate::local::apply::{self, ApplyError, Download, Expected, Outcome, Placement, WriteOutcome};
-use crate::round::{Applied, ConflictResult, LocalResult, RoundError};
+use crate::round::{Applied, ConflictResult, LocalResult, RoundError, SkipReason};
 
-use super::SyncEngine;
+use super::plan::{PlannedRound, RoundInput};
+use super::report::Skipped;
+use super::{RoundControl, SyncEngine};
 
 impl SyncEngine {
     pub(super) async fn apply_local(
         &self,
-        root: &Path,
-        local: &[NodeSnapshot],
-        plan: &SyncPlan,
-        ancestor_dirs: &[NodeSnapshot],
+        input: &RoundInput<'_>,
+        planned: &mut PlannedRound,
     ) -> Applied {
         let mut stage = LocalApply {
             engine: self,
-            root,
-            local: local.iter().map(|entry| (entry.key(), entry)).collect(),
+            root: input.root,
+            local: input
+                .scan
+                .entries
+                .iter()
+                .map(|entry| (entry.key(), entry))
+                .collect(),
             applied: Applied::default(),
             blocked: BTreeSet::new(),
         };
+        let plan = &planned.plan;
         stage.delete_entries(plan).await;
         stage.rename_conflicts(plan).await;
-        stage.create_directories(plan, ancestor_dirs).await;
-        stage.download_files(plan).await;
+        stage.create_directories(plan, &planned.ancestor_dirs).await;
+        stage
+            .download_files(plan, input.control, &mut planned.skipped)
+            .await;
         stage.applied
     }
 }
@@ -39,6 +48,13 @@ struct LocalApply<'a> {
     local: BTreeMap<EntryKey, &'a NodeSnapshot>,
     applied: Applied,
     blocked: BTreeSet<String>,
+}
+
+struct FileDownload<'a> {
+    entry: &'a NodeSnapshot,
+    key: EntryKey,
+    conflict: bool,
+    placement: Option<Placement>,
 }
 
 impl LocalApply<'_> {
@@ -115,23 +131,45 @@ impl LocalApply<'_> {
         }
     }
 
-    async fn download_files(&mut self, plan: &SyncPlan) {
-        for (entry, conflict) in plan
-            .downloads
+    async fn download_files(
+        &mut self,
+        plan: &SyncPlan,
+        control: &RoundControl,
+        skipped: &mut Skipped,
+    ) {
+        let jobs = self.prepare_downloads(plan);
+        let results: BTreeMap<_, _> = jobs
+            .into_iter()
+            .map(|job| self.run_download(job, control))
+            .collect::<FuturesUnordered<_>>()
+            .collect()
+            .await;
+        for (key, (conflict, result)) in results {
+            if let Some(result) = result {
+                self.record_download(key, conflict, result);
+            } else {
+                skipped.insert(key, SkipReason::Cancelled);
+            }
+        }
+    }
+
+    fn prepare_downloads<'a>(&self, plan: &'a SyncPlan) -> Vec<FileDownload<'a>> {
+        plan.downloads
             .iter()
             .map(|op| (&op.entry, false))
             .chain(plan.conflicts.iter().map(|op| (&op.remote_entry, true)))
             .filter(|(entry, _)| !entry.is_dir)
-        {
-            let key = entry.key();
-            let result = if self.blocks_creation(&key) {
-                LocalResult::Changed
-            } else {
-                let placement = self.placement(&key);
-                self.download_file(entry, &key, placement).await
-            };
-            self.record_download(key, conflict, result);
-        }
+            .map(|(entry, conflict)| {
+                let key = entry.key();
+                let placement = (!self.blocks_creation(&key)).then(|| self.placement(&key));
+                FileDownload {
+                    entry,
+                    key,
+                    conflict,
+                    placement,
+                }
+            })
+            .collect()
     }
 
     fn placement(&self, key: &EntryKey) -> Placement {
@@ -148,6 +186,45 @@ impl LocalApply<'_> {
             Some(entry) if !entry.is_dir => Placement::Replace(expected(entry)),
             Some(_) | None => Placement::New,
         }
+    }
+
+    async fn run_download(
+        &self,
+        job: FileDownload<'_>,
+        control: &RoundControl,
+    ) -> (EntryKey, (bool, Option<LocalResult>)) {
+        let result = match job.placement {
+            Some(placement) => {
+                self.download_with_permit(control, job.entry, &job.key, placement)
+                    .await
+            }
+            None => Some(LocalResult::Changed),
+        };
+        (job.key, (job.conflict, result))
+    }
+
+    async fn download_with_permit(
+        &self,
+        control: &RoundControl,
+        entry: &NodeSnapshot,
+        key: &EntryKey,
+        placement: Placement,
+    ) -> Option<LocalResult> {
+        // Wait for a permit together with cancellation: permits may be shared with other vaults'
+        // rounds, and a download that has not started must not hold up shutdown.
+        let permits = tokio::select! {
+            biased;
+            () = control.cancel.cancelled() => return None,
+            permits = control.transfers.acquire(entry.size) => permits,
+        };
+        let _permits = match permits {
+            Ok(permits) => permits,
+            Err(error) => return Some(LocalResult::Failed(error.to_string())),
+        };
+        if control.cancel.is_cancelled() {
+            return None;
+        }
+        Some(self.download_file(entry, key, placement).await)
     }
 
     async fn download_file(
