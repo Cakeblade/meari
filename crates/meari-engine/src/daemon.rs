@@ -1,0 +1,8 @@
+//! Daemon decisions as pure functions (`docs/modules/daemon/interface.md` §6): the per-vault
+//! scheduler, error classification, and how a finished round is read and recorded. The runtime
+//! (M3-d) only carries these decisions out.
+
+/// Error classification and round reporting.
+pub mod outcome;
+/// Per-vault scheduling and triggers.
+pub mod schedule;

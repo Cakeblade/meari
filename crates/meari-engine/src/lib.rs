@@ -1,5 +1,6 @@
 //! Synchronization engine, streaming BLAKE3 hasher, and daemon runtime orchestration.
 
+pub mod daemon;
 pub mod hasher;
 pub mod local;
 pub mod round;

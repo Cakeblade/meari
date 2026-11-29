@@ -406,6 +406,64 @@ impl SyncEngine {
   * 벽시계는 읽지 않는다.
 * **이벤트 원천:** trait이다. 실제 구현은 `notify`이고, 테스트는 채널로 이벤트를 넣는다.
 
+### 순수 판단 API (M3-c)
+```rust
+// meari_engine::daemon::schedule — 볼트 하나의 스케줄러. 시각은 모두 인자로 받는다
+pub struct SchedulerConfig { /* 아래 기본값 표의 시간들. Default = 표의 값 */ }
+
+pub enum Trigger { Startup, LocalChange, RemoteChange, Approval, HoldReleased,
+                   DeferralExpired, SafetyScan, Retry }
+
+pub struct RoundRequest {
+    pub accept_token: Option<String>,     // 걸려 있는 결재 토큰
+    pub deferred: BTreeSet<EntryKey>,     // 이번 라운드에 미룰 키
+    pub triggers: BTreeSet<Trigger>,      // 이 라운드를 부른 이유 (로그, 안전 스캔 때 감시 다시 걸기)
+}
+
+pub enum Action { Run(RoundRequest), Poll, Wait(Instant) }
+pub enum PollResult { Found(ETag), Missing, Failed }
+
+impl VaultScheduler {
+    pub fn new(config: SchedulerConfig, now: Instant) -> Self;     // 첫 라운드(Startup)가 바로 할 일
+    pub fn next_action(&mut self, now: Instant) -> Action;          // Run을 내면 그 라운드의 트리거를 소비한다
+    pub fn local_change(&mut self, now: Instant, key: Option<EntryKey>);  // None = 경로를 모르는 변경(넘침 등)
+    pub fn poll_finished(&mut self, now: Instant, result: PollResult);
+    pub fn round_finished(&mut self, now: Instant, outcome: RoundOutcome);
+    pub fn approval_requested(&mut self, now: Instant, token: String);
+    pub fn hold_released(&mut self, now: Instant);
+    pub fn set_watching(&mut self, now: Instant, watching: bool);
+    pub fn resumed(&mut self, now: Instant);                        // 절전에서 재개
+    pub fn is_held(&self) -> bool;
+}
+
+// meari_engine::daemon::outcome — 오류 분류와 라운드 결과의 해석·기록
+pub enum ErrorClass { Transient, VaultConfig, FileChanging(EntryKey), Cancelled }
+pub fn classify(error: &EngineError) -> ErrorClass;
+
+pub enum RoundOutcome {
+    Completed { etag: Option<ETag>, retry_soon: bool },
+    NeedsApproval { etag: Option<ETag>, token: String },
+    Failed(ErrorClass),
+    LockBusy,                             // 볼트 잠금을 얻지 못해 라운드를 돌지 않음 (엔진 밖)
+}
+pub fn round_outcome(result: &Result<SyncReport, EngineError>) -> RoundOutcome;
+pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Option<RoundRecord>;
+pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
+```
+* **`round_outcome`:**
+  * `Completed`의 `retry_soon`은 `skipped`에 `ChangedBeforeApply`·`Io`·`Undecidable`·`Unreadable`·`Cancelled`가 하나라도 있을 때 참이다. `Deferred`는 스케줄러가 직접 다루므로 넣지 않는다.
+  * `etag`는 보고의 `final_etag`다.
+  * 오류는 `Failed(classify(error))`다.
+* **`round_record`**(데몬과 CLI `sync`가 같이 씀):
+  * `Completed`는 `RoundRecord::Completed`다. 충돌 사본마다 경로와 고정 설명을 담는다.
+  * `NeedsApproval`은 `RoundRecord::NeedsApproval`이다. 대상은 첫 `Hold` 사유의 `summary_path`이고, 없으면 `""`(볼트 루트)다. 설명은 사유마다 `describe_approval_reason`을 `"; "`로 잇는다.
+  * `Cancelled` 오류는 `None`이다(기록하지 않음).
+  * 그 밖의 오류는 `Failed { message: 오류의 Display }`다.
+* **`describe_approval_reason`:** CLI 보고와 같은 문구다.
+  * `local folder is empty but N entries were synced before`
+  * `remote manifest is empty but N entries were synced before`
+  * `mass create|mass upload|mass delete: N entries, B bytes under <폴더|the vault root>`
+
 ### 기본값
 | 항목 | 기본값 | 바꾸는 곳 |
 |---|---|---|
@@ -428,6 +486,25 @@ impl SyncEngine {
 3. **"본 ETag":** 마지막으로 `Completed` 또는 `NeedsApproval`로 끝난 라운드의 `final_etag`다. 오류로 끝나면 바꾸지 않는다. 폴링은 인덱스의 `last_etag`가 아니라 이것과 비교한다. 판정 보류 키 때문에 `last_etag`가 오르지 않아도 폴링마다 라운드를 돌지 않게 하려는 것이다.
 4. **곧 다시 시도:** 라운드가 `ChangedBeforeApply`·`Io`·`Undecidable`·`Unreadable`·`Cancelled`로 키를 건너뛰었으면 재시도 시각을 잡는다. 잠긴 파일은 잠금이 풀려도 이벤트가 오지 않으므로 이것이 파일 잠금 재시도다.
 5. **미룬 키:** 라운드가 `FileChangedDuringUpload { key }`로 끝나면 그 키를 미루고 곧바로 다시 돈다. 같은 키가 다시 미뤄지면 대기 시간을 늘린다. 만료 시각은 깨어날 시각에 들어간다.
+   * 그 키나 그 하위 경로의 로컬 이벤트는 로컬 변경 트리거가 되지 않고 "마지막 이벤트" 시각만 늦춘다. 1초마다 덧붙는 로그 파일이 30초마다 라운드를 부르지 않게 하려는 것이다.
+   * 미룬 직후의 다시 돌기는 `Retry` 트리거다.
+   * 만료되면 `DeferralExpired`로 한 번 돈다.
+   * `Completed`로 끝난 라운드 뒤에는 지금 미뤄져 있지 않은 키의 대기 시간 기록을 지운다.
+6. **스케줄러의 세부 규칙 (M3-c 계약 테스트로 고정):**
+   * **우선순위:** 할 일이 겹치면 라운드가 폴링보다 먼저다. 라운드는 장부를 읽으므로 폴링과 안전 스캔을 겸한다. 라운드가 끝나면(결과와 상관없이) 다음 폴링과 안전 스캔 시각을 그 시점부터 다시 센다.
+   * **라운드가 싣는 것:** `Run`은 그때 표시된 트리거를 모두 싣고 비운다. 모아치기가 아직 끝나지 않은 로컬 변경도 싣는다(전체 스캔이 어차피 본다). 안전 스캔·미룬 키 만료·재시도는 시각이 된 것만 싣는다. 잡혀 있던 재시도는 그 라운드가 대신하므로 지운다(라운드가 다시 실패하면 새로 잡는다).
+   * **오류 대기:** 오류(일시·볼트 설정·잠금 바쁨) 뒤 재시도 시각 전에는 로컬 변경·원격 변경·안전 스캔·미룬 키 만료가 라운드를 시작하지 않는다. 그 트리거들은 재시도 라운드에 함께 실린다. 폴링은 오류 대기와 상관없이 계속한다. "곧 다시 시도"와 미룬 직후의 다시 돌기는 오류 대기가 아니다(다른 트리거를 막지 않는다).
+   * **대기 시간 진행:** 일시 오류는 5초부터 두 배씩(최대 5분), 곧 다시 시도는 30초부터 두 배씩(최대 5분) 늘어난다. 볼트 설정 오류는 10분 고정이고 일시 오류의 진행을 바꾸지 않는다. `Completed`·`NeedsApproval`은 일시 오류의 진행을 처음으로 되돌린다. 곧 다시 시도는 `retry_soon`이 거짓인 `Completed`에서 처음으로 돌아간다.
+   * **결재:** 새 결재(처음 보는 토큰)와 밖에서 풀린 보류는 오류 대기와 보류 간격을 건너뛰고 곧바로 라운드를 부른다. 같은 토큰이 다시 오면 새 트리거가 아니다(우편함이 5초마다 같은 요청을 보여 줘도 라운드가 몰리지 않는다). 걸린 결재 토큰은 그 뒤 모든 라운드의 `accept_token`이 된다. `Completed`나 다른 토큰의 `NeedsApproval`로 끝나면 지운다. 밖에서 풀린 보류(`hold_released`)도 지운다(그 이슈는 이미 닫혔다). 지울 때는 아직 돌지 않은 결재 트리거도 함께 지운다. 라운드가 도는 중에 도착한 결재가 지난 토큰으로 라운드를 부르지 않게 하려는 것이다.
+   * **보류:** 보류 중에는 결재와 밖에서 풀림을 뺀 트리거가 마지막 판정 라운드가 끝난 뒤 30초가 지나야 라운드를 부른다. 결재가 걸려 있으면 그 라운드는 다시 판정이 아니라 결재 실행이므로 이 간격을 적용하지 않는다(오류 대기는 적용한다).
+   * **폴링 결과:** 첫 라운드가 `Completed`·`NeedsApproval`로 끝나기 전에는 폴링 결과로 라운드를 부르지 않는다("본 ETag"가 아직 없다).
+     * `Found(etag)`가 본 ETag와 다르면 원격 변경이다.
+     * `Missing`은 본 ETag가 있을 때만 원격 변경이다.
+     * `Failed`는 폴링 간격을 두 배로 늘린다(최대 5분). 폴링이 성공하거나, 라운드가 `Completed`·`NeedsApproval`로 끝나면(장부를 읽었다) 되돌린다.
+   * **잠금 바쁨:** 5초 뒤 재시도. 다른 재시도 간격은 바꾸지 않는다.
+   * **취소:** `Failed(Cancelled)`는 재시도를 잡지 않는다(종료 중).
+   * **재개:** `resumed`는 폴링을 곧바로 할 일로 만들고, 걸린 재시도를 지금으로 당기며, 일시 오류·폴링·곧 다시 시도의 대기 시간을 처음 값으로 되돌린다.
+   * **감시:** `set_watching(false)`면 안전 스캔 간격이 1분, `true`면 15분이다.
 
 ### 오류 분류
 분류는 `_` 없는 `match`로 쓴다(새 오류 변형이 생기면 컴파일이 알려 준다).
@@ -437,7 +514,7 @@ impl SyncEngine {
 | 잠금 바쁨 | 볼트 잠금을 다른 프로세스(CLI)가 쥠 | 5초 뒤 다시. 기록하지 않는다 |
 | 미룸 | `FileChangedDuringUpload` | 위 5번 |
 | 취소 | `Cancelled` | 종료 중이므로 기록하지 않는다 |
-| 볼트 설정 | `Unauthorized`, `RemoteMismatch`, 장부 해석 오류, `RootMissing`, `VaultNotFound`, 라운드 내부 오류(`RoundError`) | 10분마다 다시 확인. `last_error` 기록 |
+| 볼트 설정 | `Unauthorized`, `RemoteMismatch`, 장부 해석 오류, `RootMissing`, `VaultNotFound`(엔진·인덱스), 인덱스의 그 밖의 오류(백엔드 오류 제외), 라운드 내부 오류(`RoundError`), 라운드에서 난 `InvalidDeviceName` | 10분마다 다시 확인. `last_error` 기록 |
 | 데몬 설정 | 기동 때 환경 변수 누락, 기기 이름 규칙 위반(`InvalidDeviceName`) | 데몬을 시작하지 않고 종료 코드 1. 라운드에서 `InvalidDeviceName`이 나오면 볼트 설정으로 다룬다 |
 
 성공하면(`Completed`·`NeedsApproval`) 재시도 간격을 초기화한다.
