@@ -74,7 +74,7 @@
      * [완료] M2-d 동기화 라운드 (`SyncEngine::sync_once`, 순수 판단 `round/`, 이름 검증 `meari-core::names`, 외부 검토 반영 d-03). 워크스페이스 테스트 184개, 장애 주입 통합 테스트 포함
      * [완료] M2-e CLI와 실제 R2 수동 확인 (`meari vault add/list`·`sync --accept`·`inspect-manifest`, 볼트 경로 검사 보강). 워크스페이스 테스트 212개, WSL Linux에서도 통과. 실제 R2에서 점검표 6개(Windows 기기 둘 + Linux 기기 하나) 통과
    * **현재 위치 (2026-11-29)**
-     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(외부 검토 반영). M3-d 시작 승인을 기다리는 중이다.
+     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(외부 검토 반영). M3-e 시작 승인을 기다리는 중이다.
      * Linux 확인: 이 PC의 WSL2 Ubuntu 22.04에 Rust와 C 컴파일러가 있다. 저장소 `.cargo/config.toml`의 Windows `target-dir`은 `CARGO_TARGET_DIR=$HOME/.cache/meari-target`으로 덮어 쓴다. Linux 전용 테스트는 Windows에서 컴파일되지 않으므로, 단계마다 WSL에서도 `cargo test --workspace`를 돌린다.
      * 운영 변경 (2026-11-28): 워커 모델을 `gpt-6.2-sol`로 바꿨다. 린트를 보강했다(rust-magic-linter 참고, 채택·비채택 이유는 [engineering-rules.md](./engineering-rules.md) §7.2). 워커 하네스가 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`, `CARGO_HOME`의 cargo 설정)을 되돌리고, 워커가 새로 단 `#[expect]`를 리드에게 알린다.
      * 실제 R2 테스트: 사용자 환경 변수 `MEARI_S3_TEST_*`(이 PC에 설정됨)로 `cargo test -p meari-storage --test contract_s3_store -- --ignored`. 워커 스크립트는 이 변수들을 Codex에 넘기지 않는다.
@@ -83,19 +83,19 @@
      * R2 자격 증명 환경 변수: `MEARI_S3_ENDPOINT`·`MEARI_S3_REGION`(`auto`)·`MEARI_S3_BUCKET`·`MEARI_S3_ACCESS_KEY_ID`·`MEARI_S3_SECRET_ACCESS_KEY`·`MEARI_DEVICE_NAME`. 값은 저장소·OneDrive 폴더 안에 두지 않는다.
    * **M3 (진행 중):** 백그라운드 실시간 감시 데몬(`notify` + 디바운싱 + 폴링 + 폭주 보류) 완성. 단계 계획·결정 사항은 [plans/M3.md](./plans/M3.md)(v3, 2026-11-29 승인).
      * 사용자 확정 결정 V1~V9 (2026-11-29, 어드바이저 검토와 외부 검토 반영):
-       * V1 결재 통로는 `state.db` 이슈 보관함(이슈 불변·대체, 데몬이 꺼져 있으면 기록 안 함). V2 새 의존성은 `notify` 8.2(MSRV 1.89 유지). V3 폴링은 볼트마다 장부 `HEAD` 15초.
+       * V1 결재 통로는 `state.db` 이슈 보관함(이슈 불변·대체, 데몬이 꺼져 있으면 기록 안 함). V2 새 의존성은 `notify`. 처음엔 MSRV를 지키려고 8.2였으나, 2026-11-30 사용자 결정으로 9.0(MSRV 1.91)으로 바꿨다(8.2는 Windows 이벤트 버퍼가 넘치면 감시를 조용히 해제한다). V3 폴링은 볼트마다 장부 `HEAD` 15초.
        * V4 이벤트 뒤 전체 스캔 라운드(성능 관문: 5만 파일 3초). V5 상태 DB v2(`IssueInbox` trait, `VACUUM INTO` 백업). V6 포그라운드 `meari daemon`.
        * V7 이슈는 보류와 이 기기의 충돌 사본만. V8 데몬 하나에 원격 하나. V9 계속 쓰이는 파일은 미룬 키로 빼고 나머지를 반영.
      * [완료] M3-0 준비 (리드). 내용은 다음과 같다.
        * 성능 관문 통과: 파일 5만 개의 변경 없는 라운드가 Windows 0.8초, WSL ext4 0.5초.
        * 규범 §5.4 종료·취소.
        * 계약 문서: daemon §2·§5, §6 신설, data-spec v2.
-       * 의존성: `notify` 8.2.
+       * 의존성: `notify` 8.2(M3-d에서 9.0으로 바꿈).
      * [완료] M3-a 상태 인덱스 v2 (스키마 이전과 `VACUUM INTO` 백업, 라운드 기록, `IssueInbox`, 쓰기 트랜잭션 `IMMEDIATE`). 워크스페이스 테스트 227개
      * [완료] M3-b 라운드 보강 (`sync_once_with`, 병렬 전송 8·2, 취소 경계, 미룬 키, 충돌 사본 목록, 외부 검토 반영). 워크스페이스 테스트 242개
      * [완료] M3-c 스케줄러와 결과 규칙 (순수 상태 기계, 오류 분류, 라운드 결과 기록, 외부 검토 반영). 워크스페이스 테스트 269개
-     * M3-d 데몬 런타임 (감시자 → 볼트 작업 루프 → 감독자) ← **다음 차례 (사용자 승인 대기)**
-     * M3-e CLI (`daemon`·`status`·`inbox`)
+     * [완료] M3-d 데몬 런타임 (감시자 `notify` 9.0, 잠금 함수, 볼트 작업 루프, 감독자, 외부 검토 반영). 워크스페이스 테스트 306개
+     * M3-e CLI (`daemon`·`status`·`inbox`) ← **다음 차례 (사용자 승인 대기)**
      * M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개)
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
 

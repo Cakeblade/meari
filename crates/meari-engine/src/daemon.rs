@@ -4,5 +4,9 @@
 
 /// Error classification and round reporting.
 pub mod outcome;
+/// The vault loops and the supervisor.
+pub mod runtime;
 /// Per-vault scheduling and triggers.
 pub mod schedule;
+/// File watching.
+pub mod watch;

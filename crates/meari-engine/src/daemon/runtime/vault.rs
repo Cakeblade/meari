@@ -1,0 +1,285 @@
+use std::future::pending;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use meari_core::index::{RoundRecord, VaultRecord};
+use meari_core::model::manifest_object_key;
+use tokio::sync::watch;
+use tokio::time::{self, Instant as TokioInstant};
+use tokio_util::sync::CancellationToken;
+
+use super::record::{RoundWrite, read_mailbox, wall_time_ms};
+use super::watching::VaultWatch;
+use super::{DaemonContext, now};
+use crate::daemon::outcome::{ErrorClass, RoundOutcome, round_outcome, round_record};
+use crate::daemon::schedule::{Action, PollResult, RoundRequest, Trigger, VaultScheduler};
+use crate::lock::{LockError, LockGuard, lock_vault};
+use crate::round::SkippedEntry;
+use crate::sync::{EngineError, RoundControl, SyncOptions, SyncOutcome, SyncReport};
+
+pub(super) struct VaultLoop<'a> {
+    context: &'a DaemonContext,
+    vault: &'a VaultRecord,
+    shutdown: &'a CancellationToken,
+    resumed: Option<watch::Receiver<u64>>,
+    scheduler: VaultScheduler,
+    watcher: VaultWatch,
+    previous_skips: Vec<SkippedEntry>,
+}
+
+enum Wake {
+    Shutdown,
+    Signal,
+    Deadline,
+}
+
+impl<'a> VaultLoop<'a> {
+    pub(super) fn new(
+        context: &'a DaemonContext,
+        vault: &'a VaultRecord,
+        shutdown: &'a CancellationToken,
+        resumed: watch::Receiver<u64>,
+    ) -> Self {
+        Self {
+            context,
+            vault,
+            shutdown,
+            resumed: Some(resumed),
+            scheduler: VaultScheduler::new(context.config.schedule.clone(), now()),
+            watcher: VaultWatch::default(),
+            previous_skips: Vec::new(),
+        }
+    }
+
+    pub(super) async fn run(mut self) {
+        let mut mailbox_at = Some(now());
+        while !self.shutdown.is_cancelled() {
+            if mailbox_at.is_some_and(|at| at <= now()) {
+                read_mailbox(self.context, &self.vault.vault_id, &mut self.scheduler).await;
+                mailbox_at = now().checked_add(self.context.config.mailbox_interval);
+                if self.shutdown.is_cancelled() {
+                    return;
+                }
+            }
+
+            match self.scheduler.next_action(now()) {
+                Action::Run(request) => self.run_round(request).await,
+                Action::Poll => self.poll_manifest().await,
+                Action::Wait(at) => {
+                    let at = mailbox_at.map_or(at, |mailbox| at.min(mailbox));
+                    if matches!(self.wait_until(Some(at)).await, Wake::Shutdown) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_round(&mut self, request: RoundRequest) {
+        let vault_id = &self.vault.vault_id;
+        if self.watcher.needs_restart() || request.triggers.contains(&Trigger::SafetyScan) {
+            self.watcher
+                .restart(self.context, self.vault, &mut self.scheduler)
+                .await;
+        }
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+
+        let lock = match take_lock(self.context, vault_id).await {
+            Ok(lock) => lock,
+            Err(LockError::Busy) => {
+                tracing::debug!(vault_id, "vault lock is busy");
+                self.scheduler.round_finished(now(), RoundOutcome::LockBusy);
+                return;
+            }
+            Err(error @ LockError::Io(..)) => {
+                tracing::info!(vault_id, %error, "sync round failed");
+                let record = RoundRecord::Failed {
+                    message: error.to_string(),
+                };
+                self.finish_round(
+                    RoundOutcome::Failed(ErrorClass::Transient),
+                    Some(record),
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
+        let result = self.sync_round(request).await;
+        if matches!(result, Err(EngineError::RootMissing(..))) {
+            self.watcher.mark_for_restart();
+        }
+        let outcome = round_outcome(&result);
+        let record = round_record(&result, wall_time_ms());
+        self.log_round(result);
+        self.finish_round(outcome, record, Some(lock)).await;
+    }
+
+    async fn sync_round(&mut self, request: RoundRequest) -> Result<SyncReport, EngineError> {
+        let options = SyncOptions {
+            device_name: self.context.device_name.clone(),
+            remote: self.context.remote.clone(),
+            safety_limits: self.context.safety_limits,
+            accept_token: request.accept_token,
+        };
+        let control = RoundControl {
+            cancel: self.shutdown.clone(),
+            deferred: request.deferred,
+            transfers: self.context.transfers.clone(),
+        };
+        let round = self
+            .context
+            .engine
+            .sync_once_with(&self.vault.vault_id, &options, &control);
+        tokio::pin!(round);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.watcher.changed(&mut self.scheduler) => {}
+                () = resume_changed(&mut self.resumed) => self.scheduler.resumed(now()),
+                result = &mut round => return result,
+            }
+        }
+    }
+
+    async fn finish_round(
+        &mut self,
+        outcome: RoundOutcome,
+        record: Option<RoundRecord>,
+        lock: Option<LockGuard>,
+    ) {
+        let Some(record) = record else {
+            self.scheduler.round_finished(now(), outcome);
+            return;
+        };
+        let write = Arc::new(RoundWrite::new(&self.vault.vault_id, record, lock));
+        while let Err(error) = write.write(&self.context.engine.index).await {
+            tracing::error!(
+                vault_id = self.vault.vault_id,
+                %error,
+                "could not write round record"
+            );
+            let retry_at = now().checked_add(self.context.config.mailbox_interval);
+            if !self.wait_for_retry(retry_at).await {
+                tracing::error!(
+                    vault_id = self.vault.vault_id,
+                    "discarding unwritten round record on shutdown"
+                );
+                return;
+            }
+        }
+        self.scheduler.round_finished(now(), outcome);
+    }
+
+    async fn wait_for_retry(&mut self, retry_at: Option<Instant>) -> bool {
+        loop {
+            match self.wait_until(retry_at).await {
+                Wake::Deadline => return true,
+                Wake::Shutdown => return false,
+                Wake::Signal => {}
+            }
+        }
+    }
+
+    async fn poll_manifest(&mut self) {
+        let key = manifest_object_key(&self.vault.vault_id);
+        let poll = time::timeout(
+            self.context.config.poll_timeout,
+            self.context.engine.store.head(&key),
+        );
+        let result = tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => return,
+            result = poll => result,
+        };
+        let result = match result {
+            Ok(Ok(Some(meta))) => PollResult::Found(meta.etag),
+            Ok(Ok(None)) => PollResult::Missing,
+            Ok(Err(..)) | Err(..) => PollResult::Failed,
+        };
+        self.scheduler.poll_finished(now(), result);
+    }
+
+    async fn wait_until(&mut self, at: Option<Instant>) -> Wake {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Wake::Shutdown,
+            () = self.watcher.changed(&mut self.scheduler) => Wake::Signal,
+            () = resume_changed(&mut self.resumed) => {
+                self.scheduler.resumed(now());
+                Wake::Signal
+            }
+            () = sleep_until(at) => Wake::Deadline,
+        }
+    }
+
+    fn log_round(&mut self, result: Result<SyncReport, EngineError>) {
+        let vault_id = &self.vault.vault_id;
+        let skipped = match result {
+            Ok(report) => {
+                // The engine already logs completion, counts, approval, and completed-round skips.
+                if matches!(report.outcome, SyncOutcome::NeedsApproval { .. }) {
+                    for entry in &report.skipped {
+                        tracing::debug!(vault_id, key = %entry.key.to_rel_path(), "sync entry skipped");
+                    }
+                }
+                report.skipped
+            }
+            Err(EngineError::Cancelled) => return,
+            Err(error) => {
+                // A failed round says nothing about skipped entries; keep the last known set.
+                tracing::info!(vault_id, %error, "sync round failed");
+                return;
+            }
+        };
+        // Round reports list skipped entries in key order.
+        if skipped != self.previous_skips {
+            if skipped.is_empty() {
+                tracing::info!(vault_id, "sync skips cleared");
+            } else {
+                let examples: Vec<_> = skipped
+                    .iter()
+                    .take(3)
+                    .map(|entry| (entry.key.to_rel_path(), &entry.reason))
+                    .collect();
+                tracing::warn!(
+                    vault_id,
+                    skipped = skipped.len(),
+                    ?examples,
+                    "sync skips changed"
+                );
+            }
+            self.previous_skips = skipped;
+        }
+    }
+}
+
+async fn take_lock(context: &DaemonContext, vault_id: &str) -> Result<LockGuard, LockError> {
+    let state_dir = context.state_dir.clone();
+    let vault_id = vault_id.to_owned();
+    let wait = context.config.lock_wait;
+    tokio::task::spawn_blocking(move || lock_vault(&state_dir, &vault_id, wait))
+        .await
+        .map_err(io::Error::other)?
+}
+
+async fn resume_changed(resumed: &mut Option<watch::Receiver<u64>>) {
+    if let Some(receiver) = resumed
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    *resumed = None;
+    pending::<()>().await;
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    if let Some(at) = at {
+        time::sleep_until(TokioInstant::from_std(at)).await;
+    } else {
+        pending::<()>().await;
+    }
+}

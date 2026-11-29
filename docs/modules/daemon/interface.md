@@ -464,6 +464,100 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
   * `remote manifest is empty but N entries were synced before`
   * `mass create|mass upload|mass delete: N entries, B bytes under <폴더|the vault root>`
 
+### 런타임 API (M3-d)
+```rust
+// meari_engine::lock — 상태 폴더의 locks/ 잠금 파일. 블로킹 함수라 비동기 코드는 spawn_blocking으로 부른다
+pub const LOCK_WAIT: Duration;                          // 1초
+pub enum LockError { Busy, Io(io::Error) }
+pub struct LockGuard { /* 놓으면(drop) 풀린다 */ }
+pub fn lock_vault(state_dir: &Path, vault_id: &str, wait: Duration) -> Result<LockGuard, LockError>;
+pub fn lock_daemon(state_dir: &Path, wait: Duration) -> Result<LockGuard, LockError>;
+pub fn vault_locked(state_dir: &Path, vault_id: &str) -> io::Result<bool>;   // 만들지 않고 본다
+pub fn daemon_running(state_dir: &Path) -> io::Result<bool>;
+
+// meari_engine::daemon::watch — 감시자 (d-01)
+pub type ChangeSender = tokio::sync::mpsc::UnboundedSender<Option<EntryKey>>;   // None = 경로를 모르는 변경
+pub trait EventSource: Send + Sync {
+    /// root를 재귀로 감시해, 거른 변경을 changes로 보낸다. 돌려준 Watching을 놓으면 멈춘다
+    fn watch(&self, vault_id: &str, root: &Path, changes: ChangeSender) -> Result<Watching, WatchError>;
+}
+pub struct Watching { /* 감시를 붙잡아 두는 값 */ }
+impl Watching { pub fn new(guard: impl Send + 'static) -> Self; }
+pub struct WatchError(pub String);
+pub struct NotifySource { /* notify 구현 */ }
+impl NotifySource { pub fn new(filter: Arc<dyn PathFilter>) -> Self; }
+pub fn event_changes(vault_id: &str, root: &Path, filter: &dyn PathFilter,
+                     event: &notify::Result<notify::Event>) -> Vec<Option<EntryKey>>;   // 아래 "감시"의 거르기
+
+// meari_engine::daemon::runtime — 볼트 작업 루프 (d-02)와 감독자 (d-03)
+pub struct RuntimeConfig {              // Default = 기본값 표
+    pub schedule: SchedulerConfig,
+    pub poll_timeout: Duration,         // HEAD 하나의 시간 제한
+    pub mailbox_interval: Duration,
+    pub lock_wait: Duration,            // 배타 잠금을 얻을 때 다시 시도하는 시간
+    pub shutdown_grace: Duration,
+    pub resume_gap: Duration,           // 절전 재개로 볼 벽시계·단조 시계 차이
+}
+pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가 나눠 쓴다
+    pub engine: Arc<SyncEngine>,
+    pub inbox: Arc<dyn IssueInbox>,     // engine.index와 같은 상태 DB
+    pub events: Arc<dyn EventSource>,
+    pub state_dir: PathBuf,             // 잠금 파일은 state_dir/locks
+    pub device_name: String,
+    pub remote: RemoteIdentity,
+    pub safety_limits: SafetyThresholds,
+    pub transfers: TransferLimits,      // 모든 볼트가 나눠 쓰는 전송 허가
+    pub config: RuntimeConfig,
+}
+pub async fn run_vault(context: Arc<DaemonContext>, vault: VaultRecord,
+                       shutdown: CancellationToken, resumed: watch::Receiver<u64>);
+pub async fn run_daemon(context: Arc<DaemonContext>, shutdown: CancellationToken) -> Result<(), DaemonError>;
+pub enum DaemonError { AlreadyRunning, Lock(io::Error), Index(IndexError) }
+pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Duration, gap: Duration) -> bool;
+```
+* **잠금(`lock`):** 아래 "잠금" 절의 규칙이다.
+  * 파일은 `state_dir/locks/<vault_id>.lock`과 `state_dir/locks/.daemon.lock`이다. 데몬 잠금 이름이 `.`으로 시작하는 것은 볼트 id(`a-z`, `0-9`, `_`, `-`)와 겹치지 않게 하려는 것이다(`daemon`은 올바른 볼트 id다). 얻는 쪽은 폴더와 파일을 만들고(내용을 지우지 않음) `try_lock`을 `wait` 동안 짧은 간격으로 다시 시도한다. 그래도 막히면 `Busy`다.
+  * 보는 쪽(`vault_locked`·`daemon_running`)은 파일이 없으면 `false`이고 아무것도 만들지 않는다. 있으면 읽기 전용으로 열어 `try_lock_shared`가 막히면 `true`다.
+* **`run_vault`**(볼트 하나, `shutdown`이 걸릴 때까지): 스케줄러(§6 순수 판단 API)를 실행만 한다.
+  * **시각:** 현재 시각은 `tokio::time::Instant::now()`를 `std::time::Instant`로 바꿔 쓰고, 잠들기는 `tokio::time::sleep_until`이다. 그래서 멈춘 시간(`start_paused`) 테스트로 시간 규칙을 그대로 돌릴 수 있다. 기록 시각(`at_ms`)만 벽시계다.
+  * **감시:**
+    * 시작할 때 건다. `watch`는 `spawn_blocking`으로 부른다(Linux 재귀 감시는 트리 전체를 돈다).
+    * 걸 때마다 새 채널을 만들고 옛 감시와 옛 채널을 놓는다. 옛 감시의 늦은 이벤트를 버리려는 것이다.
+    * 성공하면 `set_watch_error(None)`·`set_watching(true)`, 실패하면 오류 문구로 `set_watch_error`·`set_watching(false)`.
+    * **다시 거는 때**(다음 라운드 앞): 안전 스캔이 실린 라운드, 감시가 없을 때(걸기 실패, 채널 닫힘), 경로를 모르는 변경(`None`)을 받은 뒤, `RootMissing`으로 끝난 라운드 뒤.
+    * **채널이 닫히면:** 감시를 잃은 것으로 보고 그 분기를 끈다(닫힌 채널을 계속 기다리면 바쁜 루프가 된다). `set_watching(false)`로 1분 안전 스캔이 다음 라운드를 부르고, 그 라운드 앞에서 다시 건다.
+  * **라운드:**
+    * 볼트 잠금을 `lock_wait` 동안 얻는다. 막히면 라운드를 돌지 않고 `LockBusy`다(기록하지 않음). 잠금 파일 I/O 오류는 `RoundRecord::Failed`로 기록하고 `Failed(Transient)`다.
+    * `sync_once_with`를 돌린다. `accept_token`·`deferred`는 `RoundRequest`에서, 취소는 `shutdown`, 전송 허가는 `context.transfers`.
+    * 라운드 중에는 `next_action`을 부르지 않는다(폴링·우편함 없음, 라운드가 장부를 읽는다). 로컬 변경과 재개 신호만 스케줄러에 넣는다.
+    * 끝나면 `round_record`가 `Some`이면 `record_round`로 기록하고, 기록이 끝난 뒤 `round_finished(그때 시각, round_outcome)`을 부르고 볼트 잠금을 놓는다. 잠금을 기록까지 쥐는 것은, CLI `sync --accept`의 기록이 데몬의 늦은 기록보다 먼저 들어가 풀린 보류가 다시 열리지 않게 하려는 것이다.
+  * **밀린 기록:** `record_round`가 실패하면 그 기록과 볼트 잠금을 쥔 채 `mailbox_interval`마다 같은 기록을 다시 쓴다(실패마다 error 로그).
+    * 그동안에는 `next_action`도 우편함 읽기도 하지 않는다. 로컬 변경과 재개 신호는 계속 받는다.
+    * 새 기록으로 바꾸지 않는다.
+    * 기록 없이 넘어가면 두 가지가 생긴다. DB에 보류 이슈가 없는데 스케줄러만 보류 중이면 다음 우편함 읽기가 "밖에서 풀림"으로 라운드를 부른다. 결재 라운드의 `Completed`가 기록되지 않으면 결재 요청이 남아, 지운 토큰이 새 결재로 다시 들어온다.
+  * **폴링:** 장부 `HEAD`를 `poll_timeout`으로 감싼다. 있으면 `Found(etag)`, 없으면 `Missing`, 오류·시간 초과는 `Failed`.
+  * **우편함:** `mailbox_interval`마다, 라운드 사이에서 밀린 기록이 없을 때만 읽는다(라운드 결과를 기록한 뒤라 이미 해결된 결재를 다시 넘기지 않는다).
+    * 이 볼트의 결재 요청(`pending_approvals`)이 있으면 그 토큰으로 `approval_requested`.
+    * 스케줄러가 보류 중인데 이 볼트의 열린 보류 이슈가 없으면 `hold_released`.
+    * 읽기 실패는 경고 로그다.
+  * **재개:** `resumed`가 바뀌면 `scheduler.resumed`.
+  * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
+  * **종료:**
+    * 기다리는 중이면 곧바로 돌아온다. 폴링 중이면 버린다.
+    * 라운드 중이면 그 라운드가 취소 규칙(engineering-rules §5.4)대로 끝나기를 기다리고, 기록한 뒤 돌아온다.
+    * 밀린 기록이 있으면 버리고 error 로그를 남긴다. 다음 시작의 첫 라운드가 다시 판정해 기록한다.
+  * **로그:** 라운드마다 결과 한 줄(info). 건너뛴 키는 debug이고, 볼트의 건너뛴 키 집합이 바뀔 때만 warn.
+* **`run_daemon`**(감독자):
+  * 데몬 잠금을 `lock_wait` 동안 얻는다. 막히면 `AlreadyRunning`, 그 밖의 잠금 오류는 `Lock`. 잠금은 돌아올 때까지 쥔다.
+  * `clear_approval_requests`로 꺼져 있던 사이의 결재 요청을 지우고 개수를 로그로 남긴다. 실패하면 `Index`.
+  * **볼트 띄우기:** 등록된 볼트마다 `run_vault`를 띄운다. `mailbox_interval`마다 볼트 목록을 다시 읽어 새 볼트를 띄운다(목록 읽기 실패는 경고 로그).
+    * 등록된 원격이 `context.remote`와 다른 볼트(V8)는 루프를 띄우지 않는다. 처음 볼 때 `RemoteMismatch` 오류 문구로 `record_round(Failed)`를 한 번 남긴다. 원격 설정은 데몬이 사는 동안 바뀌지 않으므로, 루프를 띄워 다른 버킷에 폴링하지 않는다.
+    * 종료 신호 없이 끝난 루프(패닉 등)는 error 로그를 남기고, 다음 목록 읽기에서 다시 띄운다.
+  * 같은 주기에 벽시계와 단조 시계의 경과를 비교해 `resumed_from_sleep`이면 모든 루프에 재개를 알린다.
+  * `shutdown`이 걸리면 루프들이 끝나기를 `shutdown_grace`까지 기다리고 돌아온다. 쉬고 있는 루프만 있으면 곧바로 돌아온다. 넘으면 경고 로그 뒤 `Ok`이고, 도는 `spawn_blocking`은 기다리지 않는다. 호출자(CLI)는 `run_daemon`이 돌아오면 런타임을 `shutdown_background`로 닫고 끝낸다.
+* **조립(M3-e):** `inbox`와 `engine.index`는 같은 `Arc<SqliteStateIndex>`다. 모든 볼트가 DB 연결 하나를 나눠 쓴다.
+* **`resumed_from_sleep`:** 벽시계 경과가 단조 시계 경과보다 `gap` 넘게 길면 참이다. 벽시계가 뒤로 갔으면(`None`) 거짓이다.
+
 ### 기본값
 | 항목 | 기본값 | 바꾸는 곳 |
 |---|---|---|
@@ -477,6 +571,8 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
 | 보류 중 다시 판정 | 최소 30초 간격 | |
 | 미룬 키 대기 | 30초부터 두 배씩 최대 5분, 그 경로의 마지막 이벤트 뒤 30초와 둘 중 늦은 쪽 | |
 | 우편함 읽기 | 5초 | |
+| 배타 잠금 얻기 | 막히면 1초 동안 다시 시도 | |
+| 절전 재개 판단 | 벽시계 경과가 단조 시계 경과보다 10초 넘게 길 때 | |
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
 | 종료 유예 | 30초 | |
 
@@ -530,16 +626,23 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
 
 ### 감시
 * 볼트 루트를 재귀로 감시하고, 심볼릭 링크는 따라가지 않는다(`follow_symlinks(false)`).
-* **버리는 이벤트:**
-  * 접근 이벤트(`EventKind::Access`, Linux의 `OPEN`·`CLOSE_NOWRITE`).
-  * 볼트 루트 기준 경로의 구성 요소 중 하나라도 내장 필터(`PathFilter`)가 이름만으로 거르는 것. 조상은 폴더로, 마지막 구성 요소는 지금 있으면 그 종류로, 없으면 파일로 판단하고, 표식 파일 목록은 비운다.
-  * 반영 중인 임시 파일(`.meari-*.tmp`).
-* **"변경 있음"으로 보는 것:** `Flag::Rescan`(이벤트 넘침)과 감시 오류 이벤트.
+* **이벤트 하나 → 변경 목록(`event_changes`):** 이벤트의 경로마다 하나씩, 경로 순서대로.
+  * **`None`(경로를 모르는 변경) 하나:** 감시 오류(`Err`), `Flag::Rescan`(이벤트 넘침), 경로가 없는 이벤트(접근 이벤트 제외).
+  * **버리는 이벤트(빈 목록):** 접근 이벤트(`EventKind::Access`. Linux의 `OPEN`·`CLOSE_NOWRITE` 등). 단 쓰기를 마친 닫힘(`Access(Close(Write))`)은 쓰기가 끝났다는 신호라 버리지 않는다.
+  * **경로마다:**
+    * 볼트 루트 자체면 `None`(루트가 지워지거나 이름이 바뀜).
+    * 볼트 루트 밖이면 버린다(밖으로 옮긴 이름 바꾸기의 반대쪽 등).
+    * 루트 기준 구성 요소 중 하나라도 UTF-8이 아니면 버린다(스캔도 동기화하지 못하는 이름이다).
+    * 구성 요소 중 하나라도 `PathFilter`가 거르면 버린다. 조상은 폴더로, 마지막 구성 요소는 지금 있으면 그 종류(`symlink_metadata`)로, 없으면 파일로 판단한다. 표식 파일 목록은 비운다. 그래서 표식으로만 걸러지는 폴더(예: `pyvenv.cfg`가 든 폴더)의 이벤트는 라운드를 한 번 부르고, 스캔이 거른다.
+    * 반영 중인 임시 파일(이름이 `.meari-`로 시작하고 `.tmp`로 끝남)은 필터와 상관없이 버린다.
+    * 그 밖에는 `Some(EntryKey)`(조상을 `/`로 이은 `parent_dir`과 마지막 이름).
+* **콜백과 거르기 스레드:** `notify` 콜백은 원시 이벤트를 넘기기만 하고, 거르기(파일 시스템 조회 포함)는 볼트별 스레드가 한다. Windows의 이벤트 버퍼는 콜백이 길수록 넘치기 쉽다. `notify` 9.0은 넘치면 `Rescan`을 내고 계속 감시하며(경로를 모르는 변경이 되어 라운드와 감시 다시 걸기를 부른다), 8.2는 감시를 조용히 해제했다.
+* **Linux의 새 폴더:** 감시를 건 뒤 새로 만든 폴더는 그 폴더의 생성 이벤트를 받은 뒤에야 감시된다. 그래서 새 폴더를 만들고 곧바로 그 안에 쓴 파일의 이벤트는 오지 않을 수 있다. 폴더 이벤트가 라운드를 부르고 라운드는 전체 스캔이므로 결과는 맞다.
 * **다시 걸기:** 안전 스캔마다, 그리고 `RootMissing`에서 회복할 때 감시를 다시 건다. Windows `notify`는 알 수 없는 오류나 감시 폴더 삭제에서 조용히 감시를 해제한다.
 * **감시 실패:** 감시를 걸지 못하면 `set_watch_error`로 기록하고 그 볼트는 1분마다 안전 스캔한다. 다시 걸리면 지운다.
 
 ### 잠금
-* **데몬 잠금:** `locks/daemon.lock`은 데몬이 사는 동안 쥔다. 같은 상태 폴더에 데몬은 하나다.
+* **데몬 잠금:** `locks/.daemon.lock`은 데몬이 사는 동안 쥔다. 같은 상태 폴더에 데몬은 하나다.
 * **볼트 잠금:** `locks/<vault_id>.lock`은 라운드 동안만 쥔다. 라운드 사이에는 CLI `sync`가 돌 수 있다.
 * **잠겨 있는지 보기**(`meari status`, `inbox approve`): 아무것도 만들지 않는다. 파일이 없으면 "안 잠김"이고, 있으면 읽기 전용으로 열어 `try_lock_shared`로 본다.
 * **배타 잠금 얻기**(데몬 시작, 라운드, CLI `sync`): 막히면 최대 1초 동안 짧게 다시 시도한 뒤 실패한다. 보기 쪽의 순간적인 공유 잠금과 부딪혀 오판하지 않게 하려는 것이다.

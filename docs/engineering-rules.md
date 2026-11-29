@@ -225,7 +225,7 @@ Meari의 예: `SyncPlanOutput::{Ready, Hold}`, `FilterDecision::{Allow, Ignore(r
 ## 6. 의존성과 툴체인
 
 * **의존성:** 루트 `Cargo.toml`의 `[workspace.dependencies]`에 있는 크레이트만 `{ workspace = true }`로 쓴다. 새 크레이트나 새 feature가 필요하면 먼저 승인받는다. 공유 설정(버전, 린트)은 워크스페이스 루트에 둔다.
-* **에디션과 최소 버전:** Edition 2024, 최소 Rust 버전 `rust-version = "1.89"`를 지킨다(M2에서 `File::try_lock` 때문에 1.85에서 올렸다). 더 새 버전에서 안정화된 API는 clippy(`incompatible_msrv`)가 잡는다. 툴체인은 최신 stable을 따르고, 업데이트로 생긴 새 경고는 리드가 별도 커밋으로 고친다.
+* **에디션과 최소 버전:** Edition 2024, 최소 Rust 버전 `rust-version = "1.91"`을 지킨다(M2에서 `File::try_lock` 때문에 1.85 → 1.89, M3에서 `notify` 9.0 때문에 1.91로 올렸다). 더 새 버전에서 안정화된 API는 clippy(`incompatible_msrv`)가 잡는다. 툴체인은 최신 stable을 따르고, 업데이트로 생긴 새 경고는 리드가 별도 커밋으로 고친다.
 * **API를 추측하지 않는다:** 크레이트 API가 확실하지 않으면 `Cargo.lock`에 고정된 버전의 실제 소스(`~/.cargo/registry/src/`)나 `cargo doc`으로 확인한다. 둘 다 네트워크 없이 된다.
 * **테스트 전용 기능:** 테스트에서만 쓰는 구현(`InMemoryObjectStore`, `open_in_memory`)은 `test-utils` 기능 뒤에 둔다. 통합 테스트(`tests/`)가 이를 쓰도록 각 크레이트는 자기 자신을 `test-utils`와 함께 dev-dependency로 둔다.
 
