@@ -88,9 +88,11 @@ impl Exclusions {
             return BTreeSet::new();
         }
         let mut keys = deferred.clone();
-        for key in sides.into_iter().flatten().map(NodeSnapshot::key) {
-            if contains_key_or_ancestor(deferred, &key) {
-                keys.insert(key);
+        // Borrow keys while scanning all three sides, even when only one key is deferred (M3-h).
+        let deferred_keys = borrowed_keys(deferred);
+        for entry in sides.into_iter().flatten() {
+            if contains_snapshot_or_ancestor(&deferred_keys, entry) {
+                keys.insert(entry.key());
             }
         }
         keys.retain(|key| !self.excludes(key));
@@ -106,6 +108,23 @@ impl Exclusions {
             .cloned()
             .collect()
     }
+
+    pub(crate) fn eligible(&self) -> impl Fn(&NodeSnapshot) -> bool + '_ {
+        // Borrow the exclusion keys once to avoid building a key for each snapshot (M3-h).
+        let keys = borrowed_keys(&self.keys);
+        move |entry| !contains_snapshot_or_ancestor(&keys, entry)
+    }
+}
+
+fn borrowed_keys(keys: &BTreeSet<EntryKey>) -> BTreeSet<(&str, &str)> {
+    keys.iter()
+        .map(|key| (key.parent_dir.as_str(), key.name.as_str()))
+        .collect()
+}
+
+fn contains_snapshot_or_ancestor(keys: &BTreeSet<(&str, &str)>, entry: &NodeSnapshot) -> bool {
+    keys.contains(&(entry.parent_dir.as_str(), entry.name.as_str()))
+        || ancestors(&entry.parent_dir).any(|key| keys.contains(&key))
 }
 
 fn contains_key_or_ancestor(keys: &BTreeSet<EntryKey>, key: &EntryKey) -> bool {

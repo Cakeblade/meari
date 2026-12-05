@@ -6,7 +6,7 @@ use meari_core::names::NameRules;
 use meari_core::policy::{SyncPlan, SyncPlanInput, SyncPlanOutput};
 
 use crate::local::scan::ScanResult;
-use crate::round::{self, ApprovalReason, ExclusionInput, SkipReason, SkippedEntry};
+use crate::round::{self, ApprovalReason, ExclusionInput, Exclusions, SkipReason, SkippedEntry};
 
 use super::manifest::RemoteManifest;
 use super::report::Skipped;
@@ -19,9 +19,9 @@ pub(super) struct RoundInput<'a> {
     pub(super) root: &'a Path,
     pub(super) options: &'a SyncOptions,
     pub(super) control: &'a RoundControl,
-    pub(super) scan: &'a ScanResult,
+    pub(super) scan: &'a mut ScanResult,
     pub(super) local_limits: &'a [SkippedEntry],
-    pub(super) base: &'a [NodeSnapshot],
+    pub(super) base: &'a mut [NodeSnapshot],
     pub(super) had_remote: bool,
 }
 
@@ -62,8 +62,8 @@ pub(super) fn limit_local_files(entries: &mut [NodeSnapshot]) -> Vec<SkippedEntr
 }
 
 impl SyncEngine {
-    pub(super) fn plan_round(&self, input: &RoundInput<'_>, remote: &RemoteManifest) -> Draft {
-        let remote_entries = round::remote_snapshots(&remote.manifest);
+    pub(super) fn plan_round(&self, input: &mut RoundInput<'_>, remote: &RemoteManifest) -> Draft {
+        let mut remote_entries = round::remote_snapshots(&remote.manifest);
         let mut excluded = round::exclusions(ExclusionInput {
             vault_id: input.vault_id,
             local_excluded: &input.scan.excluded,
@@ -77,12 +77,18 @@ impl SyncEngine {
             &input.control.deferred,
             [&input.scan.entries, input.base, &remote_entries],
         );
-        let sides = EligibleSnapshots {
-            base: excluded.retain(input.base),
-            local: excluded.retain(&input.scan.entries),
-            remote: excluded.retain(&remote_entries),
-        };
-        let (mut plan, reasons) = self.plan_with_reasons(input, &sides, remote.etag.is_none());
+        let sides = EligibleSnapshots::filter(
+            &excluded,
+            &mut input.scan.entries,
+            input.base,
+            &mut remote_entries,
+        );
+        let (mut plan, reasons) = self.plan_with_reasons(
+            input.vault_id,
+            input.options,
+            &sides,
+            remote.etag.is_none() && input.had_remote,
+        );
         if !input.control.deferred.is_empty() {
             // The planner cannot see a deferred sibling when choosing a conflict copy name.
             plan.conflicts.retain(|op| {
@@ -126,17 +132,18 @@ impl SyncEngine {
 
     fn plan_with_reasons(
         &self,
-        input: &RoundInput<'_>,
-        sides: &EligibleSnapshots,
-        missing_manifest: bool,
+        vault_id: &str,
+        options: &SyncOptions,
+        sides: &EligibleSnapshots<'_>,
+        missing_previous_manifest: bool,
     ) -> (SyncPlan, Vec<ApprovalReason>) {
         let output = self.planner.plan(SyncPlanInput {
-            vault_id: input.vault_id,
-            device_name: &input.options.device_name,
-            local_entries: &sides.local,
-            base_entries: &sides.base,
-            remote_entries: &sides.remote,
-            safety_limits: input.options.safety_limits,
+            vault_id,
+            device_name: &options.device_name,
+            local_entries: sides.local,
+            base_entries: sides.base,
+            remote_entries: sides.remote,
+            safety_limits: options.safety_limits,
         });
         let mut reasons = Vec::new();
         let plan = match output {
@@ -164,57 +171,96 @@ impl SyncEngine {
             sides.remote.len(),
         ));
         // With no eligible Base entries, a missing previously seen manifest is still unexpected.
-        if missing_manifest && base_count == 0 && input.had_remote {
+        if missing_previous_manifest && base_count == 0 {
             reasons.push(ApprovalReason::EmptyRemote { base_count });
         }
         (plan, reasons)
     }
 }
 
-struct EligibleSnapshots {
-    base: Vec<NodeSnapshot>,
-    local: Vec<NodeSnapshot>,
-    remote: Vec<NodeSnapshot>,
+struct EligibleSnapshots<'a> {
+    base: &'a [NodeSnapshot],
+    local: &'a [NodeSnapshot],
+    remote: &'a [NodeSnapshot],
 }
 
-impl EligibleSnapshots {
+impl<'a> EligibleSnapshots<'a> {
+    fn filter(
+        excluded: &Exclusions,
+        local: &'a mut [NodeSnapshot],
+        base: &'a mut [NodeSnapshot],
+        remote: &'a mut Vec<NodeSnapshot>,
+    ) -> Self {
+        // Filter all three sides in place to avoid the snapshot copies at the planning peak (M3-h).
+        let eligible = excluded.eligible();
+        remote.retain(&eligible);
+        Self {
+            local: partition_eligible(local, &eligible),
+            base: partition_eligible(base, &eligible),
+            remote,
+        }
+    }
+
     fn finish_plan(&self, plan: &mut SyncPlan, skipped: &mut Skipped) -> Vec<NodeSnapshot> {
         let versions_by_key = self.by_key();
         let ancestor_dirs = missing_ancestor_dirs(plan, &versions_by_key);
         let mut planned = planned_keys(plan);
-        planned.extend(ancestor_dirs.iter().map(NodeSnapshot::key));
+        planned.extend(ancestor_dirs.iter().map(snapshot_key));
+        let mut metadata_updates = Vec::new();
         for (key, versions) in versions_by_key {
             if planned.contains(&key) {
                 continue;
             }
             if !versions.same_content() {
-                skipped.insert(key, SkipReason::Undecidable);
+                skipped.insert(EntryKey::new(key.0, key.1), SkipReason::Undecidable);
             } else if let Some(local) = versions.metadata_refresh() {
-                plan.base_only_updates.push(local.clone());
+                metadata_updates.push(local);
             }
         }
+        drop(planned);
+        plan.base_only_updates
+            .extend(metadata_updates.into_iter().cloned());
         ancestor_dirs
     }
 
-    fn by_key(&self) -> BTreeMap<EntryKey, Versions<'_>> {
+    fn by_key(&self) -> BTreeMap<(&str, &str), Versions<'_>> {
+        // Borrow snapshot keys for the full three-way comparison (M3-h).
         let mut entries = BTreeMap::<_, Versions<'_>>::new();
-        for entry in &self.base {
-            entries.entry(entry.key()).or_default().base = Some(entry);
+        for entry in self.base {
+            entries.entry(snapshot_key(entry)).or_default().base = Some(entry);
         }
-        for entry in &self.local {
-            entries.entry(entry.key()).or_default().local = Some(entry);
+        for entry in self.local {
+            entries.entry(snapshot_key(entry)).or_default().local = Some(entry);
         }
-        for entry in &self.remote {
-            entries.entry(entry.key()).or_default().remote = Some(entry);
+        for entry in self.remote {
+            entries.entry(snapshot_key(entry)).or_default().remote = Some(entry);
         }
         entries
     }
 }
 
+fn partition_eligible<'a>(
+    entries: &'a mut [NodeSnapshot],
+    eligible: &impl Fn(&NodeSnapshot) -> bool,
+) -> &'a [NodeSnapshot] {
+    // Keep the excluded suffix so a commit retry can reconsider every entry.
+    let mut eligible_len = 0;
+    for index in 0..entries.len() {
+        if entries.get(index).is_some_and(eligible) {
+            if index != eligible_len {
+                entries.swap(index, eligible_len);
+            }
+            eligible_len += 1;
+        }
+    }
+    entries.split_at(eligible_len).0
+}
+
 fn missing_ancestor_dirs(
     plan: &SyncPlan,
-    versions: &BTreeMap<EntryKey, Versions<'_>>,
+    versions: &BTreeMap<(&str, &str), Versions<'_>>,
 ) -> Vec<NodeSnapshot> {
+    // Compare borrowed paths and clone only the directories returned to apply (M3-h).
     let mut ancestors = BTreeSet::new();
     let mut planned_dirs = BTreeSet::new();
     let targets = plan
@@ -224,7 +270,7 @@ fn missing_ancestor_dirs(
         .chain(plan.conflicts.iter().map(|op| (&op.remote_entry, true)));
     for (entry, conflict) in targets {
         if entry.is_dir {
-            planned_dirs.insert(entry.key());
+            planned_dirs.insert(snapshot_key(entry));
             if !conflict {
                 continue;
             }
@@ -232,7 +278,7 @@ fn missing_ancestor_dirs(
         let mut parent_dir = entry.parent_dir.as_str();
         while !parent_dir.is_empty() {
             let (parent, name) = parent_dir.rsplit_once('/').unwrap_or(("", parent_dir));
-            ancestors.insert(EntryKey::new(parent, name));
+            ancestors.insert((parent, name));
             parent_dir = parent;
         }
     }
@@ -274,24 +320,100 @@ fn snapshot_content(entry: Option<&NodeSnapshot>) -> Option<(bool, Option<&Tagge
     entry.map(|entry| (entry.is_dir, entry.content_hash.as_ref()))
 }
 
-fn planned_keys(plan: &SyncPlan) -> BTreeSet<EntryKey> {
+fn planned_keys(plan: &SyncPlan) -> BTreeSet<(&str, &str)> {
+    // Borrow keys until the metadata updates can be appended to the plan (M3-h).
     let mut keys: BTreeSet<_> = plan
         .local_deletes
         .iter()
         .chain(&plan.base_removals)
-        .cloned()
+        .map(|key| (key.parent_dir.as_str(), key.name.as_str()))
         .collect();
-    keys.extend(plan.uploads.iter().map(|op| op.entry.key()));
-    keys.extend(plan.downloads.iter().map(|op| op.entry.key()));
-    keys.extend(plan.remote_trash_moves.iter().map(|op| op.entry.key()));
-    keys.extend(plan.base_only_updates.iter().map(NodeSnapshot::key));
+    keys.extend(plan.uploads.iter().map(|op| snapshot_key(&op.entry)));
+    keys.extend(plan.downloads.iter().map(|op| snapshot_key(&op.entry)));
+    keys.extend(
+        plan.remote_trash_moves
+            .iter()
+            .map(|op| snapshot_key(&op.entry)),
+    );
+    keys.extend(plan.base_only_updates.iter().map(snapshot_key));
     for conflict in &plan.conflicts {
-        keys.insert(conflict.local_entry.key());
-        keys.insert(conflict.remote_entry.key());
-        keys.insert(EntryKey::new(
-            &conflict.local_entry.parent_dir,
-            &conflict.conflict_copy_name,
+        keys.insert(snapshot_key(&conflict.local_entry));
+        keys.insert(snapshot_key(&conflict.remote_entry));
+        keys.insert((
+            conflict.local_entry.parent_dir.as_str(),
+            conflict.conflict_copy_name.as_str(),
         ));
     }
     keys
+}
+
+pub(super) fn snapshot_key(entry: &NodeSnapshot) -> (&str, &str) {
+    (entry.parent_dir.as_str(), entry.name.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use meari_core::builtin::DefaultPathFilter;
+
+    use crate::local::scan::{ExcludeReason, ExcludedEntry};
+
+    use super::*;
+
+    #[test]
+    fn in_place_filter_matches_retain_with_exclusions_and_deferrals() {
+        let entries = vec![
+            snapshot("", "lib", true),
+            snapshot("", "notes.txt", false),
+            snapshot("lib", "sub", true),
+            snapshot("lib/sub", "book.txt", false),
+        ];
+        let excluded = [ExcludedEntry {
+            key: EntryKey::new("", "lib"),
+            reason: ExcludeReason::UnreadableDir,
+        }];
+        let none_deferred = BTreeSet::new();
+        let deferred = BTreeSet::from([EntryKey::new("lib", "sub")]);
+        for (local_excluded, deferred, count) in [
+            ([].as_slice(), &none_deferred, 4),
+            (excluded.as_slice(), &none_deferred, 1),
+            ([].as_slice(), &deferred, 2),
+        ] {
+            let mut excluded = round::exclusions(ExclusionInput {
+                vault_id: "vault",
+                local_excluded,
+                local: &entries,
+                base: &entries,
+                remote: &entries,
+                filter: &DefaultPathFilter,
+                rules: NameRules::Windows,
+            });
+            let _deferred = excluded.add_deferred(deferred, [&entries; 3]);
+            let expected = excluded.retain(&entries);
+            assert_eq!(expected.len(), count);
+
+            let mut local = entries.clone();
+            let mut base = entries.clone();
+            let mut remote = entries.clone();
+            let sides = EligibleSnapshots::filter(&excluded, &mut local, &mut base, &mut remote);
+            assert_eq!(sides.local, expected);
+            assert_eq!(sides.base, expected);
+            assert_eq!(sides.remote, expected);
+            local.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
+            base.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
+            assert_eq!(local, entries);
+            assert_eq!(base, entries);
+            assert_eq!(remote, expected);
+        }
+    }
+
+    fn snapshot(parent: &str, name: &str, is_dir: bool) -> NodeSnapshot {
+        NodeSnapshot {
+            parent_dir: parent.to_owned(),
+            name: name.to_owned(),
+            is_dir,
+            content_hash: None,
+            size: 0,
+            mtime_ns: 0,
+        }
+    }
 }

@@ -2,14 +2,14 @@ use std::io::{self, Cursor};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use meari_core::model::VaultManifest;
+use meari_core::model::{EntryRecord, NodeSnapshot, VaultManifest};
 use meari_core::policy::SyncPlan;
 use meari_core::storage::{CodecError, ETag, MAX_MANIFEST_BYTES, StorageError, WriteCondition};
 use tokio::io::AsyncReadExt as _;
 
 use crate::round;
 
-use super::plan::{Draft, PlannedRound, RoundInput};
+use super::plan::{Draft, PlannedRound, RoundInput, snapshot_key};
 use super::{EngineError, SyncEngine, SyncOptions, SyncReport};
 
 const MAX_COMMIT_ATTEMPTS: u32 = 3;
@@ -50,7 +50,7 @@ impl RemoteManifest {
 impl SyncEngine {
     pub(super) async fn prepare_round(
         &self,
-        input: &RoundInput<'_>,
+        input: &mut RoundInput<'_>,
         manifest_key: &str,
         mut remote: RemoteManifest,
     ) -> Result<PreparedRound, EngineError> {
@@ -179,6 +179,23 @@ impl SyncEngine {
     }
 }
 
+pub(super) fn into_base_snapshots(records: Vec<EntryRecord>) -> Vec<NodeSnapshot> {
+    // Move the agreed hashes and names so the index rows can be freed before planning (M3-h).
+    let mut snapshots: Vec<_> = records
+        .into_iter()
+        .map(|record| NodeSnapshot {
+            parent_dir: record.parent_dir,
+            name: record.name,
+            is_dir: record.is_dir,
+            content_hash: record.base_hash,
+            size: record.size,
+            mtime_ns: record.mtime_ns,
+        })
+        .collect();
+    snapshots.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
+    snapshots
+}
+
 fn build_manifest(
     remote: &RemoteManifest,
     plan: &SyncPlan,
@@ -205,4 +222,54 @@ fn manifest_size(raw: &[u8]) -> Result<u64, EngineError> {
         .into());
     }
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use meari_core::model::{SyncStatus, TaggedHash};
+
+    use super::*;
+
+    #[test]
+    fn moving_base_rows_matches_the_borrowed_projection() {
+        let records = vec![
+            file("lib", "z.txt", 1),
+            file("", "notes.txt", 2),
+            EntryRecord {
+                parent_dir: String::new(),
+                name: "lib".to_owned(),
+                is_dir: true,
+                base_hash: None,
+                local_hash: None,
+                size: 0,
+                mtime_ns: 0,
+                status: SyncStatus::Synced,
+            },
+            file("lib", "a.txt", 3),
+        ];
+        let expected = round::base_snapshots(&records);
+        assert_eq!(
+            expected.iter().map(snapshot_key).collect::<Vec<_>>(),
+            [
+                ("", "lib"),
+                ("", "notes.txt"),
+                ("lib", "a.txt"),
+                ("lib", "z.txt")
+            ]
+        );
+        assert_eq!(into_base_snapshots(records), expected);
+    }
+
+    fn file(parent: &str, name: &str, byte: u8) -> EntryRecord {
+        EntryRecord {
+            parent_dir: parent.to_owned(),
+            name: name.to_owned(),
+            is_dir: false,
+            base_hash: Some(TaggedHash::new(1, vec![byte; 32])),
+            local_hash: Some(TaggedHash::new(1, vec![0; 32])),
+            size: u64::from(byte),
+            mtime_ns: i64::from(byte),
+            status: SyncStatus::Dirty,
+        }
+    }
 }

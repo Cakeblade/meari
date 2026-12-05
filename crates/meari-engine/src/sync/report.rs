@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use meari_core::index::IndexMutation;
-use meari_core::model::{EntryKey, EntryRecord};
+use meari_core::index::{IndexError, IndexMutation, StateIndex};
+use meari_core::model::EntryKey;
 use meari_core::policy::SyncPlan;
 use meari_core::storage::ETag;
 
@@ -124,24 +124,19 @@ pub(super) fn retain_applied_mutations(
 }
 
 pub(super) fn invalidate_local_hashes(
+    index: &dyn StateIndex,
+    vault_id: &str,
     mutations: &mut Vec<IndexMutation>,
-    previous: &[EntryRecord],
-    skipped: &[SkippedEntry],
-) {
-    if !skipped
-        .iter()
-        .any(|entry| entry.reason == SkipReason::ChangedBeforeApply)
-    {
-        return;
-    }
-    for row in previous {
-        if skip_reason(skipped, &row.parent_dir, &row.name) == Some(&SkipReason::ChangedBeforeApply)
-        {
-            let mut row = row.clone();
+    changed: &[EntryKey],
+) -> Result<(), IndexError> {
+    // The vault lock keeps these rows stable, so only reread the changed keys (M3-h).
+    for key in changed {
+        if let Some(mut row) = index.get_entry(vault_id, &key.parent_dir, &key.name)? {
             row.local_hash = None;
             mutations.push(IndexMutation::Upsert(row));
         }
     }
+    Ok(())
 }
 
 fn skip_reason<'a>(

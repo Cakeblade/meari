@@ -43,7 +43,10 @@ pub fn base_snapshots(records: &[EntryRecord]) -> Vec<NodeSnapshot> {
             mtime_ns: record.mtime_ns,
         })
         .collect();
-    snapshots.sort_by_cached_key(NodeSnapshot::key);
+    // Match EntryKey order without allocating a cached key for each row (M3-h).
+    snapshots.sort_by(|left, right| {
+        (&left.parent_dir, &left.name).cmp(&(&right.parent_dir, &right.name))
+    });
     snapshots
 }
 

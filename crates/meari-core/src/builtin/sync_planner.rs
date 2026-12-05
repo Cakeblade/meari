@@ -37,15 +37,15 @@ impl SyncPlanner for DefaultSyncPlanner {
         );
         let mut decisions = decide_entries(&entries);
         enforce_subtree_consistency(&mut decisions);
-        let plan = build_plan(
-            decisions,
-            collect_sibling_names(&entries),
-            self.namer.as_ref(),
-            input.device_name,
-        );
+        let plan = build_plan(decisions, &entries, self.namer.as_ref(), input.device_name);
         apply_safety_brake(plan, &entries, input.safety_limits)
     }
 }
+
+// Borrow keys from the snapshots: the planner's maps dominated the 50k-entry round (M3-h).
+type BorrowedEntryKey<'a> = (&'a str, &'a str);
+type Entries<'a> = BTreeMap<BorrowedEntryKey<'a>, EntryVersions<'a>>;
+type KeyDecision<'a> = (BorrowedEntryKey<'a>, EntryDecision<'a>);
 
 #[derive(Default)]
 struct EntryVersions<'a> {
@@ -82,29 +82,32 @@ fn collect_entries<'a>(
     base: &'a [NodeSnapshot],
     local: &'a [NodeSnapshot],
     remote: &'a [NodeSnapshot],
-) -> BTreeMap<EntryKey, EntryVersions<'a>> {
-    let mut entries = BTreeMap::<EntryKey, EntryVersions<'a>>::new();
+) -> Entries<'a> {
+    let mut entries = Entries::new();
     for entry in base {
-        entries.entry(entry.key()).or_default().base = Some(entry);
+        entries.entry(entry_key(entry)).or_default().base = Some(entry);
     }
     for entry in local {
-        entries.entry(entry.key()).or_default().local = Some(entry);
+        entries.entry(entry_key(entry)).or_default().local = Some(entry);
     }
     for entry in remote {
-        entries.entry(entry.key()).or_default().remote = Some(entry);
+        entries.entry(entry_key(entry)).or_default().remote = Some(entry);
     }
     entries
 }
 
-fn decide_entries<'a>(
-    entries: &BTreeMap<EntryKey, EntryVersions<'a>>,
-) -> BTreeMap<EntryKey, EntryDecision<'a>> {
-    let mut decisions = BTreeMap::new();
+fn entry_key(entry: &NodeSnapshot) -> BorrowedEntryKey<'_> {
+    (&entry.parent_dir, &entry.name)
+}
+
+fn decide_entries<'a>(entries: &Entries<'a>) -> Vec<KeyDecision<'a>> {
+    // Map iteration gives key order, so decisions need no second set of tree nodes (M3-h).
+    let mut decisions = Vec::with_capacity(entries.len());
     for (key, versions) in entries {
-        decisions.insert(
-            key.clone(),
+        decisions.push((
+            *key,
             decide_entry(versions.base, versions.local, versions.remote),
-        );
+        ));
     }
     decisions
 }
@@ -181,26 +184,29 @@ fn decide_both_changed<'a>(local: &'a NodeSnapshot, remote: &'a NodeSnapshot) ->
     }
 }
 
-fn enforce_subtree_consistency(decisions: &mut BTreeMap<EntryKey, EntryDecision<'_>>) {
+fn enforce_subtree_consistency(decisions: &mut [KeyDecision<'_>]) {
     skip_descendants(decisions);
     let surviving_ancestors = collect_surviving_ancestors(decisions);
-    for (key, decision) in decisions.iter_mut() {
-        if surviving_ancestors.contains(&join_rel_path(&key.parent_dir, &key.name)) {
-            *decision = protect_folder(*decision);
+    for ((parent_dir, name), decision) in decisions.iter_mut() {
+        // Only decisions that would remove a folder need a joined path for this lookup.
+        if let Some(protected) = protect_folder(*decision)
+            && surviving_ancestors.contains(join_rel_path(parent_dir, name).as_str())
+        {
+            *decision = protected;
         }
     }
     skip_descendants(decisions);
 }
 
-fn skip_descendants(decisions: &mut BTreeMap<EntryKey, EntryDecision<'_>>) {
+fn skip_descendants(decisions: &mut [KeyDecision<'_>]) {
     let mut skipped_paths = BTreeSet::new();
-    for (key, decision) in decisions.iter() {
+    for ((parent_dir, name), decision) in decisions.iter() {
         if matches!(decision, EntryDecision::Skipped) {
-            skipped_paths.insert(join_rel_path(&key.parent_dir, &key.name));
+            skipped_paths.insert(join_rel_path(parent_dir, name));
         }
     }
-    for (key, decision) in decisions.iter_mut() {
-        let mut ancestor = key.parent_dir.as_str();
+    for ((parent_dir, _), decision) in decisions.iter_mut() {
+        let mut ancestor = *parent_dir;
         while !ancestor.is_empty() {
             if skipped_paths.contains(ancestor) {
                 *decision = EntryDecision::Skipped;
@@ -211,11 +217,9 @@ fn skip_descendants(decisions: &mut BTreeMap<EntryKey, EntryDecision<'_>>) {
     }
 }
 
-fn collect_surviving_ancestors(
-    decisions: &BTreeMap<EntryKey, EntryDecision<'_>>,
-) -> BTreeSet<String> {
+fn collect_surviving_ancestors<'a>(decisions: &[KeyDecision<'a>]) -> BTreeSet<&'a str> {
     let mut ancestors = BTreeSet::new();
-    for (key, decision) in decisions {
+    for ((parent_dir, _), decision) in decisions {
         match decision {
             EntryDecision::LocalDelete(_)
             | EntryDecision::RemoteTrash(_)
@@ -229,24 +233,25 @@ fn collect_surviving_ancestors(
             | EntryDecision::BaseOnly(_)
             | EntryDecision::Conflict { .. } => {}
         }
-        let mut ancestor = key.parent_dir.as_str();
+        // Each ancestor is already a substring of a snapshot's parent path.
+        let mut ancestor = *parent_dir;
         while !ancestor.is_empty() {
-            ancestors.insert(ancestor.to_owned());
+            ancestors.insert(ancestor);
             ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
     }
     ancestors
 }
 
-fn protect_folder(decision: EntryDecision<'_>) -> EntryDecision<'_> {
+fn protect_folder(decision: EntryDecision<'_>) -> Option<EntryDecision<'_>> {
     match decision {
-        EntryDecision::LocalDelete(local) if local.is_dir => EntryDecision::Upload(local),
-        EntryDecision::RemoteTrash(remote) if remote.is_dir => EntryDecision::Unchanged,
+        EntryDecision::LocalDelete(local) if local.is_dir => Some(EntryDecision::Upload(local)),
+        EntryDecision::RemoteTrash(remote) if remote.is_dir => Some(EntryDecision::Unchanged),
         EntryDecision::ReplaceLocal { local, remote } if local.is_dir => {
-            decide_both_changed(local, remote)
+            Some(decide_both_changed(local, remote))
         }
         EntryDecision::ReplaceRemote { local, remote } if remote.is_dir => {
-            decide_both_changed(local, remote)
+            Some(decide_both_changed(local, remote))
         }
         EntryDecision::Skipped
         | EntryDecision::Unchanged
@@ -258,33 +263,20 @@ fn protect_folder(decision: EntryDecision<'_>) -> EntryDecision<'_> {
         | EntryDecision::ReplaceRemote { .. }
         | EntryDecision::BaseOnly(_)
         | EntryDecision::BaseRemoval
-        | EntryDecision::Conflict { .. } => decision,
+        | EntryDecision::Conflict { .. } => None,
     }
 }
 
-fn collect_sibling_names(
-    entries: &BTreeMap<EntryKey, EntryVersions<'_>>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut sibling_names = BTreeMap::<String, Vec<String>>::new();
-    for (key, versions) in entries {
-        if versions.local.is_some() || versions.remote.is_some() {
-            sibling_names
-                .entry(key.parent_dir.clone())
-                .or_default()
-                .push(key.name.clone());
-        }
-    }
-    sibling_names
-}
-
-fn build_plan(
-    decisions: BTreeMap<EntryKey, EntryDecision<'_>>,
-    mut sibling_names: BTreeMap<String, Vec<String>>,
+fn build_plan<'a>(
+    decisions: Vec<KeyDecision<'a>>,
+    entries: &Entries<'a>,
     namer: &dyn ConflictNamer,
     device_name: &str,
 ) -> SyncPlan {
     let mut plan = SyncPlan::default();
-    for (key, decision) in decisions {
+    let mut sibling_names = BTreeMap::new();
+    // Only the output lists that carry an EntryKey need to own these strings.
+    for ((parent_dir, name), decision) in decisions {
         match decision {
             EntryDecision::Skipped | EntryDecision::Unchanged => {}
             EntryDecision::Upload(entry) => plan.uploads.push(UploadOp {
@@ -293,12 +285,14 @@ fn build_plan(
             EntryDecision::Download(entry) => plan.downloads.push(DownloadOp {
                 entry: entry.clone(),
             }),
-            EntryDecision::LocalDelete(_) => plan.local_deletes.push(key),
+            EntryDecision::LocalDelete(_) => {
+                plan.local_deletes.push(EntryKey::new(parent_dir, name));
+            }
             EntryDecision::RemoteTrash(entry) => plan.remote_trash_moves.push(TrashOp {
                 entry: entry.clone(),
             }),
             EntryDecision::ReplaceLocal { remote, .. } => {
-                plan.local_deletes.push(key);
+                plan.local_deletes.push(EntryKey::new(parent_dir, name));
                 plan.downloads.push(DownloadOp {
                     entry: remote.clone(),
                 });
@@ -312,10 +306,11 @@ fn build_plan(
                 });
             }
             EntryDecision::BaseOnly(entry) => plan.base_only_updates.push(entry.clone()),
-            EntryDecision::BaseRemoval => plan.base_removals.push(key),
+            EntryDecision::BaseRemoval => plan.base_removals.push(EntryKey::new(parent_dir, name)),
             EntryDecision::Conflict { local, remote } => plan.conflicts.push(name_conflict(
                 namer,
                 device_name,
+                entries,
                 &mut sibling_names,
                 local,
                 remote,
@@ -325,14 +320,18 @@ fn build_plan(
     plan
 }
 
-fn name_conflict(
+fn name_conflict<'a>(
     namer: &dyn ConflictNamer,
     device_name: &str,
-    sibling_names: &mut BTreeMap<String, Vec<String>>,
-    local: &NodeSnapshot,
+    entries: &Entries<'a>,
+    sibling_names: &mut BTreeMap<&'a str, Vec<String>>,
+    local: &'a NodeSnapshot,
     remote: &NodeSnapshot,
 ) -> ConflictOp {
-    let occupied_names = sibling_names.entry(local.parent_dir.clone()).or_default();
+    // Copy names on the first conflict in a folder and keep its planned names for later conflicts.
+    let occupied_names = sibling_names
+        .entry(&local.parent_dir)
+        .or_insert_with(|| collect_sibling_names(entries, &local.parent_dir));
     let conflict_copy_name = namer.resolve_name(ConflictNameInput {
         original_name: &local.name,
         device_name,
@@ -346,9 +345,23 @@ fn name_conflict(
     }
 }
 
+fn collect_sibling_names<'a>(entries: &Entries<'a>, parent_dir: &'a str) -> Vec<String> {
+    // A folder occupies one contiguous range in key order.
+    let mut names = Vec::new();
+    for ((parent, name), versions) in entries.range((parent_dir, "")..) {
+        if *parent != parent_dir {
+            break;
+        }
+        if versions.local.is_some() || versions.remote.is_some() {
+            names.push((*name).to_owned());
+        }
+    }
+    names
+}
+
 fn apply_safety_brake(
     plan: SyncPlan,
-    entries: &BTreeMap<EntryKey, EntryVersions<'_>>,
+    entries: &Entries<'_>,
     limits: SafetyThresholds,
 ) -> SyncPlanOutput {
     let deletes = summarize_deletes(&plan, entries);
@@ -369,32 +382,29 @@ fn apply_safety_brake(
     SyncPlanOutput::Ready(plan)
 }
 
-fn summarize_deletes(
-    plan: &SyncPlan,
-    entries: &BTreeMap<EntryKey, EntryVersions<'_>>,
-) -> SafetyImpact {
+fn summarize_deletes(plan: &SyncPlan, entries: &Entries<'_>) -> SafetyImpact {
     let mut impact = SafetyImpact::default();
+    // Read Base sizes using borrowed keys so safety summaries do not copy paths.
     for key in &plan.local_deletes {
-        let base = entries.get(key).and_then(|versions| versions.base);
+        let base = entries
+            .get(&(key.parent_dir.as_str(), key.name.as_str()))
+            .and_then(|versions| versions.base);
         impact.add(&key.parent_dir, base.map_or(0, |entry| entry.size));
     }
     for op in &plan.remote_trash_moves {
         let base = entries
-            .get(&op.entry.key())
+            .get(&entry_key(&op.entry))
             .and_then(|versions| versions.base);
         impact.add(&op.entry.parent_dir, base.map_or(0, |entry| entry.size));
     }
     impact
 }
 
-fn summarize_creates(
-    plan: &SyncPlan,
-    entries: &BTreeMap<EntryKey, EntryVersions<'_>>,
-) -> SafetyImpact {
+fn summarize_creates(plan: &SyncPlan, entries: &Entries<'_>) -> SafetyImpact {
     let mut impact = SafetyImpact::default();
     for op in &plan.uploads {
         let base = entries
-            .get(&op.entry.key())
+            .get(&entry_key(&op.entry))
             .and_then(|versions| versions.base);
         if base.is_none() {
             let bytes = if op.entry.is_dir { 0 } else { op.entry.size };
@@ -457,4 +467,68 @@ fn common_parent_dir(left: &str, right: &str) -> String {
         common.push(left_part);
     }
     common.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::DefaultConflictNamer;
+    use crate::model::TaggedHash;
+
+    fn file_at(parent_dir: &str, name: &str) -> NodeSnapshot {
+        NodeSnapshot {
+            parent_dir: parent_dir.to_owned(),
+            name: name.to_owned(),
+            is_dir: false,
+            content_hash: Some(TaggedHash::new(1, vec![1; 4])),
+            size: 100,
+            mtime_ns: 0,
+        }
+    }
+
+    #[test]
+    fn unchanged_large_input_produces_an_empty_plan() {
+        let mut snapshots = vec![NodeSnapshot {
+            parent_dir: String::new(),
+            name: "docs".to_owned(),
+            is_dir: true,
+            content_hash: None,
+            size: 0,
+            mtime_ns: 0,
+        }];
+        snapshots.extend((0..1_000).map(|index| file_at("docs", &format!("{index:04}.txt"))));
+
+        let planner = DefaultSyncPlanner::new(Arc::new(DefaultConflictNamer));
+        let output = planner.plan(SyncPlanInput {
+            vault_id: "vault",
+            device_name: "dev",
+            base_entries: &snapshots,
+            local_entries: &snapshots,
+            remote_entries: &snapshots,
+            safety_limits: SafetyThresholds::default(),
+        });
+
+        assert_eq!(output, SyncPlanOutput::Ready(SyncPlan::default()));
+    }
+
+    #[test]
+    fn sibling_names_include_only_local_or_remote_entries_in_the_same_folder() {
+        let base = [file_at("docs", "base-only.txt")];
+        let local = [
+            file_at("docs", "shared.txt"),
+            file_at("docs", "local.txt"),
+            file_at("docs/sub", "nested.txt"),
+        ];
+        let remote = [
+            file_at("docs", "shared.txt"),
+            file_at("docs", "remote.txt"),
+            file_at("", "root.txt"),
+        ];
+        let entries = collect_entries(&base, &local, &remote);
+
+        assert_eq!(
+            collect_sibling_names(&entries, "docs"),
+            ["local.txt", "remote.txt", "shared.txt"],
+        );
+    }
 }

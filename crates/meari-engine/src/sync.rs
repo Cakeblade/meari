@@ -193,6 +193,7 @@ impl SyncEngine {
     }
 
     /// One round under `control` (cancellation, deferred keys, transfer permits).
+    /// The CLI or daemon caller holds the vault lock for the duration of the round.
     pub async fn sync_once_with(
         &self,
         vault_id: &str,
@@ -229,7 +230,7 @@ impl SyncEngine {
             tracing::warn!(vault_id, path = %path, "sync entry skipped due to non-UTF-8 name");
         }
         let local_limits = plan::limit_local_files(&mut scan.entries);
-        let base = round::base_snapshots(&previous);
+        let mut base = manifest::into_base_snapshots(previous);
         let manifest_key = manifest_object_key(vault_id);
         let remote = control
             .wait_before_commit(
@@ -239,21 +240,29 @@ impl SyncEngine {
             )
             .await?;
 
-        let input = plan::RoundInput {
+        let had_remote = vault.last_etag.is_some() || !base.is_empty();
+        let mut input = plan::RoundInput {
             vault_id,
             root,
             options,
             control,
-            scan: &scan,
+            scan: &mut scan,
             local_limits: &local_limits,
-            base: &base,
-            had_remote: vault.last_etag.is_some() || !base.is_empty(),
+            base: &mut base,
+            had_remote,
         };
-        let (mut planned, etag) = match self.prepare_round(&input, &manifest_key, remote).await? {
+        let (mut planned, etag) = match self
+            .prepare_round(&mut input, &manifest_key, remote)
+            .await?
+        {
             PreparedRound::NeedsApproval(report) => return Ok(report),
             PreparedRound::Ready { planned, etag } => (planned, etag),
         };
-        let applied = self.apply_local(&input, &mut planned).await;
+        // Release the complete snapshots after all commit retries, before local transfers (M3-h).
+        drop(base);
+        drop(scan.excluded);
+        let local = apply::LocalEntries::for_plan(scan.entries, &planned.plan);
+        let applied = self.apply_local(root, control, local, &mut planned).await;
         let report = report::completed_report(
             &planned.plan,
             planned.skipped,
@@ -267,7 +276,7 @@ impl SyncEngine {
                 .into_iter()
                 .filter(|entry| applied.downloads.get(&entry.key()) == Some(&LocalResult::Done)),
         );
-        self.update_index(vault_id, &planned.plan, &applied, &previous, &report)
+        self.update_index(vault_id, &planned.plan, &applied, &report)
             .await?;
         log_report(vault_id, &report);
         Ok(report)
@@ -326,12 +335,16 @@ impl SyncEngine {
         vault_id: &str,
         plan: &SyncPlan,
         applied: &Applied,
-        previous: &[EntryRecord],
         report: &SyncReport,
     ) -> Result<(), EngineError> {
         let mut mutations = round::index_mutations(plan, applied);
         report::retain_applied_mutations(&mut mutations, &report.skipped);
-        report::invalidate_local_hashes(&mut mutations, previous, &report.skipped);
+        let changed: Vec<_> = report
+            .skipped
+            .iter()
+            .filter(|entry| entry.reason == SkipReason::ChangedBeforeApply)
+            .map(|entry| entry.key.clone())
+            .collect();
         let etag = report.final_etag.clone().filter(|_| {
             !report.skipped.iter().any(|entry| {
                 matches!(
@@ -347,6 +360,7 @@ impl SyncEngine {
         let index = Arc::clone(&self.index);
         let id = vault_id.to_owned();
         tokio::task::spawn_blocking(move || {
+            report::invalidate_local_hashes(index.as_ref(), &id, &mut mutations, &changed)?;
             index.apply_batch(&id, &mutations, etag.as_ref().map(|value| value.0.as_str()))
         })
         .await

@@ -42,6 +42,10 @@
   - **원격 확인 실패:** 원격 확인이 처음 실패하면 warn 한 줄, 다시 되면 info 한 줄만 남는다.
   - **수준 바꾸기:** `RUST_LOG`로 바꾼다. 주면 위 기본값을 모두 대신한다. 예: `RUST_LOG=debug,object_store=info`.
 - **같은 상태 폴더에 데몬은 하나다.** 두 번째는 "already running"으로 끝난다.
+- **메모리:** 라운드는 볼트의 모든 항목을 잠시 메모리에 올린다. 그래서 최대 메모리는 항목 수에 비례하고, 여러 볼트의 라운드가 동시에 돌면 그만큼 더해진다.
+  - **실측 조건:** 파일 5만 개 볼트, 2026-12-05.
+  - **Windows:** 라운드 중 최대 67~73 MB, 쉬는 동안 23~28 MB다.
+  - **Linux:** 아래 할당기 설정을 주면 라운드 중 최대 76~80 MB, 쉬는 동안 51~55 MB다. 설정이 없으면 최대 약 150 MB까지 쓰고, 쉬는 동안에도 그만큼 쥐고 있다(§5).
 
 ## 4. 보류와 결재
 - **보류 조건:** 한 번에 많이 지우거나(200개 초과), 많이 만들거나(500개 초과), 많이 올리거나, 한쪽(로컬 폴더나 원격)이 통째로 비면 데몬은 아무것도 바꾸지 않고 그 볼트를 보류한다. 이슈가 생긴다.
@@ -65,6 +69,10 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/meari/env
+# glibc 할당기가 라운드 뒤 메모리를 OS에 돌려주게 한다(§3 메모리)
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 ExecStart=%h/.cargo/bin/meari daemon
 Restart=on-failure
 RestartSec=30
@@ -79,6 +87,17 @@ journalctl --user -u meari -f      # 로그
 loginctl enable-linger "$USER"     # 로그인하지 않아도 돌게 하려면
 ```
 `systemctl --user stop meari`는 SIGTERM을 보낸다. 데몬은 도는 라운드를 안전한 지점에서 멈춘다. 받는 중인 파일도 중간에서 멈추고 반쯤 받은 임시 파일을 지운다. 보통 몇 초, 늦어도 30초 안에 끝난다.
+
+**할당기 설정:**
+- **무엇을 하나:** 위 `Environment=` 세 줄은 glibc 할당기 설정이다.
+  - 큰 메모리 블록을 늘 따로 잡아 해제할 때 OS에 돌려주게 한다.
+  - 스레드별 메모리 영역을 둘로 묶는다.
+- **직접 띄울 때:** 셸에서 직접 띄울 때도 같은 변수를 앞에 붙인다.
+  ```sh
+  MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 meari daemon
+  ```
+- **설정이 없을 때:** 동작은 같지만, 큰 볼트의 라운드 뒤에도 메모리를 쥐고 있다(§3).
+- **Windows:** 할당기가 스스로 돌려주므로 따로 할 것이 없다.
 
 ### Windows (작업 스케줄러)
 비밀값은 사용자 환경 변수로 둔다. 로그온할 때 데몬을 띄우는 작업을 만든다.

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::local::apply::{self, ApplyError, Download, Expected, Outcome, Placement, WriteOutcome};
 use crate::round::{Applied, ConflictResult, LocalResult, RoundError, SkipReason};
 
-use super::plan::{PlannedRound, RoundInput};
+use super::plan::{PlannedRound, snapshot_key};
 use super::report::Skipped;
 use super::transfer::TransferPermits;
 use super::{RoundControl, SyncEngine, transfer};
@@ -18,18 +18,15 @@ use super::{RoundControl, SyncEngine, transfer};
 impl SyncEngine {
     pub(super) async fn apply_local(
         &self,
-        input: &RoundInput<'_>,
+        root: &Path,
+        control: &RoundControl,
+        local: LocalEntries,
         planned: &mut PlannedRound,
     ) -> Applied {
         let mut stage = LocalApply {
             engine: self,
-            root: input.root,
-            local: input
-                .scan
-                .entries
-                .iter()
-                .map(|entry| (entry.key(), entry))
-                .collect(),
+            root,
+            local,
             applied: Applied::default(),
             blocked: BTreeSet::new(),
         };
@@ -38,16 +35,64 @@ impl SyncEngine {
         stage.rename_conflicts(plan).await;
         stage.create_directories(plan, &planned.ancestor_dirs).await;
         stage
-            .download_files(plan, input.control, &mut planned.skipped)
+            .download_files(plan, control, &mut planned.skipped)
             .await;
         stage.applied
     }
 }
 
+pub(super) struct LocalEntries(BTreeMap<EntryKey, LocalEntry>);
+
+impl LocalEntries {
+    pub(super) fn for_plan(entries: Vec<NodeSnapshot>, plan: &SyncPlan) -> Self {
+        // Keep only the keys and metadata needed for local apply during transfers (M3-h).
+        let keys: BTreeSet<_> = plan
+            .local_deletes
+            .iter()
+            .map(|key| (key.parent_dir.as_str(), key.name.as_str()))
+            .chain(
+                plan.conflicts
+                    .iter()
+                    .map(|op| snapshot_key(&op.local_entry)),
+            )
+            .chain(
+                plan.downloads
+                    .iter()
+                    .map(|op| &op.entry)
+                    .chain(plan.conflicts.iter().map(|op| &op.remote_entry))
+                    .filter(|entry| !entry.is_dir)
+                    .map(snapshot_key),
+            )
+            .collect();
+        if keys.is_empty() {
+            return Self(BTreeMap::new());
+        }
+        Self(
+            entries
+                .into_iter()
+                .filter(|entry| keys.contains(&snapshot_key(entry)))
+                .map(|entry| {
+                    let local = if entry.is_dir {
+                        LocalEntry::Directory
+                    } else {
+                        LocalEntry::File(expected(&entry))
+                    };
+                    (EntryKey::new(entry.parent_dir, entry.name), local)
+                })
+                .collect(),
+        )
+    }
+}
+
+enum LocalEntry {
+    Directory,
+    File(Expected),
+}
+
 struct LocalApply<'a> {
     engine: &'a SyncEngine,
     root: &'a Path,
-    local: BTreeMap<EntryKey, &'a NodeSnapshot>,
+    local: LocalEntries,
     applied: Applied,
     blocked: BTreeSet<String>,
 }
@@ -78,13 +123,12 @@ impl LocalApply<'_> {
     }
 
     async fn delete_entry(&self, key: &EntryKey) -> LocalResult {
-        let Some(entry) = self.local.get(key) else {
+        let Some(entry) = self.local.0.get(key) else {
             return LocalResult::Changed;
         };
-        let result = if entry.is_dir {
-            apply::remove_dir_if_empty(self.root, key).await
-        } else {
-            apply::delete_file(self.root, key, expected(entry)).await
+        let result = match entry {
+            LocalEntry::Directory => apply::remove_dir_if_empty(self.root, key).await,
+            LocalEntry::File(expected) => apply::delete_file(self.root, key, *expected).await,
         };
         apply_result(result)
     }
@@ -196,9 +240,9 @@ impl LocalApply<'_> {
         {
             return Placement::New;
         }
-        match self.local.get(key) {
-            Some(entry) if !entry.is_dir => Placement::Replace(expected(entry)),
-            Some(_) | None => Placement::New,
+        match self.local.0.get(key) {
+            Some(LocalEntry::File(expected)) => Placement::Replace(*expected),
+            Some(LocalEntry::Directory) | None => Placement::New,
         }
     }
 
