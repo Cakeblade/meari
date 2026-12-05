@@ -257,10 +257,11 @@ async fn filtered_items_are_excluded_without_descending() {
                 "~$report.docx",
                 ExcludeReason::Filtered(IgnoreReason::TempOrLockFile)
             ),
+            // Engine temporary names are set aside before the path filter (M3-g).
             excluded(
                 "docs",
                 ".meari-download.tmp",
-                ExcludeReason::Filtered(IgnoreReason::TempOrLockFile)
+                ExcludeReason::EngineTemporary
             ),
         ]
     );

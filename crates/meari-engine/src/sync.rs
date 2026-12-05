@@ -23,6 +23,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::local::apply::cleanup_leftover_temporaries;
 use crate::local::scan::{ScanError, ScanInput, ScanResult, scan_vault};
 use crate::round::{
     self, Applied, ApprovalReason, LocalResult, RoundError, SkipReason, SkippedEntry,
@@ -56,8 +57,8 @@ pub enum EngineError {
     FileChangedDuringUpload { key: EntryKey },
     #[error("invalid device name {name:?}: {problem:?}")]
     InvalidDeviceName { name: String, problem: NameProblem },
-    /// Cancelled before the manifest commit; the remote, the local folder, and the index are
-    /// unchanged.
+    /// Cancelled before the manifest commit; the remote, the index, and the synced files are
+    /// unchanged (leftover engine temporary files may have been removed).
     #[error("sync round cancelled before the manifest commit")]
     Cancelled,
     #[error(transparent)]
@@ -223,6 +224,7 @@ impl SyncEngine {
                 self.scan_local(vault_id, root, &previous),
             )
             .await?;
+        cleanup_leftover_temporaries(vault_id, root, &scan.excluded).await;
         for path in &scan.unrepresentable {
             tracing::warn!(vault_id, path = %path, "sync entry skipped due to non-UTF-8 name");
         }

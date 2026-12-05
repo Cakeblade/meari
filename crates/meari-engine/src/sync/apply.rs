@@ -2,16 +2,18 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use futures_util::stream::StreamExt as _;
 use meari_core::model::{EntryKey, NodeSnapshot, blob_object_key};
 use meari_core::policy::SyncPlan;
+use tokio_util::sync::CancellationToken;
 
 use crate::local::apply::{self, ApplyError, Download, Expected, Outcome, Placement, WriteOutcome};
 use crate::round::{Applied, ConflictResult, LocalResult, RoundError, SkipReason};
 
 use super::plan::{PlannedRound, RoundInput};
 use super::report::Skipped;
-use super::{RoundControl, SyncEngine};
+use super::transfer::TransferPermits;
+use super::{RoundControl, SyncEngine, transfer};
 
 impl SyncEngine {
     pub(super) async fn apply_local(
@@ -55,6 +57,11 @@ struct FileDownload<'a> {
     key: EntryKey,
     conflict: bool,
     placement: Option<Placement>,
+}
+
+enum DownloadStart<'a> {
+    Ready(Placement, TransferPermits<'a>),
+    Skipped(Option<LocalResult>),
 }
 
 impl LocalApply<'_> {
@@ -138,12 +145,16 @@ impl LocalApply<'_> {
         skipped: &mut Skipped,
     ) {
         let jobs = self.prepare_downloads(plan);
-        let results: BTreeMap<_, _> = jobs
-            .into_iter()
-            .map(|job| self.run_download(job, control))
-            .collect::<FuturesUnordered<_>>()
-            .collect()
-            .await;
+        let queues = transfer::split_transfers(jobs, |job| job.entry.size).map(Vec::into_iter);
+        let downloads = transfer::run_transfers(
+            queues,
+            |job| async move {
+                let start = acquire_download(control, &job).await;
+                (job, start)
+            },
+            |(job, start)| self.run_download(job, start, control),
+        );
+        let results: BTreeMap<_, _> = downloads.collect().await;
         for (key, (conflict, result)) in results {
             if let Some(result) = result {
                 self.record_download(key, conflict, result);
@@ -154,7 +165,8 @@ impl LocalApply<'_> {
     }
 
     fn prepare_downloads<'a>(&self, plan: &'a SyncPlan) -> Vec<FileDownload<'a>> {
-        plan.downloads
+        let mut jobs: Vec<_> = plan
+            .downloads
             .iter()
             .map(|op| (&op.entry, false))
             .chain(plan.conflicts.iter().map(|op| (&op.remote_entry, true)))
@@ -169,7 +181,9 @@ impl LocalApply<'_> {
                     placement,
                 }
             })
-            .collect()
+            .collect();
+        jobs.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        jobs
     }
 
     fn placement(&self, key: &EntryKey) -> Placement {
@@ -191,40 +205,21 @@ impl LocalApply<'_> {
     async fn run_download(
         &self,
         job: FileDownload<'_>,
+        start: DownloadStart<'_>,
         control: &RoundControl,
     ) -> (EntryKey, (bool, Option<LocalResult>)) {
-        let result = match job.placement {
-            Some(placement) => {
-                self.download_with_permit(control, job.entry, &job.key, placement)
-                    .await
+        let result = match start {
+            DownloadStart::Ready(placement, _permits) => {
+                if control.cancel.is_cancelled() {
+                    None
+                } else {
+                    self.download_file(job.entry, &job.key, placement, &control.cancel)
+                        .await
+                }
             }
-            None => Some(LocalResult::Changed),
+            DownloadStart::Skipped(result) => result,
         };
         (job.key, (job.conflict, result))
-    }
-
-    async fn download_with_permit(
-        &self,
-        control: &RoundControl,
-        entry: &NodeSnapshot,
-        key: &EntryKey,
-        placement: Placement,
-    ) -> Option<LocalResult> {
-        // Wait for a permit together with cancellation: permits may be shared with other vaults'
-        // rounds, and a download that has not started must not hold up shutdown.
-        let permits = tokio::select! {
-            biased;
-            () = control.cancel.cancelled() => return None,
-            permits = control.transfers.acquire(entry.size) => permits,
-        };
-        let _permits = match permits {
-            Ok(permits) => permits,
-            Err(error) => return Some(LocalResult::Failed(error.to_string())),
-        };
-        if control.cancel.is_cancelled() {
-            return None;
-        }
-        Some(self.download_file(entry, key, placement).await)
     }
 
     async fn download_file(
@@ -232,15 +227,24 @@ impl LocalApply<'_> {
         entry: &NodeSnapshot,
         key: &EntryKey,
         placement: Placement,
-    ) -> LocalResult {
+        cancel: &CancellationToken,
+    ) -> Option<LocalResult> {
         let Some(hash) = &entry.content_hash else {
-            return LocalResult::Failed(RoundError::MissingHash(key.clone()).to_string());
+            return Some(LocalResult::Failed(
+                RoundError::MissingHash(key.clone()).to_string(),
+            ));
         };
-        let (_, body) = match self.engine.store.get_stream(&blob_object_key(hash)).await {
+        let object_key = blob_object_key(hash);
+        let object = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            result = self.engine.store.get_stream(&object_key) => result,
+        };
+        let (_, body) = match object {
             Ok(object) => object,
-            Err(error) => return LocalResult::Failed(error.to_string()),
+            Err(error) => return Some(LocalResult::Failed(error.to_string())),
         };
-        let result = apply::write_file(
+        let result = apply::write_file_cancellable(
             self.root,
             Download {
                 key,
@@ -250,13 +254,16 @@ impl LocalApply<'_> {
                 placement,
             },
             self.engine.hasher.as_ref(),
+            cancel,
         )
         .await;
-        match result {
+        let result = match result {
             Ok(WriteOutcome::Written { size, mtime_ns }) => LocalResult::Written { size, mtime_ns },
             Ok(WriteOutcome::Changed) => LocalResult::Changed,
+            Err(ApplyError::Cancelled) => return None,
             Err(error) => LocalResult::Failed(error.to_string()),
-        }
+        };
+        Some(result)
     }
 
     fn record_download(&mut self, key: EntryKey, conflict: bool, result: LocalResult) {
@@ -287,6 +294,25 @@ impl LocalApply<'_> {
             parent = parent.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
         false
+    }
+}
+
+async fn acquire_download<'a>(
+    control: &'a RoundControl,
+    job: &FileDownload<'_>,
+) -> DownloadStart<'a> {
+    let Some(placement) = job.placement else {
+        return DownloadStart::Skipped(Some(LocalResult::Changed));
+    };
+    // Shared permits can stay held by other vaults during shutdown.
+    let permits = tokio::select! {
+        biased;
+        () = control.cancel.cancelled() => return DownloadStart::Skipped(None),
+        permits = control.transfers.acquire(job.entry.size) => permits,
+    };
+    match permits {
+        Ok(permits) => DownloadStart::Ready(placement, permits),
+        Err(error) => DownloadStart::Skipped(Some(LocalResult::Failed(error.to_string()))),
     }
 }
 

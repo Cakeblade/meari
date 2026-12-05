@@ -74,7 +74,7 @@
      * [완료] M2-d 동기화 라운드 (`SyncEngine::sync_once`, 순수 판단 `round/`, 이름 검증 `meari-core::names`, 외부 검토 반영 d-03). 워크스페이스 테스트 184개, 장애 주입 통합 테스트 포함
      * [완료] M2-e CLI와 실제 R2 수동 확인 (`meari vault add/list`·`sync --accept`·`inspect-manifest`, 볼트 경로 검사 보강). 워크스페이스 테스트 212개, WSL Linux에서도 통과. 실제 R2에서 점검표 6개(Windows 기기 둘 + Linux 기기 하나) 통과
    * **현재 위치 (2026-11-29)**
-     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(커밋 `4f440f8`). M3-e 완료(커밋 `9a44c4a`). M3-f(실제 환경 확인) 실행 완료(2026-12-05): 점검표 13개 중 12개 통과, 13번 메모리 목표 초과(파일 5만 개 첫 동기화 최대 92~313 MB). 후속 수정 범위를 사용자와 정하는 중이다.
+     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(커밋 `4f440f8`). M3-e 완료(커밋 `9a44c4a`). M3-f(실제 환경 확인) 실행 완료(2026-12-05): 점검표 13개 중 12개 통과, 13번 메모리 목표 초과(파일 5만 개 첫 동기화 최대 92~313 MB). M3-g(후속 수정) 실행 완료(2026-12-05): 전송 상한·내려받기 중간 취소·남은 임시 파일 정리를 넣었다. 종료는 0.3초 안이고 강제 종료 뒤 정리를 확인했다. 메모리는 올리기 65 MB로 목표 안이지만, 받기와 정상 라운드는 Windows 116~121 MB, Linux 145~206 MB로 목표 초과다. 원인은 세 쪽 5만 개를 펼치는 라운드다. 사용자 결정(2026-12-05): 메모리는 M3-h(라운드 메모리 줄이기, Linux mimalloc 실측)로 넘기고 M3-g는 완료로 커밋한다.
      * Linux 확인: 이 PC의 WSL2 Ubuntu 22.04에 Rust와 C 컴파일러가 있다. 저장소 `.cargo/config.toml`의 Windows `target-dir`은 `CARGO_TARGET_DIR=$HOME/.cache/meari-target`으로 덮어 쓴다. Linux 전용 테스트는 Windows에서 컴파일되지 않으므로, 단계마다 WSL에서도 `cargo test --workspace`를 돌린다.
      * 운영 변경 (2026-11-28): 워커 모델을 `gpt-6.2-sol`로 바꿨다. 린트를 보강했다(rust-magic-linter 참고, 채택·비채택 이유는 [engineering-rules.md](./engineering-rules.md) §7.2). 워커 하네스가 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`, `CARGO_HOME`의 cargo 설정)을 되돌리고, 워커가 새로 단 `#[expect]`를 리드에게 알린다.
      * 실제 R2 테스트: 사용자 환경 변수 `MEARI_S3_TEST_*`(이 PC에 설정됨)로 `cargo test -p meari-storage --test contract_s3_store -- --ignored`. 워커 스크립트는 이 변수들을 Codex에 넘기지 않는다.
@@ -96,7 +96,8 @@
      * [완료] M3-c 스케줄러와 결과 규칙 (순수 상태 기계, 오류 분류, 라운드 결과 기록, 외부 검토 반영). 워크스페이스 테스트 269개
      * [완료] M3-d 데몬 런타임 (감시자 `notify` 9.0, 잠금 함수, 볼트 작업 루프, 감독자, 외부 검토 반영). 워크스페이스 테스트 306개
      * [완료] M3-e CLI (`daemon`·`status`·`inbox`, `sync` 결과 기록, 사용 안내 docs/usage.md). 워크스페이스 테스트 320개(Windows)·321개(Linux)
-     * [실행 완료] M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개). 12개 통과, 13번 메모리 목표 초과. 결과와 발견 사항은 plans/M3.md "M3-f 진행 결과" ← **후속 수정 범위 결정 대기**
+     * [실행 완료] M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개). 12개 통과, 13번 메모리 목표 초과. 결과와 발견 사항은 plans/M3.md "M3-f 진행 결과"(커밋 `edce005`)
+     * M3-g M3-f 후속 수정 (2026-12-05 사용자 승인): g-01 전송 상한, g-02 내려받기 중간 취소, g-03 남은 엔진 임시 파일 정리, 리드의 로그 정리와 계약 문서, g-04 실제 환경 재측정 ← 완료(메모리 목표는 M3-h로) (결과는 plans/M3.md "g-04 실제 환경 재측정 결과")
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
 
 ---

@@ -11,8 +11,11 @@ use meari_core::storage::ByteStream;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
 
+use super::scan::{ExcludeReason, ExcludedEntry};
 use super::system_time_ns;
+use super::temporary::{PREFIX, RANDOM_LENGTH, SUFFIX, is_generated_temporary_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expected {
@@ -46,6 +49,8 @@ pub enum ApplyError {
     HashMismatch,
     #[error("invalid entry key component: {0:?}")]
     InvalidKey(String),
+    #[error("download cancelled")]
+    Cancelled,
 }
 
 pub struct Download<'a> {
@@ -70,8 +75,17 @@ impl std::fmt::Debug for Download<'_> {
 
 pub async fn write_file(
     root: &Path,
-    mut download: Download<'_>,
+    download: Download<'_>,
     hasher: &dyn ContentHasher,
+) -> Result<WriteOutcome, ApplyError> {
+    write_file_cancellable(root, download, hasher, &CancellationToken::new()).await
+}
+
+pub async fn write_file_cancellable(
+    root: &Path,
+    download: Download<'_>,
+    hasher: &dyn ContentHasher,
+    cancel: &CancellationToken,
 ) -> Result<WriteOutcome, ApplyError> {
     let path = key_to_path(root, download.key)?;
     if download.expected_hash.algo != hasher.algo_id() {
@@ -89,14 +103,18 @@ pub async fn write_file(
         return Ok(WriteOutcome::Changed);
     };
 
-    let verified = stream_and_verify(
-        &mut file,
-        &mut download.body,
-        download.expected_hash,
-        hasher,
-    )
-    .await;
+    let verified = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ApplyError::Cancelled),
+        result = stream_and_verify(&mut file, download.body, download.expected_hash, hasher) => result,
+    };
     drop(file);
+    if matches!(verified, Err(ApplyError::Cancelled)) {
+        close_cancelled_temporary(temporary).await;
+        return Err(ApplyError::Cancelled);
+    }
+
+    // Once verified, finish placement so the caller can record the file in the index.
     let placement = download.placement;
     let remote_mtime_ns = download.remote_mtime_ns;
     tokio::task::spawn_blocking(move || {
@@ -121,8 +139,9 @@ fn prepare_temporary(
         return Ok(None);
     };
     let temporary = match tempfile::Builder::new()
-        .prefix(".meari-")
-        .suffix(".tmp")
+        .prefix(PREFIX)
+        .suffix(SUFFIX)
+        .rand_bytes(RANDOM_LENGTH)
         .tempfile_in(parent)
     {
         Ok(temporary) => temporary,
@@ -135,11 +154,11 @@ fn prepare_temporary(
 
 async fn stream_and_verify(
     file: &mut tokio::fs::File,
-    body: &mut ByteStream,
+    mut body: ByteStream,
     expected_hash: &TaggedHash,
     hasher: &dyn ContentHasher,
 ) -> Result<(), ApplyError> {
-    tokio::io::copy(body, file).await?;
+    tokio::io::copy(&mut body, file).await?;
     file.flush().await?;
     file.sync_all().await?;
     file.rewind().await?;
@@ -148,6 +167,16 @@ async fn stream_and_verify(
         return Err(ApplyError::HashMismatch);
     }
     Ok(())
+}
+
+async fn close_cancelled_temporary(temporary: NamedTempFile) {
+    let result = tokio::task::spawn_blocking(move || temporary.close())
+        .await
+        .map_err(io::Error::other)
+        .and_then(std::convert::identity);
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not remove the cancelled download's temporary file");
+    }
 }
 
 fn finish_temporary(temporary: &NamedTempFile, remote_mtime_ns: i64) -> io::Result<Expected> {
@@ -242,6 +271,56 @@ fn delete_checked(root: &Path, path: &Path, expected: Expected) -> Result<Outcom
         Err(error) if path_is_missing(&error) => Ok(Outcome::Done),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) async fn cleanup_leftover_temporaries(
+    vault_id: &str,
+    root: &Path,
+    excluded: &[ExcludedEntry],
+) {
+    // CLI and daemon hold the vault lock for the round, so files found by the scan are leftovers.
+    let candidates: Vec<_> = excluded
+        .iter()
+        .filter(|entry| {
+            entry.reason == ExcludeReason::EngineTemporary
+                && is_generated_temporary_name(&entry.key.name)
+        })
+        .map(|entry| entry.key.clone())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let root = root.to_owned();
+    let id = vault_id.to_owned();
+    match tokio::task::spawn_blocking(move || remove_temporary_files(&id, &root, &candidates)).await
+    {
+        Ok(0) => (),
+        Ok(count) => tracing::info!(vault_id, count, "removed leftover engine temporary files"),
+        Err(error) => tracing::debug!(vault_id, %error, "engine temporary file cleanup failed"),
+    }
+}
+
+fn remove_temporary_files(vault_id: &str, root: &Path, candidates: &[EntryKey]) -> usize {
+    let mut removed = 0;
+    for key in candidates {
+        match remove_temporary_file(root, key) {
+            Ok(true) => removed += 1,
+            Ok(false) => (),
+            Err(error) => {
+                tracing::debug!(vault_id, key = %key.to_rel_path(), %error, "could not remove leftover engine temporary file");
+            }
+        }
+    }
+    removed
+}
+
+fn remove_temporary_file(root: &Path, key: &EntryKey) -> Result<bool, ApplyError> {
+    let path = key_to_path(root, key)?;
+    if !parents_are_directories(root, &path)? || !std::fs::symlink_metadata(&path)?.is_file() {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
 }
 
 pub async fn rename_to_copy(

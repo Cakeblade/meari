@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use futures_util::stream::FuturesUnordered;
 use meari_core::model::{EntryKey, NodeSnapshot, TaggedHash, blob_object_key, hash_algo};
 use meari_core::policy::SyncPlan;
 use meari_core::storage::WriteCondition;
@@ -15,6 +14,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::round::RoundError;
 
+use super::transfer::TransferPermits;
 use super::{EngineError, SyncEngine, TransferLimits, transfer};
 
 const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
@@ -27,25 +27,27 @@ impl SyncEngine {
         plan: &SyncPlan,
         limits: &TransferLimits,
     ) -> Result<(), EngineError> {
-        let mut seen = BTreeSet::new();
-        let failed = AtomicBool::new(false);
-        let uploads = FuturesUnordered::new();
-        for entry in plan
-            .uploads
-            .iter()
-            .map(|op| &op.entry)
-            .chain(plan.conflicts.iter().map(|op| &op.local_entry))
-            .filter(|entry| !entry.is_dir)
-        {
-            let hash = entry
-                .content_hash
-                .as_ref()
-                .ok_or_else(|| RoundError::MissingHash(entry.key()))?;
-            if seen.insert(hash) {
-                uploads.push(self.upload_file(vault_id, root, entry, hash, limits, &failed));
-            }
-        }
-        transfer::finish_uploads(uploads, &failed).await
+        let failed = &AtomicBool::new(false);
+        let jobs = prepare_uploads(plan)?;
+        // The error drain only needs results from work already pulled from the queues.
+        let queues = transfer::split_transfers(jobs, |(entry, _)| entry.size).map(|jobs| {
+            jobs.into_iter()
+                .take_while(|_| !failed.load(Ordering::Relaxed))
+        });
+        let uploads = transfer::run_transfers(
+            queues,
+            |(entry, hash)| async move {
+                let permits = acquire_upload(limits, failed, entry.size).await;
+                ((entry, hash), permits)
+            },
+            |((entry, hash), permits)| async move {
+                let Some(_permits) = permits? else {
+                    return Ok(());
+                };
+                self.upload_file(vault_id, root, entry, hash, failed).await
+            },
+        );
+        transfer::finish_uploads(uploads, failed).await
     }
 
     async fn upload_file(
@@ -54,13 +56,8 @@ impl SyncEngine {
         root: &Path,
         entry: &NodeSnapshot,
         hash: &TaggedHash,
-        limits: &TransferLimits,
         failed: &AtomicBool,
     ) -> Result<(), EngineError> {
-        if failed.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let _permits = limits.acquire(entry.size).await.map_err(io::Error::other)?;
         if failed.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -91,6 +88,40 @@ impl SyncEngine {
         tracing::debug!(vault_id, key, bytes = entry.size, "blob uploaded");
         Ok(())
     }
+}
+
+fn prepare_uploads(plan: &SyncPlan) -> Result<Vec<(&NodeSnapshot, &TaggedHash)>, RoundError> {
+    let mut seen = BTreeSet::new();
+    let mut jobs = Vec::new();
+    for entry in plan
+        .uploads
+        .iter()
+        .map(|op| &op.entry)
+        .chain(plan.conflicts.iter().map(|op| &op.local_entry))
+        .filter(|entry| !entry.is_dir)
+    {
+        let hash = entry
+            .content_hash
+            .as_ref()
+            .ok_or_else(|| RoundError::MissingHash(entry.key()))?;
+        if seen.insert(hash) {
+            jobs.push((entry, hash));
+        }
+    }
+    jobs.sort_unstable_by_key(|(entry, _)| (&entry.parent_dir, &entry.name));
+    Ok(jobs)
+}
+
+async fn acquire_upload<'a>(
+    limits: &'a TransferLimits,
+    failed: &AtomicBool,
+    size: u64,
+) -> io::Result<Option<TransferPermits<'a>>> {
+    if failed.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let permits = limits.acquire(size).await.map_err(io::Error::other)?;
+    Ok((!failed.load(Ordering::Relaxed)).then_some(permits))
 }
 
 async fn open_local_file(root: &Path, entry_key: &EntryKey) -> Result<File, EngineError> {

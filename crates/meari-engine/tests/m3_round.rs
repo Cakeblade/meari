@@ -268,8 +268,8 @@ async fn cancelling_during_downloads_keeps_finished_files_and_retries_the_rest()
     let report = b.sync_controlled(&control).await?;
     let cancelled = skipped_with(&report, &SkipReason::Cancelled);
     assert!(
-        (1..=2).contains(&report.downloaded),
-        "started downloads finish, no new ones start: {report:?}"
+        (0..=2).contains(&report.downloaded),
+        "finished downloads stay, the rest are cancelled, none start: {report:?}"
     );
     assert_eq!(report.downloaded + cancelled.len(), 10, "{report:?}");
     assert_eq!(b.last_etag()?, None, "cancelled downloads keep last_etag");

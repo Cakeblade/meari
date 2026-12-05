@@ -1,18 +1,23 @@
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::FutureExt as _;
-use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use futures_util::stream::{self, Stream, StreamExt as _};
 use meari_core::storage::StorageError;
 use tokio::sync::{AcquireError, SemaphorePermit};
 
 use super::{EngineError, LARGE_TRANSFER_BYTES, TransferLimits};
 
+/// Transfers each queue keeps in flight. The permits set the real limit; this is a constant
+/// above the default eight because `available_permits()` drops to zero while other vaults'
+/// rounds hold the shared permits.
+const TRANSFER_BUFFER: usize = 64;
+
+pub(super) type TransferPermits<'a> = (Option<SemaphorePermit<'a>>, SemaphorePermit<'a>);
+
 impl TransferLimits {
-    pub(super) async fn acquire(
-        &self,
-        size: u64,
-    ) -> Result<(Option<SemaphorePermit<'_>>, SemaphorePermit<'_>), AcquireError> {
+    pub(super) async fn acquire(&self, size: u64) -> Result<TransferPermits<'_>, AcquireError> {
         let large = if size >= LARGE_TRANSFER_BYTES {
             Some(self.large.acquire().await?)
         } else {
@@ -23,10 +28,43 @@ impl TransferLimits {
     }
 }
 
+pub(super) fn split_transfers<T>(
+    jobs: impl IntoIterator<Item = T>,
+    size: impl Fn(&T) -> u64,
+) -> [Vec<T>; 2] {
+    let (large, small) = jobs
+        .into_iter()
+        .partition(|job| size(job) >= LARGE_TRANSFER_BYTES);
+    [large, small]
+}
+
+/// Creates each transfer only after `acquire` resolved for it, so the work in flight stays
+/// near the permit count however many jobs there are. Large and small jobs wait in separate
+/// queues: a large job waiting for the `large` permit never holds up the small ones.
+pub(super) fn run_transfers<J, A, P, F>(
+    [large, small]: [J; 2],
+    acquire: impl Fn(J::Item) -> A + Copy + Send,
+    transfer: impl Fn(P) -> F + Copy + Send,
+) -> impl Stream<Item = F::Output> + Send
+where
+    J: Iterator + Send,
+    A: Future<Output = P> + Send,
+    F: Future + Send,
+{
+    let queue = |jobs| {
+        stream::iter(jobs)
+            .then(acquire)
+            .map(transfer)
+            .buffer_unordered(TRANSFER_BUFFER)
+    };
+    stream::select(queue(large), queue(small))
+}
+
 pub(super) async fn finish_uploads(
-    mut uploads: FuturesUnordered<impl Future<Output = Result<(), EngineError>>>,
+    uploads: impl Stream<Item = Result<(), EngineError>>,
     failed: &AtomicBool,
 ) -> Result<(), EngineError> {
+    let mut uploads = pin!(uploads);
     while let Some(result) = uploads.next().await {
         if let Err(mut error) = result {
             failed.store(true, Ordering::Relaxed);
@@ -57,10 +95,46 @@ fn upload_error_priority(error: &EngineError) -> u8 {
 #[cfg(test)]
 mod tests {
     use std::future::{self, Ready};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
+    use futures_util::stream::FuturesUnordered;
     use meari_core::model::EntryKey;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn transfer_queues_pull_at_most_one_waiter_each() {
+        let limits = TransferLimits::new(4, 1);
+        let taken = AtomicUsize::new(0);
+        let started = AtomicUsize::new(0);
+        let jobs = [0, LARGE_TRANSFER_BYTES].into_iter().cycle().take(1_000);
+        let queues = split_transfers(jobs, |size| *size).map(|jobs| {
+            jobs.into_iter().inspect(|_| {
+                taken.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        let mut transfers = pin!(run_transfers(
+            queues,
+            |size| limits.acquire(size),
+            |permits| {
+                started.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let _permits = permits.expect("open semaphores");
+                    future::pending::<()>().await;
+                }
+            },
+        ));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), transfers.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(started.load(Ordering::Relaxed), 4);
+        let taken = taken.load(Ordering::Relaxed);
+        assert!(taken <= 4 + 2, "pulled {taken} jobs");
+    }
 
     fn ready(error: EngineError) -> Ready<Result<(), EngineError>> {
         future::ready(Err(error))

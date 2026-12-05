@@ -1,11 +1,73 @@
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use async_trait::async_trait;
 use meari_core::daemon::HashOutput;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::*;
 use crate::hasher::Blake3Hasher;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[test]
+fn prepared_temporary_file_uses_the_generated_name_shape() -> TestResult {
+    let vault = tempfile::tempdir()?;
+    let root = vault.path();
+    let (temporary, _file) = prepare_temporary(root, &root.join("download.txt"))?
+        .ok_or("failed to prepare a temporary file")?;
+    let name = temporary
+        .path()
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("missing UTF-8 temporary file name")?;
+    assert!(is_generated_temporary_name(name), "{name}");
+    Ok(())
+}
+
+#[test]
+fn temporary_removal_removes_a_regular_file_and_leaves_a_directory() -> TestResult {
+    let vault = tempfile::tempdir()?;
+    let root = vault.path();
+    let file = EntryKey::new("", ".meari-file01.tmp");
+    let directory = EntryKey::new("", ".meari-dir001.tmp");
+    let file_path = root.join(&file.name);
+    let directory_path = root.join(&directory.name);
+    std::fs::write(&file_path, b"partial")?;
+    std::fs::create_dir(&directory_path)?;
+
+    assert!(remove_temporary_file(root, &file)?);
+    assert!(!remove_temporary_file(root, &directory)?);
+    assert!(!file_path.exists());
+    assert!(directory_path.is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn temporary_removal_leaves_symlinks_and_files_below_symlinks() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let vault = tempfile::tempdir()?;
+    let root = vault.path();
+    let target_dir = root.join("target");
+    std::fs::create_dir(&target_dir)?;
+    let target = target_dir.join(".meari-file01.tmp");
+    std::fs::write(&target, b"partial")?;
+    let file_link = EntryKey::new("", ".meari-link01.tmp");
+    let file_link_path = root.join(&file_link.name);
+    symlink(&target, &file_link_path)?;
+    symlink(&target_dir, root.join("linked-directory"))?;
+
+    assert!(!remove_temporary_file(root, &file_link)?);
+    assert!(!remove_temporary_file(
+        root,
+        &EntryKey::new("linked-directory", ".meari-file01.tmp"),
+    )?);
+    assert!(std::fs::symlink_metadata(file_link_path)?.is_symlink());
+    assert_eq!(std::fs::read(target)?, b"partial");
+    Ok(())
+}
 
 fn download<'a>(key: &'a EntryKey, hash: &'a TaggedHash, placement: Placement) -> Download<'a> {
     Download {
@@ -22,6 +84,131 @@ fn remote_hash() -> TaggedHash {
         meari_core::model::hash_algo::BLAKE3,
         blake3::hash(b"remote").as_bytes().to_vec(),
     )
+}
+
+struct StalledBody {
+    prefix: &'static [u8],
+    cancel: CancellationToken,
+}
+
+impl AsyncRead for StalledBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.prefix.is_empty() {
+            self.cancel.cancel();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.prefix).poll_read(context, output)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_while_the_body_is_stalled_removes_the_temporary_file() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let key = EntryKey::new("", "file");
+    let hash = remote_hash();
+    let cancel = CancellationToken::new();
+    let body = Box::pin(StalledBody {
+        prefix: b"rem",
+        cancel: cancel.clone(),
+    });
+    let download = Download {
+        body,
+        ..download(&key, &hash, Placement::New)
+    };
+    let hasher = Blake3Hasher::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        write_file_cancellable(temp.path(), download, &hasher, &cancel),
+    )
+    .await?;
+    assert!(matches!(result, Err(ApplyError::Cancelled)));
+    assert!(
+        tokio::fs::read_dir(temp.path())
+            .await?
+            .next_entry()
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_already_cancelled_download_leaves_no_temporary_file() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let key = EntryKey::new("", "file");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let result = write_file_cancellable(
+        temp.path(),
+        download(&key, &remote_hash(), Placement::New),
+        &Blake3Hasher::default(),
+        &cancel,
+    )
+    .await;
+    assert!(matches!(result, Err(ApplyError::Cancelled)));
+    assert!(
+        tokio::fs::read_dir(temp.path())
+            .await?
+            .next_entry()
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncancelled_download_is_written() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let key = EntryKey::new("", "file");
+    let outcome = write_file_cancellable(
+        temp.path(),
+        download(&key, &remote_hash(), Placement::New),
+        &Blake3Hasher::default(),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(matches!(outcome, WriteOutcome::Written { size: 6, .. }));
+    assert_eq!(tokio::fs::read(temp.path().join("file")).await?, b"remote");
+    Ok(())
+}
+
+struct CancellingHasher<'a>(&'a CancellationToken);
+
+#[async_trait]
+impl ContentHasher for CancellingHasher<'_> {
+    fn algo_id(&self) -> u8 {
+        meari_core::model::hash_algo::BLAKE3
+    }
+
+    async fn hash_stream(
+        &self,
+        reader: &mut (dyn AsyncRead + Unpin + Send),
+    ) -> io::Result<HashOutput> {
+        let output = Blake3Hasher::default().hash_stream(reader).await?;
+        self.0.cancel();
+        Ok(output)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_as_verification_finishes_still_places_the_file() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let key = EntryKey::new("", "file");
+    let cancel = CancellationToken::new();
+    let outcome = write_file_cancellable(
+        temp.path(),
+        download(&key, &remote_hash(), Placement::New),
+        &CancellingHasher(&cancel),
+        &cancel,
+    )
+    .await?;
+    assert!(matches!(outcome, WriteOutcome::Written { size: 6, .. }));
+    assert_eq!(tokio::fs::read(temp.path().join("file")).await?, b"remote");
+    Ok(())
 }
 
 #[tokio::test]

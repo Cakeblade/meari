@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::system_time_ns;
+use super::temporary::is_engine_temporary_name;
 
 pub struct ScanInput<'a> {
     pub vault_id: &'a str,
@@ -48,6 +49,7 @@ pub enum ExcludeReason {
     Filtered(IgnoreReason),
     Symlink,
     UnreadableDir,
+    EngineTemporary,
 }
 
 #[derive(Debug, Error)]
@@ -161,6 +163,11 @@ async fn scan_entry(
             key,
             reason: ExcludeReason::Symlink,
         });
+    } else if is_engine_temporary_name(name) {
+        result.excluded.push(ExcludedEntry {
+            key,
+            reason: ExcludeReason::EngineTemporary,
+        });
     } else if entry.metadata.is_dir() {
         return Ok(scan_directory(input, key, &entry.path, result).await);
     } else if entry.metadata.is_file() {
@@ -202,6 +209,7 @@ async fn scan_directory(
         .iter()
         .filter(|entry| entry.metadata.is_file())
         .filter_map(|entry| entry.name.to_str())
+        .filter(|name| !is_engine_temporary_name(name))
         .collect();
     if let FilterDecision::Ignore(reason) = input.filter.evaluate(&FilterContext {
         vault_id: input.vault_id,

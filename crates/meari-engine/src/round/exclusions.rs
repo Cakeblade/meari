@@ -6,6 +6,7 @@ use meari_core::model::{EntryKey, NodeSnapshot, join_rel_path};
 use meari_core::names::{NameProblem, NameRules, check_name};
 
 use crate::local::scan::{ExcludeReason, ExcludedEntry};
+use crate::local::temporary::is_engine_temporary_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkipReason {
@@ -20,7 +21,7 @@ pub enum SkipReason {
         limit: u64,
     },
     Io(String),
-    /// A download that cancellation stopped before it started (M3).
+    /// A download that cancellation stopped before its file was placed (M3).
     Cancelled,
     /// A key the caller left out of this round with `RoundControl::deferred` (M3).
     Deferred,
@@ -148,7 +149,7 @@ fn local_skips(entries: &[ExcludedEntry]) -> BTreeMap<EntryKey, SkipReason> {
     let mut skipped = BTreeMap::new();
     for entry in entries {
         let reason = match entry.reason {
-            ExcludeReason::Filtered(_) => continue,
+            ExcludeReason::Filtered(_) | ExcludeReason::EngineTemporary => continue,
             ExcludeReason::Symlink => SkipReason::Symlink,
             ExcludeReason::UnreadableDir => SkipReason::Unreadable,
         };
@@ -162,7 +163,7 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
     for entry in [input.local, input.base, input.remote]
         .into_iter()
         .flatten()
-        .filter(|entry| !entry.is_dir)
+        .filter(|entry| !entry.is_dir && !is_engine_temporary_name(&entry.name))
     {
         files_by_parent
             .entry(&entry.parent_dir)
@@ -179,6 +180,10 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
         .chain(input.remote)
         .chain(input.local.iter().filter(|entry| entry.is_dir))
     {
+        if is_engine_temporary_name(&entry.name) {
+            keys.insert(entry.key());
+            continue;
+        }
         let marker_files: &[&str] = if entry.is_dir {
             let path = join_rel_path(&entry.parent_dir, &entry.name);
             files_by_parent
@@ -208,6 +213,9 @@ fn collect_invalid_names(
     for entry in remote {
         let key = (entry.parent_dir.as_str(), entry.name.as_str());
         for (parent, name) in std::iter::once(key).chain(ancestors(&entry.parent_dir)) {
+            if is_engine_temporary_name(name) {
+                continue;
+            }
             if let Err(problem) = check_name(name, rules) {
                 skipped
                     .entry(EntryKey::new(parent, name))
@@ -222,6 +230,9 @@ fn collect_case_collisions(remote: &[NodeSnapshot], skipped: &mut BTreeMap<Entry
     for entry in remote {
         let parent = entry.parent_dir.as_str();
         let name = entry.name.as_str();
+        if is_engine_temporary_name(name) {
+            continue;
+        }
         let first_name = names_by_case
             .entry((parent, name.to_lowercase()))
             .or_insert(name);

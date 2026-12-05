@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod apply;
 pub mod scan;
+pub(crate) mod temporary;
 
 /// Modification time as nanoseconds since the Unix epoch, negative before 1970 and saturated
 /// at the `i64` limits. Scanning and the apply rechecks must agree on this value, so it lives

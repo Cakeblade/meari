@@ -14,6 +14,8 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::local::temporary::is_engine_temporary_name;
+
 /// Where a watcher delivers kept changes; `None` is a change whose path is unknown (overflow,
 /// watch errors, the vault root itself).
 pub type ChangeSender = UnboundedSender<Option<EntryKey>>;
@@ -218,7 +220,7 @@ fn path_change(
         })
         .collect::<Option<_>>()?;
     let (&name, ancestors) = components.split_last()?;
-    if name.starts_with(".meari-") && name.rsplit_once('.').is_some_and(|(_, ext)| ext == "tmp") {
+    if is_engine_temporary_name(name) {
         return None;
     }
 

@@ -26,6 +26,7 @@ pub(super) struct VaultLoop<'a> {
     scheduler: VaultScheduler,
     watcher: VaultWatch,
     previous_skips: Vec<SkippedEntry>,
+    poll_failing: bool,
 }
 
 enum Wake {
@@ -49,6 +50,7 @@ impl<'a> VaultLoop<'a> {
             scheduler: VaultScheduler::new(context.config.schedule.clone(), now()),
             watcher: VaultWatch::default(),
             previous_skips: Vec::new(),
+            poll_failing: false,
         }
     }
 
@@ -186,21 +188,42 @@ impl<'a> VaultLoop<'a> {
 
     async fn poll_manifest(&mut self) {
         let key = manifest_object_key(&self.vault.vault_id);
-        let poll = time::timeout(
-            self.context.config.poll_timeout,
-            self.context.engine.store.head(&key),
-        );
+        let timeout = self.context.config.poll_timeout;
+        let poll = time::timeout(timeout, self.context.engine.store.head(&key));
         let result = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return,
             result = poll => result,
         };
-        let result = match result {
-            Ok(Ok(Some(meta))) => PollResult::Found(meta.etag),
-            Ok(Ok(None)) => PollResult::Missing,
-            Ok(Err(..)) | Err(..) => PollResult::Failed,
+        let (result, failure) = match result {
+            Ok(Ok(Some(meta))) => (PollResult::Found(meta.etag), None),
+            Ok(Ok(None)) => (PollResult::Missing, None),
+            Ok(Err(error)) => (PollResult::Failed, Some(error.to_string())),
+            Err(..) => (
+                PollResult::Failed,
+                Some(format!("no answer within {} s", timeout.as_secs())),
+            ),
         };
+        self.log_poll(failure.as_deref());
         self.scheduler.poll_finished(now(), result);
+    }
+
+    /// Logs only the changes, so an outage of any length leaves two lines at the default level.
+    fn log_poll(&mut self, failure: Option<&str>) {
+        let vault_id = &self.vault.vault_id;
+        match (failure, self.poll_failing) {
+            (Some(error), false) => {
+                tracing::warn!(
+                    vault_id,
+                    error,
+                    "manifest poll failed; retrying with backoff"
+                );
+            }
+            (Some(error), true) => tracing::debug!(vault_id, error, "manifest poll failed again"),
+            (None, true) => tracing::info!(vault_id, "manifest poll recovered"),
+            (None, false) => {}
+        }
+        self.poll_failing = failure.is_some();
     }
 
     async fn wait_until(&mut self, at: Option<Instant>) -> Wake {

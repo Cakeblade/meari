@@ -61,7 +61,8 @@ pub trait Host {
         Box::pin(std::future::pending())
     }
 
-    /// Starts this process's logging. `RUST_LOG` overrides `level`; with `file`, the log is
+    /// Starts this process's logging at `level`, with the storage client's own request logs at
+    /// `warn`. `RUST_LOG` overrides both; with `file`, the log is
     /// appended to that file instead of stderr. The default does nothing.
     fn start_logging(&self, _level: &str, _file: Option<&Path>) -> Result<(), String> {
         Ok(())
@@ -87,8 +88,10 @@ impl Host for SystemHost {
     }
 
     fn start_logging(&self, level: &str, file: Option<&Path>) -> Result<(), String> {
+        // object_store logs each retried request at info; the vault loop reports poll failures
+        // itself, so its retries stay out of the default log (`RUST_LOG` can bring them back).
         let filter = self.var_os("RUST_LOG").map_or_else(
-            || EnvFilter::new(level),
+            || EnvFilter::new(format!("{level},object_store=warn")),
             |value| EnvFilter::new(value.to_string_lossy()),
         );
         let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
