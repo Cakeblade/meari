@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -96,31 +96,6 @@ pub(super) fn remote_mismatch(registered: &RemoteIdentity, configured: &RemoteId
         configured.endpoint(),
         configured.bucket()
     )
-}
-
-pub(super) fn lock_vault(state_dir: &Path, vault_id: &str) -> CommandResult<File> {
-    let locks = state_dir.join("locks");
-    fs::create_dir_all(&locks).map_err(|error| {
-        format!(
-            "could not create lock directory {}: {error}",
-            locks.display()
-        )
-    })?;
-    let path = locks.join(format!("{vault_id}.lock"));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|error| format!("could not open lock file {}: {error}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(format!(
-            "vault {vault_id} is locked by another meari process"
-        )),
-        Err(TryLockError::Error(error)) => Err(format!("could not lock vault {vault_id}: {error}")),
-    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,13 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::CommandResult;
+
+pub(super) fn now_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+        Err(error) => i64::try_from(error.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
+    }
+}
 
 pub(super) fn format_utc(timestamp_ms: i64) -> CommandResult<String> {
     let seconds = timestamp_ms.div_euclid(1_000);

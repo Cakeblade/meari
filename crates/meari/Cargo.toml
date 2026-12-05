@@ -19,6 +19,7 @@ meari-engine.workspace = true
 meari-index.workspace = true
 meari-storage.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "signal"] }
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

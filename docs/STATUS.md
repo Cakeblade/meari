@@ -74,7 +74,7 @@
      * [완료] M2-d 동기화 라운드 (`SyncEngine::sync_once`, 순수 판단 `round/`, 이름 검증 `meari-core::names`, 외부 검토 반영 d-03). 워크스페이스 테스트 184개, 장애 주입 통합 테스트 포함
      * [완료] M2-e CLI와 실제 R2 수동 확인 (`meari vault add/list`·`sync --accept`·`inspect-manifest`, 볼트 경로 검사 보강). 워크스페이스 테스트 212개, WSL Linux에서도 통과. 실제 R2에서 점검표 6개(Windows 기기 둘 + Linux 기기 하나) 통과
    * **현재 위치 (2026-11-29)**
-     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(외부 검토 반영). M3-e 시작 승인을 기다리는 중이다.
+     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(커밋 `4f440f8`). M3-e 완료(외부 리뷰 P2·P3 반영, 커밋 전). 커밋과 M3-f(실제 환경 확인) 시작 승인을 기다리는 중이다.
      * Linux 확인: 이 PC의 WSL2 Ubuntu 22.04에 Rust와 C 컴파일러가 있다. 저장소 `.cargo/config.toml`의 Windows `target-dir`은 `CARGO_TARGET_DIR=$HOME/.cache/meari-target`으로 덮어 쓴다. Linux 전용 테스트는 Windows에서 컴파일되지 않으므로, 단계마다 WSL에서도 `cargo test --workspace`를 돌린다.
      * 운영 변경 (2026-11-28): 워커 모델을 `gpt-6.2-sol`로 바꿨다. 린트를 보강했다(rust-magic-linter 참고, 채택·비채택 이유는 [engineering-rules.md](./engineering-rules.md) §7.2). 워커 하네스가 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`, `CARGO_HOME`의 cargo 설정)을 되돌리고, 워커가 새로 단 `#[expect]`를 리드에게 알린다.
      * 실제 R2 테스트: 사용자 환경 변수 `MEARI_S3_TEST_*`(이 PC에 설정됨)로 `cargo test -p meari-storage --test contract_s3_store -- --ignored`. 워커 스크립트는 이 변수들을 Codex에 넘기지 않는다.
@@ -95,8 +95,8 @@
      * [완료] M3-b 라운드 보강 (`sync_once_with`, 병렬 전송 8·2, 취소 경계, 미룬 키, 충돌 사본 목록, 외부 검토 반영). 워크스페이스 테스트 242개
      * [완료] M3-c 스케줄러와 결과 규칙 (순수 상태 기계, 오류 분류, 라운드 결과 기록, 외부 검토 반영). 워크스페이스 테스트 269개
      * [완료] M3-d 데몬 런타임 (감시자 `notify` 9.0, 잠금 함수, 볼트 작업 루프, 감독자, 외부 검토 반영). 워크스페이스 테스트 306개
-     * M3-e CLI (`daemon`·`status`·`inbox`) ← **다음 차례 (사용자 승인 대기)**
-     * M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개)
+     * [완료] M3-e CLI (`daemon`·`status`·`inbox`, `sync` 결과 기록, 사용 안내 docs/usage.md). 워크스페이스 테스트 320개(Windows)·321개(Linux)
+     * M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개) ← **다음 차례 (사용자 승인 대기)**
    * **M4:** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
 
 ---

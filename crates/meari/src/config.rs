@@ -1,10 +1,10 @@
 use std::ffi::OsString;
 
 use meari_core::index::RemoteIdentity;
-use meari_core::names::is_valid_vault_id;
+use meari_core::names::{NameRules, check_name, is_valid_vault_id};
 use meari_storage::s3::{S3Config, SecretString};
 
-use crate::{CommandResult, Host};
+use crate::{CommandResult, Host, report};
 
 const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
 const BUCKET: &str = "MEARI_S3_BUCKET";
@@ -72,10 +72,16 @@ fn flag_or_var(
 }
 
 pub(super) fn sync_settings(host: &dyn Host) -> CommandResult<(S3Config, String)> {
-    let device = text_var(host, DEVICE_NAME)?;
-    let config = storage_settings(host, device.is_none())?;
-    let device = device.ok_or_else(|| missing_settings(&[DEVICE_NAME]))?;
-    Ok((config, device))
+    let device_name = text_var(host, DEVICE_NAME)?;
+    let config = storage_settings(host, device_name.is_none())?;
+    let device_name = device_name.ok_or_else(|| missing_settings(&[DEVICE_NAME]))?;
+    check_name(&device_name, NameRules::Windows).map_err(|problem| {
+        format!(
+            "invalid device name {device_name:?}: {}",
+            report::name_problem(problem)
+        )
+    })?;
+    Ok((config, device_name))
 }
 
 pub(super) fn inspect_settings(host: &dyn Host) -> CommandResult<S3Config> {

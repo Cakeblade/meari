@@ -1,0 +1,324 @@
+//! Shared setup for the `meari` command-line contract tests: a fake host that supplies the
+//! environment and a shared in-memory store, so two "devices" are two state folders and two
+//! vault folders, and helpers that run `meari::run` in-process.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use meari::{EXIT_ERROR, EXIT_OK, Host, ShutdownSignal};
+use meari_core::model::{join_rel_path, manifest_object_key};
+use meari_core::storage::{ManifestCodec as _, ObjectStore, StorageError};
+use meari_index::sqlite::SqliteStateIndex;
+use meari_storage::codec::EnvelopeManifestCodec;
+use meari_storage::memory::InMemoryObjectStore;
+use meari_storage::s3::S3Config;
+use tokio::io::AsyncReadExt as _;
+use tokio_util::sync::CancellationToken;
+
+pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+pub const VAULT: &str = "papers";
+pub const ENDPOINT: &str = "https://account.r2.example.com";
+pub const BUCKET: &str = "meari-test";
+pub const ACCESS_KEY: &str = "access-key-id";
+pub const SECRET: &str = "secret-value-that-must-never-be-printed";
+
+/// The non-secret parts of an `S3Config` the command line passed to `Host::open_store`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedStore {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_matches: bool,
+    pub allow_http: bool,
+}
+
+pub struct FakeHost {
+    pub vars: HashMap<String, OsString>,
+    pub store: Arc<InMemoryObjectStore>,
+    pub opened: Mutex<Vec<OpenedStore>>,
+    /// Cancelling it is the stop signal; `None` never signals.
+    pub stop: Option<CancellationToken>,
+}
+
+impl Host for FakeHost {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.vars.get(name).cloned()
+    }
+
+    fn shutdown_signal(&self) -> ShutdownSignal {
+        match &self.stop {
+            Some(stop) => Box::pin(stop.clone().cancelled_owned()),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
+        let secret_matches = config.secret_access_key.expose() == SECRET;
+        let opened = OpenedStore {
+            endpoint: config.endpoint,
+            region: config.region,
+            bucket: config.bucket,
+            access_key_id: config.access_key_id,
+            secret_matches,
+            allow_http: config.allow_http,
+        };
+        self.opened
+            .lock()
+            .map_err(|_| StorageError::Other("poisoned".to_owned()))?
+            .push(opened);
+        Ok(Arc::<InMemoryObjectStore>::clone(&self.store))
+    }
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub code: u8,
+    pub stdout: String,
+    pub stderr: String,
+    pub opened: Vec<OpenedStore>,
+}
+
+impl Output {
+    pub fn all_text(&self) -> String {
+        format!("{}{}", self.stdout, self.stderr)
+    }
+}
+
+pub fn sync_vars(device: &str) -> HashMap<String, OsString> {
+    [
+        ("MEARI_S3_ENDPOINT", ENDPOINT),
+        ("MEARI_S3_BUCKET", BUCKET),
+        ("MEARI_S3_ACCESS_KEY_ID", ACCESS_KEY),
+        ("MEARI_S3_SECRET_ACCESS_KEY", SECRET),
+        ("MEARI_DEVICE_NAME", device),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), OsString::from(value)))
+    .collect()
+}
+
+pub fn os_args(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+/// `meari --state-dir <state> <args>`.
+pub fn state_args(state: &Path, rest: &[&str]) -> Vec<OsString> {
+    let mut command_line = vec![
+        OsString::from("meari"),
+        OsString::from("--state-dir"),
+        state.as_os_str().to_owned(),
+    ];
+    command_line.extend(rest.iter().map(OsString::from));
+    command_line
+}
+
+pub async fn run_meari(
+    store: &Arc<InMemoryObjectStore>,
+    vars: HashMap<String, OsString>,
+    argv: Vec<OsString>,
+) -> TestResult<Output> {
+    run_meari_until(store, vars, argv, None).await
+}
+
+/// `run_meari` whose stop signal fires when `stop` is cancelled.
+pub async fn run_meari_until(
+    store: &Arc<InMemoryObjectStore>,
+    vars: HashMap<String, OsString>,
+    argv: Vec<OsString>,
+    stop: Option<CancellationToken>,
+) -> TestResult<Output> {
+    let host = FakeHost {
+        vars,
+        store: Arc::clone(store),
+        opened: Mutex::new(Vec::new()),
+        stop,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = meari::run(argv, &host, &mut stdout, &mut stderr).await;
+    let opened = host.opened.into_inner().map_err(|_| "poisoned")?;
+    Ok(Output {
+        code,
+        stdout: String::from_utf8(stdout)?,
+        stderr: String::from_utf8(stderr)?,
+        opened,
+    })
+}
+
+/// Checks `check` every 100 ms until it holds, for at most `limit` of real time.
+pub async fn eventually(
+    what: &str,
+    limit: Duration,
+    mut check: impl AsyncFnMut() -> TestResult<bool>,
+) -> TestResult {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if check().await? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("{what}: not within {limit:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Relative paths of the files in `vault_id`'s remote manifest (empty when there is none).
+pub async fn remote_files(
+    store: &InMemoryObjectStore,
+    vault_id: &str,
+) -> TestResult<BTreeSet<String>> {
+    let (_, mut stream) = match store.get_stream(&manifest_object_key(vault_id)).await {
+        Ok(object) => object,
+        Err(StorageError::NotFound) => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await?;
+    let manifest = EnvelopeManifestCodec::default().decode(&bytes)?;
+    Ok(manifest
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_dir)
+        .map(|entry| join_rel_path(&entry.parent_dir, &entry.name))
+        .collect())
+}
+
+pub fn path_str(path: &Path) -> TestResult<&str> {
+    path.to_str().ok_or_else(|| "non-UTF-8 path".into())
+}
+
+/// The form `vault add` stores: canonical, without the Windows extended-length prefix.
+pub fn normalized(path: &Path) -> TestResult<String> {
+    let canonical = std::fs::canonicalize(path)?;
+    let text = path_str(&canonical)?;
+    Ok(match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+    })
+}
+
+pub fn entry_count(dir: &Path) -> TestResult<usize> {
+    Ok(std::fs::read_dir(dir)?.count())
+}
+
+pub fn approval_token(output: &Output) -> TestResult<String> {
+    output
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("approval token: "))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no approval token in {output:?}").into())
+}
+
+/// Exit 1 with a message, before the store was opened, and without printing the secret.
+pub fn expect_refusal(output: &Output, mentions: &[&str]) -> TestResult {
+    if output.code != EXIT_ERROR {
+        return Err(format!("expected exit code 1: {output:?}").into());
+    }
+    if output.stderr.trim().is_empty() {
+        return Err(format!("expected an error message: {output:?}").into());
+    }
+    if !output.opened.is_empty() {
+        return Err(format!("the store was opened: {output:?}").into());
+    }
+    if output.all_text().contains(SECRET) {
+        return Err("the secret was printed".into());
+    }
+    for mention in mentions {
+        if !output.stderr.contains(mention) {
+            return Err(format!("stderr does not mention {mention:?}: {output:?}").into());
+        }
+    }
+    Ok(())
+}
+
+/// One device: its own state folder, vault folder, and environment, sharing a store.
+pub struct Device {
+    pub state: tempfile::TempDir,
+    pub vault: tempfile::TempDir,
+    pub store: Arc<InMemoryObjectStore>,
+    pub vars: HashMap<String, OsString>,
+}
+
+impl Device {
+    pub fn new(name: &str, store: &Arc<InMemoryObjectStore>) -> TestResult<Self> {
+        Ok(Self {
+            state: tempfile::tempdir()?,
+            vault: tempfile::tempdir()?,
+            store: Arc::clone(store),
+            vars: sync_vars(name),
+        })
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        self.state.path()
+    }
+
+    pub fn vault_dir(&self) -> &Path {
+        self.vault.path()
+    }
+
+    pub async fn run(&self, args: &[&str]) -> TestResult<Output> {
+        self.run_with(&[], args).await
+    }
+
+    /// Runs a long-running command (the daemon) until `stop` is cancelled.
+    pub async fn run_until(&self, args: &[&str], stop: CancellationToken) -> TestResult<Output> {
+        run_meari_until(
+            &self.store,
+            self.vars.clone(),
+            state_args(self.state_dir(), args),
+            Some(stop),
+        )
+        .await
+    }
+
+    /// Runs with environment changes: `Some` sets a variable and `None` removes it.
+    pub async fn run_with(
+        &self,
+        changes: &[(&str, Option<&str>)],
+        args: &[&str],
+    ) -> TestResult<Output> {
+        let mut vars = self.vars.clone();
+        for (name, value) in changes {
+            match value {
+                Some(value) => {
+                    vars.insert((*name).to_owned(), OsString::from(value));
+                }
+                None => {
+                    vars.remove(*name);
+                }
+            }
+        }
+        run_meari(&self.store, vars, state_args(self.state_dir(), args)).await
+    }
+
+    pub async fn add(&self) -> TestResult {
+        let output = self
+            .run(&["vault", "add", VAULT, path_str(self.vault_dir())?])
+            .await?;
+        if output.code != EXIT_OK {
+            return Err(format!("vault add failed: {output:?}").into());
+        }
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> TestResult<Output> {
+        self.run(&["sync", VAULT]).await
+    }
+
+    pub fn write(&self, rel: &str, bytes: &[u8]) -> TestResult {
+        std::fs::write(self.vault_dir().join(rel), bytes)?;
+        Ok(())
+    }
+
+    pub fn index(&self) -> TestResult<SqliteStateIndex> {
+        Ok(SqliteStateIndex::open(self.state_dir().join("state.db"))?)
+    }
+}

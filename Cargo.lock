@@ -1142,6 +1142,7 @@ dependencies = [
  "meari-storage",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

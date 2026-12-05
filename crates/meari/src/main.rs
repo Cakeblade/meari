@@ -1,29 +1,31 @@
 //! Meari command-line entry point.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use meari::{Host, SystemHost};
-use tracing_subscriber::EnvFilter;
+use meari::{EXIT_ERROR, SystemHost};
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let filter = SystemHost.var_os("RUST_LOG").map_or_else(
-        || EnvFilter::new("warn"),
-        |value| EnvFilter::new(value.to_string_lossy()),
-    );
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .init();
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            drop(writeln!(
+                io::stderr(),
+                "error: could not create the Tokio runtime: {error}"
+            ));
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
 
-    ExitCode::from(
-        meari::run(
-            std::env::args_os(),
-            &SystemHost,
-            &mut io::stdout(),
-            &mut io::stderr(),
-        )
-        .await,
-    )
+    let code = runtime.block_on(meari::run(
+        std::env::args_os(),
+        &SystemHost,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    ));
+    runtime.shutdown_background();
+    ExitCode::from(code)
 }

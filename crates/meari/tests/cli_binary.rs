@@ -4,7 +4,8 @@
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -107,11 +108,16 @@ fn the_binary_exits_with_the_documented_codes() -> TestResult {
     let version = meari(state.path()).arg("--version").output()?;
     assert_eq!(version.status.code(), Some(0), "{version:?}");
     assert!(text(&version.stdout).contains("meari"), "{version:?}");
-    // Commands that later milestones implement say so instead of pretending to succeed.
-    for command in ["daemon", "status"] {
-        let output = meari(state.path()).arg(command).output()?;
-        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
-    }
+    // The daemon needs the settings too (or says it is not implemented yet, before M3-e-02).
+    let daemon = meari(state.path()).arg("daemon").output()?;
+    assert_eq!(daemon.status.code(), Some(1), "{daemon:?}");
+    // `status` needs no settings and reads an empty state folder without creating anything.
+    let status = meari(state.path()).arg("status").output()?;
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    assert_eq!(
+        text(&status.stdout),
+        "daemon: not running\nno vaults registered\n"
+    );
     Ok(())
 }
 
@@ -144,19 +150,36 @@ fn respond_forbidden(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }
 
+/// Settings for a store at `endpoint`.
+fn settings(endpoint: &str) -> [(&'static str, &str); 5] {
+    [
+        ("MEARI_S3_ENDPOINT", endpoint),
+        ("MEARI_S3_BUCKET", BUCKET),
+        ("MEARI_S3_ACCESS_KEY_ID", "access-key-id"),
+        ("MEARI_S3_SECRET_ACCESS_KEY", SECRET),
+        ("MEARI_DEVICE_NAME", "pc-a"),
+    ]
+}
+
+/// Checks `ready` every 100 ms for at most `limit`.
+fn wait_for(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ready()
+}
+
 #[test]
 fn a_refusing_store_fails_cleanly_without_printing_the_secret() -> TestResult {
     let state = tempfile::tempdir()?;
     let vault = tempfile::tempdir()?;
     // Plain HTTP is allowed because the endpoint is a loopback address.
     let endpoint = forbidding_endpoint()?;
-    let settings = [
-        ("MEARI_S3_ENDPOINT", endpoint.as_str()),
-        ("MEARI_S3_BUCKET", BUCKET),
-        ("MEARI_S3_ACCESS_KEY_ID", "access-key-id"),
-        ("MEARI_S3_SECRET_ACCESS_KEY", SECRET),
-        ("MEARI_DEVICE_NAME", "pc-a"),
-    ];
+    let settings = settings(&endpoint);
     let added = meari(state.path())
         .args(["vault", "add", "papers"])
         .arg(vault.path())
@@ -185,5 +208,106 @@ fn a_refusing_store_fails_cleanly_without_printing_the_secret() -> TestResult {
             "the secret was printed"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn the_daemon_writes_its_log_to_the_log_file() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let log = state.path().join("daemon.log");
+    let endpoint = forbidding_endpoint()?;
+    let mut daemon = meari(state.path())
+        .args(["daemon", "--log-file"])
+        .arg(&log)
+        .envs(settings(&endpoint))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The daemon logs at info level by default; with no vault it never contacts the store.
+    let logged = wait_for(Duration::from_secs(10), || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("INFO"))
+    });
+    daemon.kill()?;
+    let killed = daemon.wait()?;
+    assert!(
+        logged,
+        "nothing was logged to {}; the daemon ended with {killed}",
+        log.display()
+    );
+    assert!(
+        !std::fs::read_to_string(&log)?.contains(SECRET),
+        "the secret was logged"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_daemon_that_cannot_start_says_why_in_its_log_and_leaves_no_state() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let log = state.path().join("daemon.log");
+    // Plain HTTP to a host that is not a loopback address is refused when the store is built.
+    let output = meari(state.path())
+        .args(["daemon", "--log-file"])
+        .arg(&log)
+        .envs(settings("http://storage.example.com"))
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("could not open remote store"),
+        "{output:?}"
+    );
+    let logged = std::fs::read_to_string(&log)?;
+    assert!(
+        logged.contains("could not open remote store"),
+        "the log does not say why: {logged:?}"
+    );
+    assert!(!logged.contains(SECRET), "the secret was logged");
+    assert!(
+        !state.path().join("state.db").exists(),
+        "a daemon that never started created a state database"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daemon_stops_cleanly_on_sigterm() -> TestResult {
+    use meari_engine::lock::daemon_running;
+
+    let state = tempfile::tempdir()?;
+    let endpoint = forbidding_endpoint()?;
+    let mut daemon = meari(state.path())
+        .arg("daemon")
+        .envs(settings(&endpoint))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = wait_for(Duration::from_secs(10), || {
+        daemon_running(state.path()).unwrap_or(false)
+    });
+    let signalled = Command::new("kill")
+        .args(["-TERM", &daemon.id().to_string()])
+        .status()?;
+    let mut exited = None;
+    let finished = wait_for(Duration::from_secs(10), || {
+        exited = daemon.try_wait().ok().flatten();
+        exited.is_some()
+    });
+    if !finished {
+        daemon.kill()?;
+    }
+    assert!(started, "the daemon never took its lock");
+    assert!(signalled.success(), "kill failed: {signalled}");
+    assert_eq!(
+        exited.and_then(|status| status.code()),
+        Some(0),
+        "{exited:?}"
+    );
+    assert!(
+        !daemon_running(state.path())?,
+        "the lock goes with the daemon"
+    );
     Ok(())
 }

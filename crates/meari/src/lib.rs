@@ -1,20 +1,30 @@
-//! Meari command line: vault registration, one-shot sync, and manifest inspection (M2).
+//! Meari command line: vault registration, sync, daemon, status, inbox, and manifest inspection.
 
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::{self, Write};
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use clap::Parser as _;
 use meari_core::storage::{ObjectStore, StorageError};
 use meari_storage::s3::{S3Config, S3ObjectStore};
+use tracing_subscriber::EnvFilter;
 
 mod args;
 mod config;
+mod daemon;
+mod inbox;
 mod inspect;
 mod paths;
 mod report;
+#[cfg(any(windows, unix))]
+mod signal;
 mod state;
+mod status;
 mod sync;
 mod timestamp;
 mod vault;
@@ -32,14 +42,30 @@ pub const EXIT_USAGE: u8 = 2;
 /// The sync round stopped before changing anything and needs `--accept <token>`.
 pub const EXIT_NEEDS_APPROVAL: u8 = 3;
 
-/// What the command line needs from its surroundings: environment variables and a way to
-/// reach the remote store. Tests substitute both.
+/// Resolves when a long-running command should stop.
+pub type ShutdownSignal = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// What the command line needs from its surroundings: environment variables, a way to reach
+/// the remote store, the stop signal, and logging. Tests substitute them.
 pub trait Host {
     /// Looks up an environment variable (`std::env::var_os` in the real binary).
     fn var_os(&self, name: &str) -> Option<OsString>;
 
-    /// Builds the remote store for `sync` and `inspect-manifest --vault`.
+    /// Builds the remote store for `sync`, `daemon`, and `inspect-manifest --vault`.
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
+
+    /// Resolves when `meari daemon` should stop: Ctrl+C or Ctrl+Break on Windows (also closing
+    /// the console, logging off, or shutting down), SIGINT or SIGTERM on Linux. The default
+    /// never resolves.
+    fn shutdown_signal(&self) -> ShutdownSignal {
+        Box::pin(std::future::pending())
+    }
+
+    /// Starts this process's logging. `RUST_LOG` overrides `level`; with `file`, the log is
+    /// appended to that file instead of stderr. The default does nothing.
+    fn start_logging(&self, _level: &str, _file: Option<&Path>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The real process environment and the S3 store.
@@ -53,6 +79,30 @@ impl Host for SystemHost {
 
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
         Ok(Arc::new(S3ObjectStore::new(config)?))
+    }
+
+    #[cfg(any(windows, unix))]
+    fn shutdown_signal(&self) -> ShutdownSignal {
+        signal::shutdown_signal()
+    }
+
+    fn start_logging(&self, level: &str, file: Option<&Path>) -> Result<(), String> {
+        let filter = self.var_os("RUST_LOG").map_or_else(
+            || EnvFilter::new(level),
+            |value| EnvFilter::new(value.to_string_lossy()),
+        );
+        let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+        let result = if let Some(path) = file {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| format!("could not open log file {}: {error}", path.display()))?;
+            subscriber.with_ansi(false).with_writer(file).try_init()
+        } else {
+            subscriber.with_writer(io::stderr).try_init()
+        };
+        result.map_err(|error| format!("could not start logging: {error}"))
     }
 }
 
@@ -68,7 +118,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let cli = match Cli::try_parse_from(args).and_then(Cli::validate) {
         Ok(cli) => cli,
         Err(error) => {
             let message = error.to_string();
@@ -81,9 +131,26 @@ where
         }
     };
 
+    let (level, log_file) = if let Command::Daemon(options) = &cli.command {
+        ("info", options.log_file.as_deref())
+    } else {
+        ("warn", None)
+    };
+    if let Err(message) = host.start_logging(level, log_file) {
+        return write_message(stderr, format_args!("error: {message}"), EXIT_ERROR);
+    }
+    // A daemon started by a service manager may have no visible stderr; its log file then
+    // also says why it stopped.
+    let log_failure = log_file.is_some();
+
     match execute(cli, host, stdout).await {
         Ok(code) => code,
-        Err(message) => write_message(stderr, format_args!("error: {message}"), EXIT_ERROR),
+        Err(message) => {
+            if log_failure {
+                tracing::error!("meari daemon failed: {message}");
+            }
+            write_message(stderr, format_args!("error: {message}"), EXIT_ERROR)
+        }
     }
 }
 
@@ -106,8 +173,9 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
         Command::InspectManifest(input) => {
             inspect::run(host, state_dir, input, stdout).await?;
         }
-        Command::Daemon => return Err("daemon is not implemented yet".to_owned()),
-        Command::Status => return Err("status is not implemented yet".to_owned()),
+        Command::Daemon(input) => daemon::run(host, state_dir, &input).await?,
+        Command::Status => status::run(host, state_dir, stdout).await?,
+        Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,
     }
     Ok(EXIT_OK)
 }

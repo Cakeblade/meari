@@ -2,8 +2,8 @@ use std::fmt::{self, Display, Formatter};
 use std::io::{self, Write};
 
 use meari_core::names::NameProblem;
-use meari_core::policy::HoldReason;
-use meari_engine::round::{ApprovalReason, SkipReason, SkippedEntry};
+use meari_engine::daemon::outcome::describe_approval_reason;
+use meari_engine::round::{SkipReason, SkippedEntry};
 use meari_engine::sync::{SyncOutcome, SyncReport};
 
 use crate::{EXIT_NEEDS_APPROVAL, EXIT_OK};
@@ -26,7 +26,7 @@ pub(super) fn write_sync(out: &mut dyn Write, id: &str, report: &SyncReport) -> 
         SyncOutcome::NeedsApproval { reasons, token } => {
             writeln!(out, "approval needed for {id}; nothing was changed")?;
             for reason in reasons {
-                writeln!(out, "  {}", ApprovalMessage(reason))?;
+                writeln!(out, "  {}", describe_approval_reason(reason))?;
             }
             write_skipped(out, &report.skipped, &report.unrepresentable)?;
             writeln!(out, "approval token: {token}")?;
@@ -53,49 +53,6 @@ fn write_skipped(
         writeln!(out, "skipped {path}: name is not valid UTF-8")?;
     }
     Ok(())
-}
-
-struct ApprovalMessage<'a>(&'a ApprovalReason);
-
-impl Display for ApprovalMessage<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            ApprovalReason::EmptyLocal { base_count } => {
-                write!(
-                    f,
-                    "local folder is empty but {base_count} entries were synced before"
-                )
-            }
-            ApprovalReason::EmptyRemote { base_count } => {
-                write!(
-                    f,
-                    "remote manifest is empty but {base_count} entries were synced before"
-                )
-            }
-            ApprovalReason::Hold {
-                reason,
-                affected_count,
-                affected_bytes,
-                summary_path,
-            } => {
-                let label = match reason {
-                    HoldReason::MassCreate => "mass create",
-                    HoldReason::MassUploadBytes => "mass upload",
-                    HoldReason::MassDelete => "mass delete",
-                };
-                // `summary_path` is the common parent folder of the affected entries.
-                let place = if summary_path.is_empty() {
-                    "the vault root"
-                } else {
-                    summary_path.as_str()
-                };
-                write!(
-                    f,
-                    "{label}: {affected_count} entries, {affected_bytes} bytes under {place}"
-                )
-            }
-        }
-    }
 }
 
 struct SkipMessage<'a>(&'a SkipReason);
@@ -142,6 +99,9 @@ pub(super) fn name_problem(problem: NameProblem) -> String {
 
 #[cfg(test)]
 mod tests {
+    use meari_core::policy::HoldReason;
+    use meari_engine::round::ApprovalReason;
+
     use super::*;
 
     #[test]
@@ -189,11 +149,11 @@ mod tests {
         let local = ApprovalReason::EmptyLocal { base_count: 1 };
         let remote = ApprovalReason::EmptyRemote { base_count: 2 };
         assert_eq!(
-            ApprovalMessage(&local).to_string(),
+            describe_approval_reason(&local),
             "local folder is empty but 1 entries were synced before"
         );
         assert_eq!(
-            ApprovalMessage(&remote).to_string(),
+            describe_approval_reason(&remote),
             "remote manifest is empty but 2 entries were synced before"
         );
         for (reason, label) in [
@@ -208,7 +168,7 @@ mod tests {
                 summary_path: "docs/old".to_owned(),
             };
             assert_eq!(
-                ApprovalMessage(&hold).to_string(),
+                describe_approval_reason(&hold),
                 format!("{label}: 250 entries, 1048576 bytes under docs/old")
             );
         }
@@ -219,7 +179,7 @@ mod tests {
             summary_path: String::new(),
         };
         assert_eq!(
-            ApprovalMessage(&at_root).to_string(),
+            describe_approval_reason(&at_root),
             "mass delete: 211 entries, 1572 bytes under the vault root"
         );
     }
