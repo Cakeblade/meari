@@ -15,14 +15,7 @@ use super::{DaemonContext, DaemonError, run_vault};
 use crate::lock::{LockError, LockGuard, lock_daemon};
 use crate::sync::EngineError;
 
-pub(super) async fn run(
-    context: Arc<DaemonContext>,
-    shutdown: CancellationToken,
-) -> Result<(), DaemonError> {
-    let _lock = take_lock(&context).await?;
-    let cleared = clear_approval_requests(&context).await?;
-    tracing::info!(cleared, "cleared outstanding approval requests");
-
+pub(super) async fn run(context: Arc<DaemonContext>, shutdown: CancellationToken) {
     let (resumed, _receiver) = watch::channel(0u64);
     let mut supervisor = Supervisor {
         context,
@@ -34,10 +27,9 @@ pub(super) async fn run(
         remote_mismatches: HashSet::new(),
     };
     supervisor.run().await;
-    Ok(())
 }
 
-async fn take_lock(context: &DaemonContext) -> Result<LockGuard, DaemonError> {
+pub(super) async fn take_lock(context: &DaemonContext) -> Result<LockGuard, DaemonError> {
     let state_dir = context.state_dir.clone();
     let wait = context.config.lock_wait;
     let result = spawn_blocking(move || lock_daemon(&state_dir, wait))
@@ -50,7 +42,7 @@ async fn take_lock(context: &DaemonContext) -> Result<LockGuard, DaemonError> {
     }
 }
 
-async fn clear_approval_requests(context: &DaemonContext) -> Result<usize, IndexError> {
+pub(super) async fn clear_approval_requests(context: &DaemonContext) -> Result<usize, IndexError> {
     let inbox = Arc::clone(&context.inbox);
     spawn_blocking(move || inbox.clear_approval_requests())
         .await

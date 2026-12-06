@@ -17,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 mod args;
 mod config;
 mod daemon;
+pub mod discovery;
 mod inbox;
 mod inspect;
 mod paths;
@@ -29,6 +30,7 @@ mod sync;
 mod timestamp;
 mod trash;
 mod vault;
+pub mod web;
 
 use args::{Cli, Command, TrashCommand, VaultCommand};
 

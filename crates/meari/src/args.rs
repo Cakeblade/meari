@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, Error, Parser, Subcommand};
+use meari_core::api::DEFAULT_HTTP_PORT;
 
 #[derive(Parser)]
 #[command(
@@ -135,6 +136,16 @@ pub(super) struct Daemon {
     /// Append daemon logs to this file.
     #[arg(long, value_name = "PATH")]
     pub(super) log_file: Option<PathBuf>,
+    /// HTTP port on 127.0.0.1 (1024 to 65535, or 0 to let the OS choose).
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_HTTP_PORT, value_parser = http_port)]
+    pub(super) http_port: u16,
+}
+
+fn http_port(value: &str) -> Result<u16, String> {
+    match value.parse::<u16>() {
+        Ok(port @ (0 | 1024..=u16::MAX)) => Ok(port),
+        Ok(_) | Err(_) => Err("use 0 or a port between 1024 and 65535".to_owned()),
+    }
 }
 
 #[derive(Args)]

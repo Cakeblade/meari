@@ -32,15 +32,16 @@ async fn quick(command: impl Future<Output = TestResult<Output>>) -> TestResult<
         .map_err(|_| "the command did not return within 10 s")?
 }
 
-/// Runs `body` next to `meari daemon <flags>` on `device`, then sends the stop signal; returns
-/// the daemon's output.
+/// Runs `body` next to `meari daemon --http-port 0 <flags>` on `device`, then sends the stop
+/// signal; returns the daemon's output. Port 0 keeps parallel tests (and a real daemon on this
+/// machine) off the default port.
 async fn alongside_daemon(
     device: &Device,
     flags: &[&str],
     body: impl AsyncFnOnce() -> TestResult,
 ) -> TestResult<Output> {
     let stop = CancellationToken::new();
-    let mut args = vec!["daemon"];
+    let mut args = vec!["daemon", "--http-port", "0"];
     args.extend_from_slice(flags);
     let daemon = device.run_until(&args, stop.clone());
     let driver = async {

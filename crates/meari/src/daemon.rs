@@ -1,19 +1,29 @@
+mod files;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use meari_core::api::{DISCOVERY_FILE, HttpDiscovery};
 use meari_core::builtin::DefaultPathFilter;
 use meari_core::index::RemoteIdentity;
 use meari_core::policy::SafetyThresholds;
-use meari_engine::daemon::runtime::{DaemonContext, DaemonError, RuntimeConfig, run_daemon};
+use meari_engine::daemon::runtime::{
+    DaemonContext, PollRequests, RuntimeConfig, run_daemon_with_lock,
+};
 use meari_engine::daemon::watch::NotifySource;
+use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_daemon};
 use meari_engine::sync::TransferLimits;
 use meari_index::sqlite::SqliteStateIndex;
+use tokio::net::TcpListener;
+use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::args::Daemon;
-use crate::{CommandResult, Host, ShutdownSignal, config, state, sync};
+use crate::web::{self, ApiToken, WebContext};
+use crate::{CommandResult, Host, ShutdownSignal, config, state, sync, timestamp};
 
 pub(super) async fn run(
     host: &dyn Host,
@@ -29,35 +39,38 @@ pub(super) async fn run(
         .map_err(|error| format!("could not open remote store: {error}"))?;
     let index = Arc::new(open_index(state_dir.clone()).await?);
 
-    let context = DaemonContext {
+    let context = Arc::new(DaemonContext {
         engine: Arc::new(sync::engine(Arc::clone(&index), store)),
         inbox: index,
         events: Arc::new(NotifySource::new(Arc::new(DefaultPathFilter))),
-        state_dir: state_dir.clone(),
+        state_dir,
         device_name,
         remote,
         safety_limits: SafetyThresholds::default(),
         transfers: TransferLimits::new(8, 2),
+        poll_requests: PollRequests::new(),
         config: runtime_config(input),
-    };
-    serve(context, host.shutdown_signal())
-        .await
-        .map_err(|error| daemon_error(&error, &state_dir))
+    });
+    serve(context, input.http_port, host.shutdown_signal()).await
 }
 
 async fn open_index(state_dir: PathBuf) -> CommandResult<SqliteStateIndex> {
-    tokio::task::spawn_blocking(move || {
+    spawn_blocking(move || {
         fs::create_dir_all(&state_dir).map_err(|error| {
             format!(
                 "could not create state directory {}: {error}",
                 state_dir.display()
             )
         })?;
-        SqliteStateIndex::open(state_dir.join("state.db"))
-            .map_err(|error| format!("state database error: {error}"))
+        open_state_database(&state_dir)
     })
     .await
     .map_err(|error| format!("could not prepare daemon state: {error}"))?
+}
+
+fn open_state_database(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
+    SqliteStateIndex::open(state_dir.join("state.db"))
+        .map_err(|error| format!("state database error: {error}"))
 }
 
 fn runtime_config(input: &Daemon) -> RuntimeConfig {
@@ -76,31 +89,124 @@ fn runtime_config(input: &Daemon) -> RuntimeConfig {
     config
 }
 
-async fn serve(context: DaemonContext, shutdown_signal: ShutdownSignal) -> Result<(), DaemonError> {
+async fn serve(
+    context: Arc<DaemonContext>,
+    http_port: u16,
+    shutdown_signal: ShutdownSignal,
+) -> CommandResult<()> {
+    let (lock, token, index) = prepare_http(&context).await?;
+    let listener = TcpListener::bind(("127.0.0.1", http_port))
+        .await
+        .map_err(|error| format!("could not bind 127.0.0.1:{http_port}: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("could not get the address for 127.0.0.1:{http_port}: {error}"))?;
+    let port = address.port();
+
+    let shutdown = CancellationToken::new();
+    let tasks = TaskTracker::new();
+    let web_index = Arc::clone(&index);
+    let router = web::router(WebContext {
+        daemon: Arc::clone(&context),
+        index: web_index,
+        inbox: index,
+        port,
+        token,
+        shutdown: shutdown.clone(),
+        tasks: tasks.clone(),
+    });
+    let lock = publish_discovery(context.state_dir.clone(), port, lock).await?;
+
     tracing::info!("starting meari daemon");
-    let stop = CancellationToken::new();
-    let daemon = run_daemon(Arc::new(context), stop.clone());
-    tokio::pin!(daemon);
-    let result = tokio::select! {
-        biased;
-        () = shutdown_signal => {
-            tracing::info!("received daemon shutdown signal");
-            stop.cancel();
-            daemon.await
+    tracing::info!("listening on {address}");
+    let result = {
+        let daemon = run_daemon_with_lock(Arc::clone(&context), &lock, shutdown.clone());
+        let serving = web::serve_until_stopped(
+            listener,
+            router,
+            daemon,
+            tasks,
+            shutdown.clone(),
+            context.config.shutdown_grace,
+        );
+        tokio::pin!(serving);
+        tokio::select! {
+            biased;
+            () = shutdown_signal => {
+                tracing::info!("received daemon shutdown signal");
+                shutdown.cancel();
+                serving.await
+            }
+            result = &mut serving => result,
         }
-        result = &mut daemon => result,
     };
+    if let Some(Err(error)) = result {
+        tracing::error!(%error, "daemon supervisor failed");
+    }
+    remove_discovery(context.state_dir.clone(), lock).await;
     tracing::info!("meari daemon stopped");
-    result
+    Ok(())
 }
 
-fn daemon_error(error: &DaemonError, state_dir: &Path) -> String {
-    match error {
-        DaemonError::AlreadyRunning => format!(
-            "another meari daemon is already running with state directory {}",
-            state_dir.display()
-        ),
-        DaemonError::Lock(..) | DaemonError::Index(..) => error.to_string(),
+async fn prepare_http(
+    context: &DaemonContext,
+) -> CommandResult<(LockGuard, ApiToken, Arc<SqliteStateIndex>)> {
+    let state_dir = context.state_dir.clone();
+    let inbox = Arc::clone(&context.inbox);
+    spawn_blocking(move || {
+        let lock = lock_daemon(&state_dir, LOCK_WAIT).map_err(|error| match error {
+            LockError::Busy => format!(
+                "another meari daemon is already running with state directory {}",
+                state_dir.display()
+            ),
+            LockError::Io(error) => format!("could not take the daemon lock: {error}"),
+        })?;
+        let path = state_dir.join(DISCOVERY_FILE);
+        files::remove_if_present(&path)
+            .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+
+        let cleared = inbox
+            .clear_approval_requests()
+            .map_err(|error| format!("state database error: {error}"))?;
+        tracing::info!(cleared, "cleared outstanding approval requests");
+
+        let token = files::load_api_token(&state_dir)?;
+        let index = Arc::new(open_state_database(&state_dir)?);
+        Ok((lock, token, index))
+    })
+    .await
+    .map_err(|error| format!("could not prepare daemon HTTP state: {error}"))?
+}
+
+async fn publish_discovery(
+    state_dir: PathBuf,
+    port: u16,
+    lock: LockGuard,
+) -> CommandResult<LockGuard> {
+    let discovery = HttpDiscovery {
+        port,
+        pid: std::process::id(),
+        started_at_ms: timestamp::now_ms(),
+    };
+    spawn_blocking(move || {
+        files::write_discovery(&state_dir, &discovery)?;
+        Ok(lock)
+    })
+    .await
+    .map_err(|error| format!("could not publish daemon discovery file: {error}"))?
+}
+
+async fn remove_discovery(state_dir: PathBuf, lock: LockGuard) {
+    let path = state_dir.join(DISCOVERY_FILE);
+    if let Err(error) = spawn_blocking(move || {
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::warn!(path = %path.display(), %error, "could not remove daemon discovery file");
+        }
+        drop(lock);
+    })
+    .await
+    {
+        tracing::warn!(%error, "could not remove daemon discovery file");
     }
 }
 
@@ -113,6 +219,7 @@ mod tests {
             poll_interval,
             debounce,
             log_file: None,
+            http_port: meari_core::api::DEFAULT_HTTP_PORT,
         }
     }
 

@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use meari_core::index::{RoundRecord, VaultRecord};
 use meari_core::model::manifest_object_key;
-use tokio::sync::watch;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +24,7 @@ pub(super) struct VaultLoop<'a> {
     vault: &'a VaultRecord,
     shutdown: &'a CancellationToken,
     resumed: Option<watch::Receiver<u64>>,
+    poll_requests: Option<broadcast::Receiver<String>>,
     scheduler: VaultScheduler,
     watcher: VaultWatch,
     previous_skips: Vec<SkippedEntry>,
@@ -47,6 +49,7 @@ impl<'a> VaultLoop<'a> {
             vault,
             shutdown,
             resumed: Some(resumed),
+            poll_requests: Some(context.poll_requests.subscribe()),
             scheduler: VaultScheduler::new(context.config.schedule.clone(), now()),
             watcher: VaultWatch::default(),
             previous_skips: Vec::new(),
@@ -142,6 +145,9 @@ impl<'a> VaultLoop<'a> {
                 biased;
                 () = self.watcher.changed(&mut self.scheduler) => {}
                 () = resume_changed(&mut self.resumed) => self.scheduler.resumed(now()),
+                () = poll_requested(&mut self.poll_requests, &self.vault.vault_id) => {
+                    self.scheduler.poll_now(now());
+                }
                 result = &mut round => return result,
             }
         }
@@ -235,6 +241,10 @@ impl<'a> VaultLoop<'a> {
                 self.scheduler.resumed(now());
                 Wake::Signal
             }
+            () = poll_requested(&mut self.poll_requests, &self.vault.vault_id) => {
+                self.scheduler.poll_now(now());
+                Wake::Signal
+            }
             () = sleep_until(at) => Wake::Deadline,
         }
     }
@@ -296,6 +306,18 @@ async fn resume_changed(resumed: &mut Option<watch::Receiver<u64>>) {
         return;
     }
     *resumed = None;
+    pending::<()>().await;
+}
+
+async fn poll_requested(requests: &mut Option<broadcast::Receiver<String>>, vault_id: &str) {
+    while let Some(receiver) = requests {
+        match receiver.recv().await {
+            Ok(requested) if requested == vault_id => return,
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return,
+            Err(RecvError::Closed) => *requests = None,
+        }
+    }
     pending::<()>().await;
 }
 

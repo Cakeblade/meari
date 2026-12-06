@@ -137,6 +137,7 @@ pub struct VaultScheduler {
     /// End of the last judgment round while held; `None` when not held.
     judged_at: Option<Instant>,
     seen_manifest: SeenManifest,
+    poll_requested: bool,
     poll_at: Instant,
     poll_interval: Duration,
     safety_at: Instant,
@@ -159,6 +160,7 @@ impl VaultScheduler {
             accept_token: None,
             judged_at: None,
             seen_manifest: SeenManifest::Unseen,
+            poll_requested: false,
             poll_at: deadline(now, config.poll_interval),
             poll_interval: config.poll_interval,
             safety_at: deadline(now, config.safety_scan),
@@ -182,9 +184,10 @@ impl VaultScheduler {
             Some(self.round_due_at(now))
         };
         if round_at.is_some_and(|at| at <= now) {
+            self.poll_requested = false;
             return Action::Run(self.start_round(now));
         }
-        if self.poll_at <= now {
+        if self.poll_requested || self.poll_at <= now {
             return Action::Poll;
         }
         Action::Wait(round_at.map_or(self.poll_at, |at| at.min(self.poll_at)))
@@ -267,6 +270,7 @@ impl VaultScheduler {
 
     /// Update the poll deadline and mark any manifest change.
     pub fn poll_finished(&mut self, now: Instant, result: PollResult) {
+        self.poll_requested = false;
         self.poll_interval = match result {
             PollResult::Found(..) | PollResult::Missing => self.config.poll_interval,
             PollResult::Failed => doubled(self.poll_interval, self.config.poll_backoff_max),
@@ -328,6 +332,11 @@ impl VaultScheduler {
         self.transient_interval = self.config.transient_initial;
         self.poll_interval = self.config.poll_interval;
         self.retry_soon_interval = self.config.retry_soon_initial;
+    }
+
+    /// Request an immediate manifest poll after an external change, preserving backoff.
+    pub fn poll_now(&mut self, _now: Instant) {
+        self.poll_requested = true;
     }
 
     /// Whether the last judgment left an unresolved hold.

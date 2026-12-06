@@ -217,7 +217,7 @@ fn the_daemon_writes_its_log_to_the_log_file() -> TestResult {
     let log = state.path().join("daemon.log");
     let endpoint = forbidding_endpoint()?;
     let mut daemon = meari(state.path())
-        .args(["daemon", "--log-file"])
+        .args(["daemon", "--http-port", "0", "--log-file"])
         .arg(&log)
         .envs(settings(&endpoint))
         .stdin(Stdio::null())
@@ -278,7 +278,7 @@ fn the_daemon_stops_cleanly_on_sigterm() -> TestResult {
     let state = tempfile::tempdir()?;
     let endpoint = forbidding_endpoint()?;
     let mut daemon = meari(state.path())
-        .arg("daemon")
+        .args(["daemon", "--http-port", "0"])
         .envs(settings(&endpoint))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

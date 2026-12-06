@@ -16,13 +16,43 @@ use std::time::{Duration, Instant};
 use meari_core::index::{IndexError, IssueInbox, RemoteIdentity, VaultRecord};
 use meari_core::policy::SafetyThresholds;
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::schedule::SchedulerConfig;
 use super::watch::EventSource;
-use crate::lock::LOCK_WAIT;
+use crate::lock::{LOCK_WAIT, LockGuard};
 use crate::sync::{SyncEngine, TransferLimits};
+
+// Bound queued requests while a loop is busy. A lagging loop polls to cover missed requests.
+const POLL_REQUEST_CAPACITY: usize = 64;
+
+/// Sends immediate manifest poll requests to vault loops. Clones share the same channel.
+#[derive(Clone, Debug)]
+pub struct PollRequests(broadcast::Sender<String>);
+
+impl PollRequests {
+    /// Creates a new poll request channel.
+    pub fn new() -> Self {
+        let (sender, _) = broadcast::channel(POLL_REQUEST_CAPACITY);
+        Self(sender)
+    }
+
+    /// Requests a poll for `vault_id` if a loop is listening.
+    pub fn request(&self, vault_id: &str) {
+        let _sent = self.0.send(vault_id.to_owned());
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for PollRequests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Timings of the runtime around the scheduler (interface §6 defaults table).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +98,8 @@ pub struct DaemonContext {
     pub safety_limits: SafetyThresholds,
     /// Transfer permits shared by every vault.
     pub transfers: TransferLimits,
+    /// Requests from outside the vault loops to poll a changed manifest.
+    pub poll_requests: PollRequests,
     pub config: RuntimeConfig,
 }
 
@@ -114,7 +146,22 @@ pub async fn run_daemon(
     context: Arc<DaemonContext>,
     shutdown: CancellationToken,
 ) -> Result<(), DaemonError> {
-    supervisor::run(context, shutdown).await
+    let lock = supervisor::take_lock(&context).await?;
+    let cleared = supervisor::clear_approval_requests(&context).await?;
+    tracing::info!(cleared, "cleared outstanding approval requests");
+    run_daemon_with_lock(context, &lock, shutdown).await
+}
+
+/// Supervises vaults like [`run_daemon`] under the caller's daemon lock.
+/// The caller clears outstanding approval requests before startup and keeps ownership of the
+/// lock, which this function borrows until it returns.
+pub async fn run_daemon_with_lock(
+    context: Arc<DaemonContext>,
+    _lock: &LockGuard,
+    shutdown: CancellationToken,
+) -> Result<(), DaemonError> {
+    supervisor::run(context, shutdown).await;
+    Ok(())
 }
 
 /// Whether the wall clock ran ahead of the monotonic clock by more than `gap` (the machine

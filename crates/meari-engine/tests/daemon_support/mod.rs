@@ -24,7 +24,7 @@ use meari_core::storage::{
     ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectStore, StorageError, WriteCondition,
 };
 use meari_engine::daemon::runtime::{
-    DaemonContext, DaemonError, RuntimeConfig, run_daemon, run_vault,
+    DaemonContext, DaemonError, PollRequests, RuntimeConfig, run_daemon, run_vault,
 };
 use meari_engine::daemon::watch::{ChangeSender, EventSource, WatchError, Watching};
 use meari_engine::hasher::Blake3Hasher;
@@ -216,11 +216,13 @@ fn is_manifest(key: &str) -> bool {
 }
 
 /// Counts manifest reads and polls; can take the store down, make manifest reads or commits
-/// hang, or panic once.
+/// hang, hold manifest reads until released, or panic once.
 pub struct StoreProbe {
     inner: Arc<dyn ObjectStore>,
     down: AtomicBool,
     hang: AtomicBool,
+    /// `true` holds manifest reads until it turns `false` again.
+    read_gate: watch::Sender<bool>,
     hang_commits: AtomicBool,
     panic_next_read: AtomicBool,
     manifest_gets: AtomicUsize,
@@ -233,6 +235,7 @@ impl StoreProbe {
             inner,
             down: AtomicBool::new(false),
             hang: AtomicBool::new(false),
+            read_gate: watch::Sender::new(false),
             hang_commits: AtomicBool::new(false),
             panic_next_read: AtomicBool::new(false),
             manifest_gets: AtomicUsize::new(0),
@@ -258,6 +261,11 @@ impl StoreProbe {
     /// While set, manifest reads never finish (only cancellation ends them).
     pub fn set_hang(&self, hang: bool) {
         self.hang.store(hang, Ordering::SeqCst);
+    }
+
+    /// While closed, manifest reads wait; opening the gate lets them go on (M4).
+    pub fn set_read_gate(&self, closed: bool) {
+        self.read_gate.send_replace(closed);
     }
 
     /// Manifest reads so far: one per round that got past the vault lock.
@@ -298,6 +306,10 @@ impl ObjectStore for StoreProbe {
             }
             if self.hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
+            }
+            let mut gate = self.read_gate.subscribe();
+            if gate.wait_for(|closed| !closed).await.is_err() {
+                return Err(StorageError::Other("the read gate is gone".to_owned()));
             }
         }
         self.check()?;
@@ -455,13 +467,15 @@ pub struct VaultLoop {
     pub probe: Arc<StoreProbe>,
     pub events: Arc<FakeEvents>,
     pub state: tempfile::TempDir,
+    /// The loop's context's poll requests (M4).
+    pub poll_requests: PollRequests,
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
     task: JoinHandle<()>,
 }
 
 /// The context of device "pc-a" running on `index` through `probe`; locks go to `state_dir`.
-fn daemon_context(
+pub fn daemon_context(
     index: &Arc<SqliteStateIndex>,
     probe: &Arc<StoreProbe>,
     state_dir: &Path,
@@ -489,6 +503,7 @@ fn daemon_context(
         remote: remote_identity(),
         safety_limits: options.limits,
         transfers: TransferLimits::new(8, 2),
+        poll_requests: PollRequests::new(),
         config: options.config,
     })
 }
@@ -504,6 +519,7 @@ impl VaultLoop {
         let probe = Arc::new(StoreProbe::new(Arc::clone(&remote)));
         let events = Arc::clone(&options.events);
         let context = daemon_context(&device.index, &probe, state.path(), options);
+        let poll_requests = context.poll_requests.clone();
         let vault = device
             .index
             .get_vault(VAULT)?
@@ -522,6 +538,7 @@ impl VaultLoop {
             probe,
             events,
             state,
+            poll_requests,
             shutdown,
             resumed,
             task,

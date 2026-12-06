@@ -772,3 +772,111 @@ fn safety_scans_run_when_nothing_else_happens() -> TestResult {
     assert_eq!(unwatched.triggers, triggers(&[Trigger::SafetyScan]));
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Poll requests (M4, interface §6 "폴링 요청(`poll_now`)")
+
+#[test]
+fn a_poll_request_polls_at_once_and_the_poll_clears_it() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(SchedulerConfig::default(), start, completed("e1"))?;
+    let now = start + secs(3);
+    assert_eq!(scheduler.next_action(now), Action::Wait(start + secs(15)));
+
+    scheduler.poll_now(now);
+    assert_eq!(scheduler.next_action(now), Action::Poll);
+    scheduler.poll_finished(now, PollResult::Found(etag("e1")));
+    assert_eq!(
+        scheduler.next_action(now),
+        Action::Wait(now + secs(15)),
+        "the poll cleared the request; the next poll counts from it"
+    );
+
+    // A changed manifest is a remote change like any other.
+    scheduler.poll_now(now + secs(1));
+    assert_eq!(scheduler.next_action(now + secs(1)), Action::Poll);
+    scheduler.poll_finished(now + secs(1), PollResult::Found(etag("e2")));
+    let round = run(scheduler.next_action(now + secs(1)))?;
+    assert_eq!(round.triggers, triggers(&[Trigger::RemoteChange]));
+    Ok(())
+}
+
+#[test]
+fn a_poll_request_skips_the_wait_but_keeps_the_failed_poll_backoff() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(SchedulerConfig::default(), start, completed("e1"))?;
+    let mut now = start;
+    for gap in [15_u64, 30, 60] {
+        now += secs(gap);
+        assert_eq!(scheduler.next_action(now), Action::Poll, "{gap} s");
+        scheduler.poll_finished(now, PollResult::Failed);
+    }
+    assert_eq!(scheduler.next_action(now), Action::Wait(now + secs(120)));
+
+    now += secs(1);
+    scheduler.poll_now(now);
+    assert_eq!(scheduler.next_action(now), Action::Poll);
+    scheduler.poll_finished(now, PollResult::Failed);
+    assert_eq!(
+        scheduler.next_action(now),
+        Action::Wait(now + secs(240)),
+        "unlike resuming, the backoff goes on doubling"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_poll_request_during_a_round_polls_right_after_it() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, completed("e1"))?;
+    scheduler.local_change(start, Some(file("a.txt")));
+    let now = start + secs(2);
+    run(scheduler.next_action(now))?;
+
+    // The round may have read the manifest before the restore committed.
+    scheduler.poll_now(now + secs(1));
+    scheduler.round_finished(now + secs(2), completed("e1"));
+    assert_eq!(scheduler.next_action(now + secs(2)), Action::Poll);
+    scheduler.poll_finished(now + secs(2), PollResult::Found(etag("e1")));
+    assert!(
+        matches!(scheduler.next_action(now + secs(2)), Action::Wait(at) if at > now + secs(2)),
+        "the poll cleared the request"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_round_started_after_a_poll_request_clears_it() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, completed("e1"))?;
+    scheduler.local_change(start, Some(file("a.txt")));
+    let now = start + secs(2);
+    scheduler.poll_now(now);
+
+    // The round comes first and reads the new manifest itself.
+    run(scheduler.next_action(now))?;
+    scheduler.round_finished(now, completed("e2"));
+    assert!(
+        matches!(scheduler.next_action(now), Action::Wait(at) if at > now),
+        "no extra poll after a round that started after the request"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_poll_request_while_held_keeps_the_replan_spacing() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, held("t1"))?;
+    let now = start + secs(1);
+    scheduler.poll_now(now);
+    assert_eq!(scheduler.next_action(now), Action::Poll);
+    scheduler.poll_finished(now, PollResult::Found(etag("e9")));
+    assert_eq!(
+        scheduler.next_action(now),
+        Action::Wait(start + secs(30)),
+        "a held vault judges again thirty seconds after the last judgment"
+    );
+    let round = run(scheduler.next_action(start + secs(30)))?;
+    assert!(round.triggers.contains(&Trigger::RemoteChange));
+    Ok(())
+}
