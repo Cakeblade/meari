@@ -52,10 +52,10 @@ pub(super) async fn check_request(
 }
 
 pub(super) async fn secure_response(method: Method, uri: Uri, mut response: Response) -> Response {
-    if matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
+    let status = response.status();
+    if status.is_server_error()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    {
         tracing::debug!(method = %method, path = uri.path());
     }
     for (name, value) in SECURITY_HEADERS {

@@ -1,10 +1,10 @@
 use std::ffi::OsString;
 
 use meari_core::index::RemoteIdentity;
-use meari_core::names::{NameRules, check_name, is_valid_vault_id};
+use meari_core::names::{NameRules, check_name};
 use meari_storage::s3::{S3Config, SecretString};
 
-use crate::{CommandResult, Host, report};
+use crate::{CommandResult, Host, report, rules};
 
 const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
 const BUCKET: &str = "MEARI_S3_BUCKET";
@@ -13,12 +13,9 @@ const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
 const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
 
 pub(super) fn validate_vault_id(vault_id: &str) -> CommandResult<()> {
-    if !is_valid_vault_id(vault_id) {
-        return Err(format!(
-            "invalid vault id {vault_id:?}: use 1 to 64 characters from a-z, 0-9, _ and -"
-        ));
-    }
-    Ok(())
+    rules::vault::validate_id(vault_id).map_err(|_| {
+        format!("invalid vault id {vault_id:?}: use 1 to 64 characters from a-z, 0-9, _ and -")
+    })
 }
 
 pub(super) fn registration_remote(

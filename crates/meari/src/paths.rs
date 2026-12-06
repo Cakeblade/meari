@@ -1,46 +1,43 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use crate::CommandResult;
 
-pub(super) fn vault_path(path: &Path) -> CommandResult<String> {
-    if path.as_os_str().is_empty() {
-        return Err("vault path is empty".to_owned());
-    }
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| format!("could not resolve vault path {}: {error}", path.display()))?;
-    let metadata = fs::metadata(&canonical)
-        .map_err(|error| format!("could not read vault path {}: {error}", path.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("vault path is not a directory: {}", path.display()));
-    }
-    let canonical = without_extended_prefix(canonical);
-    if !canonical.is_absolute() {
-        return Err(format!(
-            "vault path is not absolute: {}",
-            canonical.display()
-        ));
-    }
-    canonical
-        .into_os_string()
-        .into_string()
-        .map_err(|path| format!("vault path must be valid UTF-8: {}", path.to_string_lossy()))
+#[derive(Debug)]
+pub(crate) enum StatePathError {
+    Resolve { path: PathBuf, error: io::Error },
+    InsideVault,
 }
 
 pub(super) fn state_outside_vault(state_dir: &Path, vault_dir: &Path) -> CommandResult<PathBuf> {
-    let resolved = resolve_missing_path(state_dir)?;
-    if resolved.starts_with(vault_dir) {
-        return Err(format!(
+    validate_state_dir(state_dir, vault_dir).map_err(|error| match error {
+        StatePathError::Resolve { path, error } => {
+            format!(
+                "could not resolve state directory {}: {error}",
+                path.display()
+            )
+        }
+        StatePathError::InsideVault => format!(
             "state directory {} must be outside vault {}",
             state_dir.display(),
             vault_dir.display()
-        ));
+        ),
+    })
+}
+
+pub(crate) fn validate_state_dir(
+    state_dir: &Path,
+    vault_dir: &Path,
+) -> Result<PathBuf, StatePathError> {
+    let resolved = resolve_missing_path(state_dir)?;
+    if resolved.starts_with(vault_dir) {
+        return Err(StatePathError::InsideVault);
     }
     Ok(resolved)
 }
 
-fn resolve_missing_path(path: &Path) -> CommandResult<PathBuf> {
+fn resolve_missing_path(path: &Path) -> Result<PathBuf, StatePathError> {
     let mut suffix = Vec::new();
     let mut ancestor = path;
     let mut resolved = loop {
@@ -50,19 +47,19 @@ fn resolve_missing_path(path: &Path) -> CommandResult<PathBuf> {
                 let (Some(parent), Some(last)) =
                     (ancestor.parent(), ancestor.components().next_back())
                 else {
-                    return Err(format!(
-                        "could not resolve state directory {}: {error}",
-                        path.display()
-                    ));
+                    return Err(StatePathError::Resolve {
+                        path: path.to_owned(),
+                        error,
+                    });
                 };
                 suffix.push(last);
                 ancestor = parent;
             }
             Err(error) => {
-                return Err(format!(
-                    "could not resolve state directory {}: {error}",
-                    path.display()
-                ));
+                return Err(StatePathError::Resolve {
+                    path: path.to_owned(),
+                    error,
+                });
             }
         }
     };
@@ -84,7 +81,7 @@ fn resolve_missing_path(path: &Path) -> CommandResult<PathBuf> {
 }
 
 #[cfg(windows)]
-fn without_extended_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_extended_prefix(path: PathBuf) -> PathBuf {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 
@@ -109,12 +106,14 @@ fn without_extended_prefix(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn without_extended_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_extended_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::rules::vault::validate_local_path;
+
     use super::*;
 
     #[cfg(windows)]
@@ -140,7 +139,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary parent");
         let vault = root.path().join("vault");
         fs::create_dir(&vault).expect("vault directory");
-        let canonical = PathBuf::from(vault_path(&vault).expect("canonical vault"));
+        let canonical = PathBuf::from(validate_local_path(&vault).expect("canonical vault"));
         let inside = vault.join("state").join("nested");
         let sibling = root.path().join("vault2").join("state");
         assert!(state_outside_vault(&inside, &canonical).is_err());
@@ -155,7 +154,7 @@ mod tests {
         let vault = root.path().join("vault");
         fs::create_dir(&vault).expect("vault directory");
         std::os::unix::fs::symlink(&vault, root.path().join("link")).expect("vault alias");
-        let canonical = PathBuf::from(vault_path(&vault).expect("canonical vault"));
+        let canonical = PathBuf::from(validate_local_path(&vault).expect("canonical vault"));
         let inside = root.path().join("missing/../link/state");
         assert!(state_outside_vault(&inside, &canonical).is_err());
     }

@@ -12,7 +12,7 @@ use crate::round::{Applied, ConflictResult, LocalResult, RoundError, SkipReason}
 
 use super::plan::{PlannedRound, snapshot_key};
 use super::report::Skipped;
-use super::transfer::TransferPermits;
+use super::transfer::{TransferKind, TransferPermits};
 use super::{RoundControl, SyncEngine, transfer};
 
 impl SyncEngine {
@@ -352,7 +352,7 @@ async fn acquire_download<'a>(
     let permits = tokio::select! {
         biased;
         () = control.cancel.cancelled() => return DownloadStart::Skipped(None),
-        permits = control.transfers.acquire(job.entry.size) => permits,
+        permits = control.transfers.acquire(job.entry.size, TransferKind::Download) => permits,
     };
     match permits {
         Ok(permits) => DownloadStart::Ready(placement, permits),

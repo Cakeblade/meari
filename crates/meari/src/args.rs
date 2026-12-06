@@ -4,6 +4,8 @@ use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, Error, Parser, Subcommand};
 use meari_core::api::DEFAULT_HTTP_PORT;
 
+use crate::rules::trash::{dir as trash_dir, relative_path as trash_relative_path};
+
 #[derive(Parser)]
 #[command(
     name = "meari",
@@ -101,28 +103,6 @@ pub(super) enum TrashCommand {
         #[arg(long, value_name = "MS", allow_negative_numbers = true)]
         deleted_at: Option<i64>,
     },
-}
-
-fn trash_dir(value: &str) -> Result<String, String> {
-    if value.is_empty() {
-        return Ok(String::new());
-    }
-    trash_relative_path(value)
-}
-
-/// The vault-relative path rule shared by `--dir` and restore paths (frontend §6 공통): `/`
-/// separates components, and no portable name contains `\`.
-fn trash_relative_path(value: &str) -> Result<String, String> {
-    if value.contains('\\') {
-        return Err("use '/' to separate path components".to_owned());
-    }
-    if value
-        .split('/')
-        .any(|component| matches!(component, "" | "." | ".."))
-    {
-        return Err("use a vault-relative path without empty, '.' or '..' components".to_owned());
-    }
-    Ok(value.to_owned())
 }
 
 #[derive(Args)]

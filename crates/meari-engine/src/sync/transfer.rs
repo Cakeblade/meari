@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::FutureExt as _;
 use futures_util::stream::{self, Stream, StreamExt as _};
+use meari_core::api::ActiveTransfers;
 use meari_core::storage::StorageError;
 use tokio::sync::{AcquireError, SemaphorePermit};
 
@@ -14,17 +15,62 @@ use super::{EngineError, LARGE_TRANSFER_BYTES, TransferLimits};
 /// rounds hold the shared permits.
 const TRANSFER_BUFFER: usize = 64;
 
-pub(super) type TransferPermits<'a> = (Option<SemaphorePermit<'a>>, SemaphorePermit<'a>);
+pub(super) struct TransferPermits<'a> {
+    // Decrement before releasing permits so a newly admitted job cannot be counted too soon.
+    _count: ActiveTransfer<'a>,
+    _large: Option<SemaphorePermit<'a>>,
+    _all: SemaphorePermit<'a>,
+}
+
+pub(super) enum TransferKind {
+    Upload,
+    Download,
+}
 
 impl TransferLimits {
-    pub(super) async fn acquire(&self, size: u64) -> Result<TransferPermits<'_>, AcquireError> {
+    pub(super) async fn acquire(
+        &self,
+        size: u64,
+        kind: TransferKind,
+    ) -> Result<TransferPermits<'_>, AcquireError> {
         let large = if size >= LARGE_TRANSFER_BYTES {
             Some(self.large.acquire().await?)
         } else {
             None
         };
         let all = self.all.acquire().await?;
-        Ok((large, all))
+        Ok(TransferPermits {
+            _count: ActiveTransfer::new(self, kind),
+            _large: large,
+            _all: all,
+        })
+    }
+}
+
+struct ActiveTransfer<'a> {
+    limits: &'a TransferLimits,
+    kind: TransferKind,
+}
+
+impl<'a> ActiveTransfer<'a> {
+    fn new(limits: &'a TransferLimits, kind: TransferKind) -> Self {
+        *kind.count(&mut limits.active_counts()) += 1;
+        Self { limits, kind }
+    }
+}
+
+impl Drop for ActiveTransfer<'_> {
+    fn drop(&mut self) {
+        *self.kind.count(&mut self.limits.active_counts()) -= 1;
+    }
+}
+
+impl TransferKind {
+    fn count<'a>(&self, counts: &'a mut ActiveTransfers) -> &'a mut usize {
+        match self {
+            Self::Upload => &mut counts.uploading,
+            Self::Download => &mut counts.downloading,
+        }
     }
 }
 
@@ -116,7 +162,7 @@ mod tests {
         });
         let mut transfers = pin!(run_transfers(
             queues,
-            |size| limits.acquire(size),
+            |size| limits.acquire(size, TransferKind::Upload),
             |permits| {
                 started.fetch_add(1, Ordering::Relaxed);
                 async move {

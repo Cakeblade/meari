@@ -6,6 +6,7 @@ use meari_core::index::{RemoteIdentity, StateIndex as _, VaultRecord};
 use meari_index::sqlite::SqliteStateIndex;
 
 use crate::args::AddVault;
+use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
 use crate::{CommandResult, Host, config, output_error, paths, state};
 
 pub(super) async fn add(
@@ -22,9 +23,11 @@ pub(super) async fn add(
     } = input;
     config::validate_vault_id(&vault_id)?;
     let remote = config::registration_remote(host, endpoint, bucket)?;
-    let local_path = tokio::task::spawn_blocking(move || paths::vault_path(&path))
-        .await
-        .map_err(|error| format!("could not validate vault path: {error}"))??;
+    let local_path = tokio::task::spawn_blocking(move || {
+        rules::validate_local_path(&path).map_err(|error| vault_path_message(&path, error))
+    })
+    .await
+    .map_err(|error| format!("could not validate vault path: {error}"))??;
     let state_dir = state::required_dir(host, state_dir)?;
     let (vault_id, local_path, remote) = tokio::task::spawn_blocking(move || {
         register(&state_dir, &vault_id, &local_path, &remote)?;
@@ -39,6 +42,27 @@ pub(super) async fn add(
         remote.bucket(),
     )
     .map_err(|error| output_error(&error))
+}
+
+fn vault_path_message(path: &Path, error: VaultPathError) -> String {
+    match error {
+        VaultPathError::Empty => "vault path is empty".to_owned(),
+        VaultPathError::Resolve(error) => {
+            format!("could not resolve vault path {}: {error}", path.display())
+        }
+        VaultPathError::Metadata(error) => {
+            format!("could not read vault path {}: {error}", path.display())
+        }
+        VaultPathError::NotDirectory => {
+            format!("vault path is not a directory: {}", path.display())
+        }
+        VaultPathError::NotAbsolute(path) => {
+            format!("vault path is not absolute: {}", path.display())
+        }
+        VaultPathError::NonUtf8(path) => {
+            format!("vault path must be valid UTF-8: {}", path.to_string_lossy())
+        }
+    }
 }
 
 fn register(
@@ -56,9 +80,11 @@ fn register(
     })?;
     let index =
         SqliteStateIndex::open(state_dir.join("state.db")).map_err(|error| error.to_string())?;
-    index
-        .register_vault(vault_id, local_path, remote)
-        .map_err(|error| error.to_string())
+    rules::register(&index, vault_id, local_path, remote).map_err(|error| match error {
+        RegisterError::Conflict(error)
+        | RegisterError::InvalidPath(error)
+        | RegisterError::Index(error) => error.to_string(),
+    })
 }
 
 pub(super) async fn list(

@@ -11,8 +11,9 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use meari_core::api::ActiveTransfers;
 use meari_core::daemon::{ContentHasher, PathFilter};
 use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultRecord};
 use meari_core::model::{EntryKey, EntryRecord, manifest_object_key};
@@ -141,6 +142,7 @@ pub struct TransferLimits {
     pub all: Arc<Semaphore>,
     /// Files of `LARGE_TRANSFER_BYTES` or more also hold one of these, taken before `all`.
     pub large: Arc<Semaphore>,
+    active: Arc<Mutex<ActiveTransfers>>,
 }
 
 /// Size from which a transfer counts as large: the S3 adapter's multipart threshold.
@@ -152,7 +154,20 @@ impl TransferLimits {
         Self {
             all: Arc::new(Semaphore::new(all.max(1))),
             large: Arc::new(Semaphore::new(large.max(1))),
+            active: Arc::default(),
         }
+    }
+
+    /// Returns a snapshot of active uploads and downloads across all clones.
+    /// Each job counts once while it holds an `all` permit, including an upload's blob `HEAD`.
+    /// Jobs waiting for `all` are excluded, even if they already hold a `large` permit.
+    #[must_use]
+    pub fn active(&self) -> ActiveTransfers {
+        *self.active_counts()
+    }
+
+    fn active_counts(&self) -> MutexGuard<'_, ActiveTransfers> {
+        self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

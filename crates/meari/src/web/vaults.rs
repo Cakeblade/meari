@@ -1,0 +1,249 @@
+//! JSON endpoints for daemon status and local vault registration.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use meari_core::api::{
+    ActiveTransfers, ApiErrorCode, ConnectVaultRequest, DaemonState, DaemonStatusResponse,
+    VaultListResponse, VaultStatusDto,
+};
+use meari_core::index::{InboxIssue, IssueKind, VaultRecord, VaultState};
+use meari_engine::lock::vault_locked;
+
+use crate::paths::StatePathError;
+use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
+
+use super::errors::ApiFailure;
+use super::extract::ApiJson;
+use super::{WebContext, WebState};
+
+pub(super) async fn status(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<DaemonStatusResponse>, ApiFailure> {
+    tokio::task::spawn_blocking(move || read_status(&state.context))
+        .await
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The status task failed."))?
+        .map(Json)
+}
+
+fn read_status(context: &WebContext) -> Result<DaemonStatusResponse, ApiFailure> {
+    let issues = read_issues(context, true)?;
+    let vaults = read_vaults(context, &issues)?;
+    let unresolved_issue_count = issues
+        .iter()
+        .filter(|issue| issue.resolution.is_none())
+        .count();
+    let latest_issue_id = issues.iter().map(|issue| issue.issue_id).max();
+    let active_transfers = context.daemon.transfers.active();
+    Ok(DaemonStatusResponse {
+        daemon_state: daemon_state(&vaults, unresolved_issue_count, active_transfers),
+        unresolved_issue_count,
+        latest_issue_id,
+        active_transfers,
+        vaults,
+    })
+}
+
+fn daemon_state(
+    vaults: &[VaultStatusDto],
+    unresolved_issue_count: usize,
+    active_transfers: ActiveTransfers,
+) -> DaemonState {
+    if unresolved_issue_count > 0 || vaults.iter().any(|vault| vault.state == VaultState::Hold) {
+        DaemonState::AttentionRequired
+    } else if active_transfers.uploading > 0
+        || active_transfers.downloading > 0
+        || vaults
+            .iter()
+            .any(|vault| vault.state == VaultState::Syncing)
+    {
+        DaemonState::Syncing
+    } else {
+        DaemonState::Idle
+    }
+}
+
+pub(super) async fn list(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<VaultListResponse>, ApiFailure> {
+    tokio::task::spawn_blocking(move || {
+        let issues = read_issues(&state.context, false)?;
+        let vaults = read_vaults(&state.context, &issues)?;
+        Ok(Json(VaultListResponse { vaults }))
+    })
+    .await
+    .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault listing task failed."))?
+}
+
+fn read_issues(
+    context: &WebContext,
+    include_resolved: bool,
+) -> Result<Vec<InboxIssue>, ApiFailure> {
+    context
+        .inbox
+        .list_issues(include_resolved)
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue list could not be read."))
+}
+
+fn read_vaults(
+    context: &WebContext,
+    issues: &[InboxIssue],
+) -> Result<Vec<VaultStatusDto>, ApiFailure> {
+    let vaults = context.index.list_vaults().map_err(|_| {
+        ApiFailure::new(ApiErrorCode::Internal, "The vault list could not be read.")
+    })?;
+    let holds = hold_issue_ids(issues);
+    vaults
+        .into_iter()
+        .map(|vault| vault_status_dto(&context.daemon.state_dir, vault, &holds))
+        .collect()
+}
+
+fn hold_issue_ids(issues: &[InboxIssue]) -> HashMap<&str, i64> {
+    let mut holds = HashMap::new();
+    for issue in issues {
+        if issue.kind == IssueKind::MassChangeHold && issue.resolution.is_none() {
+            holds
+                .entry(issue.vault_id.as_str())
+                .or_insert(issue.issue_id);
+        }
+    }
+    holds
+}
+
+fn vault_status_dto(
+    state_dir: &Path,
+    vault: VaultRecord,
+    holds: &HashMap<&str, i64>,
+) -> Result<VaultStatusDto, ApiFailure> {
+    let state = if vault.state == VaultState::Hold {
+        VaultState::Hold
+    } else if vault_locked(state_dir, &vault.vault_id).map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::Internal,
+            "The vault lock could not be checked.",
+        )
+    })? {
+        VaultState::Syncing
+    } else {
+        VaultState::Synced
+    };
+    let hold_issue_id = holds.get(vault.vault_id.as_str()).copied();
+    Ok(VaultStatusDto {
+        vault_id: vault.vault_id,
+        local_path: vault.local_path,
+        state,
+        last_synced_at_ms: vault.last_synced_at_ms,
+        last_error: vault.last_error,
+        watch_error: vault.watch_error,
+        hold_issue_id,
+    })
+}
+
+pub(super) async fn connect(
+    State(state): State<Arc<WebState>>,
+    ApiJson(request): ApiJson<ConnectVaultRequest>,
+) -> Result<(StatusCode, Json<VaultStatusDto>), ApiFailure> {
+    if !request.use_default_filter {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The default filter is required.",
+        ));
+    }
+    let vault = tokio::task::spawn_blocking(move || register_vault(&state.context, &request))
+        .await
+        .map_err(|_| {
+            ApiFailure::new(
+                ApiErrorCode::Internal,
+                "The vault registration task failed.",
+            )
+        })??;
+    Ok((StatusCode::CREATED, Json(vault)))
+}
+
+fn register_vault(
+    context: &WebContext,
+    request: &ConnectVaultRequest,
+) -> Result<VaultStatusDto, ApiFailure> {
+    rules::validate_id(&request.vault_id).map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The vault ID must use 1 to 64 characters from a-z, 0-9, _ and -.",
+        )
+    })?;
+    let path = Path::new(&request.local_path);
+    if !path.is_absolute() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The local path must be absolute.",
+        ));
+    }
+    let local_path = rules::validate_local_path(path).map_err(|error| vault_path_error(&error))?;
+    let state_dir = &context.daemon.state_dir;
+    rules::validate_state_dir(state_dir, Path::new(&local_path))
+        .map_err(|error| state_path_error(&error))?;
+    rules::register(
+        context.index.as_ref(),
+        &request.vault_id,
+        &local_path,
+        &context.daemon.remote,
+    )
+    .map_err(|error| registration_error(&error))?;
+    let vault = context
+        .index
+        .get_vault(&request.vault_id)
+        .map_err(|_| {
+            ApiFailure::new(
+                ApiErrorCode::Internal,
+                "The registered vault could not be read.",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiFailure::new(
+                ApiErrorCode::Internal,
+                "The registered vault could not be found.",
+            )
+        })?;
+    let issues = read_issues(context, false)?;
+    vault_status_dto(state_dir, vault, &hold_issue_ids(&issues))
+}
+
+fn vault_path_error(error: &VaultPathError) -> ApiFailure {
+    let message = match error {
+        VaultPathError::Empty => "The local path is required.",
+        VaultPathError::Resolve(_) | VaultPathError::Metadata(_) => {
+            "The local path could not be read."
+        }
+        VaultPathError::NotDirectory => "The local path must be a directory.",
+        VaultPathError::NotAbsolute(_) => "The local path must resolve to an absolute path.",
+        VaultPathError::NonUtf8(_) => "The local path must resolve to a valid UTF-8 path.",
+    };
+    ApiFailure::new(ApiErrorCode::BadRequest, message)
+}
+
+fn state_path_error(error: &StatePathError) -> ApiFailure {
+    let message = match error {
+        StatePathError::Resolve { .. } => "The state directory could not be resolved.",
+        StatePathError::InsideVault => "The state directory must be outside the vault.",
+    };
+    ApiFailure::new(ApiErrorCode::BadRequest, message)
+}
+
+fn registration_error(error: &RegisterError) -> ApiFailure {
+    let (code, message) = match error {
+        RegisterError::Conflict(_) => (
+            ApiErrorCode::VaultConflict,
+            "The vault ID or path conflicts with a registered vault.",
+        ),
+        RegisterError::InvalidPath(_) => (ApiErrorCode::BadRequest, "The vault path is invalid."),
+        RegisterError::Index(_) => (
+            ApiErrorCode::Internal,
+            "The state database could not register the vault.",
+        ),
+    };
+    ApiFailure::new(code, message)
+}

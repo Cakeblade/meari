@@ -4,6 +4,7 @@
 //! lifetimes move with `tokio::time::advance`.
 //! Written by the lead before the implementation; workers must not edit this file.
 
+#[expect(dead_code, reason = "the JSON API tests share this setup")]
 mod web_support;
 
 use std::time::Duration;

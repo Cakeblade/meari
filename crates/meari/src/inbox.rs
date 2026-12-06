@@ -1,10 +1,12 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use meari_core::index::{InboxIssue, IndexError, IssueInbox, IssueKind, IssueResolution};
+use meari_core::api::InboxAction;
+use meari_core::index::{InboxIssue, IssueInbox, IssueKind, IssueResolution};
 use meari_engine::lock::daemon_running;
 
 use crate::args::{Inbox, InboxCommand};
+use crate::rules::{self, ResolveError, kind_name, resolution_name};
 use crate::{CommandResult, Host, output_error, state, timestamp};
 
 pub(super) async fn run(
@@ -65,81 +67,59 @@ fn next_action(issue: &InboxIssue) -> String {
         return resolution_name(resolution).to_owned();
     }
     let id = issue.issue_id;
-    match issue.kind {
-        IssueKind::MassChangeHold if issue.approval_requested => "approval requested".to_owned(),
-        IssueKind::MassChangeHold => format!("approve: meari inbox approve {id}"),
-        IssueKind::Conflict | IssueKind::Blocked | IssueKind::TrashThreshold => {
-            format!("acknowledge: meari inbox ack {id}")
-        }
+    match rules::available_actions(issue).as_slice() {
+        [InboxAction::ApproveSync] => format!("approve: meari inbox approve {id}"),
+        [InboxAction::Acknowledge] => format!("acknowledge: meari inbox ack {id}"),
+        _ => "approval requested".to_owned(),
     }
 }
 
 fn act(state_dir: &Path, command: &InboxCommand) -> CommandResult<String> {
-    let &(InboxCommand::Approve { id } | InboxCommand::Ack { id }) = command;
+    let (id, action) = match *command {
+        InboxCommand::Approve { id } => (id, InboxAction::ApproveSync),
+        InboxCommand::Ack { id } => (id, InboxAction::Acknowledge),
+    };
     let index = state::open_existing(state_dir)?.ok_or_else(|| not_found(id))?;
+    let checked = rules::check_resolution(&index, id, action)
+        .map_err(|error| action_error(&error, command))?;
+    if matches!(command, InboxCommand::Approve { .. }) {
+        require_running_daemon(state_dir, &checked.issue)?;
+    }
+    let already_requested = checked.issue.approval_requested;
+    let response = checked
+        .apply(&index)
+        .map_err(|error| action_error(&error, command))?;
     match command {
-        InboxCommand::Approve { .. } => approve(&index, state_dir, id),
-        InboxCommand::Ack { .. } => index
-            .acknowledge(id)
-            .map(|issue| format!("acknowledged #{}", issue.issue_id))
-            .map_err(|error| action_error(&error, command)),
+        InboxCommand::Approve { .. } if already_requested => {
+            Ok(format!("approval of #{id} was already requested"))
+        }
+        InboxCommand::Approve { .. } => Ok(format!(
+            "approval of #{id} recorded; the daemon will run it shortly"
+        )),
+        InboxCommand::Ack { .. } => Ok(format!("acknowledged #{}", response.issue_id)),
     }
 }
 
-fn approve(index: &dyn IssueInbox, state_dir: &Path, id: i64) -> CommandResult<String> {
-    let issue = index
-        .get_issue(id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| not_found(id))?;
-    // Same order as `IssueInbox`: not found, then closed, then not allowed.
-    if let Some(resolution) = issue.resolution {
-        let replaced_by = if resolution == IssueResolution::Superseded {
-            find_open_hold(index, &issue.vault_id)?
-        } else {
-            None
-        };
-        return Err(approval_closed(id, resolution, replaced_by));
-    }
-    if issue.kind != IssueKind::MassChangeHold {
-        return Err(approve_not_allowed(id, issue.kind));
-    }
+fn require_running_daemon(state_dir: &Path, issue: &InboxIssue) -> CommandResult<()> {
     let running = daemon_running(state_dir)
         .map_err(|error| format!("could not check daemon status: {error}"))?;
-    if !running {
-        let token = issue
-            .approval_token
-            .ok_or_else(|| format!("issue #{id} is missing its approval token"))?;
-        return Err(format!(
-            "the daemon is not running, so the approval was not recorded; to approve now, run: meari sync {} --accept {token}",
-            issue.vault_id
-        ));
+    if running {
+        return Ok(());
     }
-    index
-        .request_approval(id)
-        .map_err(|error| action_error(&error, &InboxCommand::Approve { id }))?;
-    if issue.approval_requested {
-        Ok(format!("approval of #{id} was already requested"))
-    } else {
-        Ok(format!(
-            "approval of #{id} recorded; the daemon will run it shortly"
-        ))
-    }
+    let token = issue
+        .approval_token
+        .as_deref()
+        .ok_or_else(|| format!("issue #{} is missing its approval token", issue.issue_id))?;
+    Err(format!(
+        "the daemon is not running, so the approval was not recorded; to approve now, run: meari sync {} --accept {token}",
+        issue.vault_id
+    ))
 }
 
-fn find_open_hold(index: &dyn IssueInbox, vault_id: &str) -> CommandResult<Option<i64>> {
-    let issues = index
-        .list_issues(false)
-        .map_err(|error| error.to_string())?;
-    Ok(issues
-        .into_iter()
-        .find(|issue| issue.vault_id == vault_id && issue.kind == IssueKind::MassChangeHold)
-        .map(|issue| issue.issue_id))
-}
-
-fn action_error(error: &IndexError, command: &InboxCommand) -> String {
+fn action_error(error: &ResolveError, command: &InboxCommand) -> String {
     match *error {
-        IndexError::IssueNotFound(id) => not_found(id),
-        IndexError::IssueClosed {
+        ResolveError::NotFound(id) => not_found(id),
+        ResolveError::Closed {
             issue_id,
             resolution,
             replaced_by,
@@ -147,18 +127,14 @@ fn action_error(error: &IndexError, command: &InboxCommand) -> String {
             InboxCommand::Approve { .. } => approval_closed(issue_id, resolution, replaced_by),
             InboxCommand::Ack { .. } => already_closed(issue_id, resolution),
         },
-        IndexError::IssueActionNotAllowed { issue_id, kind } => match command {
+        ResolveError::NotAllowed { issue_id, kind } => match command {
             InboxCommand::Approve { .. } => approve_not_allowed(issue_id, kind),
             InboxCommand::Ack { .. } => format!(
                 "issue #{issue_id} is a {}; approve it with: meari inbox approve {issue_id}",
                 kind_name(kind)
             ),
         },
-        IndexError::VaultNotFound(..)
-        | IndexError::OverlappingVaultPath(..)
-        | IndexError::InvalidVaultPath(..)
-        | IndexError::VaultAlreadyExists(..)
-        | IndexError::Backend(..) => error.to_string(),
+        ResolveError::Index(ref error) => error.to_string(),
     }
 }
 
@@ -194,21 +170,4 @@ fn approve_not_allowed(id: i64, kind: IssueKind) -> String {
         "issue #{id} is a {}; acknowledge it with: meari inbox ack {id}",
         kind_name(kind)
     )
-}
-
-fn kind_name(kind: IssueKind) -> &'static str {
-    match kind {
-        IssueKind::Conflict => "conflict",
-        IssueKind::Blocked => "blocked",
-        IssueKind::MassChangeHold => "mass_change_hold",
-        IssueKind::TrashThreshold => "trash_threshold",
-    }
-}
-
-fn resolution_name(resolution: IssueResolution) -> &'static str {
-    match resolution {
-        IssueResolution::Completed => "completed",
-        IssueResolution::Acknowledged => "acknowledged",
-        IssueResolution::Superseded => "superseded",
-    }
 }

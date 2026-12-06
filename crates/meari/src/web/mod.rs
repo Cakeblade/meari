@@ -4,21 +4,28 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn_with_state, map_response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use meari_core::api::ApiErrorCode;
 use meari_core::index::{IssueInbox, StateIndex};
 use meari_engine::daemon::runtime::DaemonContext;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 mod api;
+mod browse;
 mod errors;
+mod extract;
 mod guard;
+mod inbox;
 mod pages;
 mod server;
 mod sessions;
 mod token;
+mod trash;
+mod vaults;
 
 pub use server::serve_until_stopped;
 pub use token::{ApiToken, TokenError};
@@ -58,17 +65,55 @@ pub fn router(context: WebContext) -> Router {
         cookie_name: format!("meari_session_{}", context.port),
         context,
         sessions: Mutex::default(),
+        trash_semaphore: Arc::new(Semaphore::new(1)),
     });
 
     let routes: Router = Router::new()
         .route("/api/v1/session/code", post(api::issue_code))
         .route(SHUTDOWN_PATH, post(api::shutdown))
+        .route(
+            "/api/v1/status",
+            get(vaults::status).head(errors::method_not_allowed),
+        )
+        .route(
+            "/api/v1/vaults",
+            get(vaults::list)
+                .head(errors::method_not_allowed)
+                .post(vaults::connect),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/entries",
+            get(browse::entries).head(errors::method_not_allowed),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/search",
+            get(browse::search).head(errors::method_not_allowed),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/trash",
+            get(trash::list).head(errors::method_not_allowed),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/trash/restore",
+            post(trash::restore),
+        )
+        .route(
+            "/api/v1/inbox",
+            get(inbox::list).head(errors::method_not_allowed),
+        )
+        .route("/api/v1/inbox/{issue_id}/resolve", post(inbox::resolve))
+        .route(
+            "/api/v1/remote-vaults",
+            get(api::remote_vaults).head(errors::method_not_allowed),
+        )
+        .route("/api/v1/vaults/{vault_id}", delete(api::disconnect_vault))
         .route(LOGIN_PATH, get(pages::login))
         .route("/logout", post(pages::logout))
         .route("/", get(pages::home))
         .route("/assets/htmx.min.js", get(pages::htmx))
         .fallback(errors::not_found)
         .method_not_allowed_fallback(errors::method_not_allowed)
+        .layer(DefaultBodyLimit::max(extract::MAX_BODY_BYTES))
         .with_state(Arc::clone(&state));
 
     // Wrap the inner router as a service so the guards run before its path and method dispatch.
@@ -84,6 +129,7 @@ struct WebState {
     localhost: String,
     cookie_name: String,
     sessions: Mutex<SessionStore>,
+    trash_semaphore: Arc<Semaphore>,
 }
 
 impl WebState {

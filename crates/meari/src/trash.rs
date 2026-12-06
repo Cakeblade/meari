@@ -9,6 +9,7 @@ use meari_engine::sync::SyncEngine;
 use meari_storage::s3::S3Config;
 use tokio_util::sync::CancellationToken;
 
+use crate::rules::trash as rules;
 use crate::{
     CommandResult, EXIT_ERROR, EXIT_OK, Host, config, output_error, state, sync, timestamp,
 };
@@ -38,14 +39,13 @@ fn write_list(
     dir: &str,
     limit: usize,
 ) -> CommandResult<()> {
-    let total_count = entries.len();
-    let total_bytes: u128 = entries.iter().map(|entry| u128::from(entry.size)).sum();
-    let prefix = format!("{dir}/");
-    let matches = entries.iter().filter(|entry| {
-        dir.is_empty() || entry.original_parent == dir || entry.original_parent.starts_with(&prefix)
-    });
-    let matched_count = matches.clone().count();
-    let shown = limit.min(matched_count);
+    let rules::TrashSelection {
+        total_count,
+        exact_total_bytes: total_bytes,
+        matched_count,
+        items,
+    } = rules::select(entries, dir, limit);
+    let shown = items.len();
     let under = if dir.is_empty() {
         String::new()
     } else {
@@ -56,7 +56,7 @@ fn write_list(
         "trash: {total_count} items, {total_bytes} bytes; showing {shown} of {matched_count}{under}"
     )
     .map_err(|error| output_error(&error))?;
-    for entry in matches.take(limit) {
+    for entry in items {
         let deleted_at = timestamp::format_utc(entry.deleted_at_ms)?;
         let path = join_rel_path(&entry.original_parent, &entry.original_name);
         writeln!(

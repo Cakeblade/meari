@@ -22,6 +22,7 @@ mod inbox;
 mod inspect;
 mod paths;
 mod report;
+mod rules;
 #[cfg(any(windows, unix))]
 mod signal;
 mod state;

@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::round::RoundError;
 
-use super::transfer::TransferPermits;
+use super::transfer::{TransferKind, TransferPermits};
 use super::{EngineError, SyncEngine, TransferLimits, transfer};
 
 const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
@@ -120,7 +120,10 @@ async fn acquire_upload<'a>(
     if failed.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let permits = limits.acquire(size).await.map_err(io::Error::other)?;
+    let permits = limits
+        .acquire(size, TransferKind::Upload)
+        .await
+        .map_err(io::Error::other)?;
     Ok((!failed.load(Ordering::Relaxed)).then_some(permits))
 }
 
