@@ -1,7 +1,7 @@
 //! Synchronization orchestrator wiring `SyncPlanner`, `ObjectStore`, `ManifestCodec`, and `StateIndex`.
 
 mod apply;
-mod manifest;
+pub(crate) mod manifest;
 mod plan;
 mod report;
 mod transfer;
@@ -14,13 +14,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use meari_core::daemon::{ContentHasher, PathFilter};
-use meari_core::index::{RemoteIdentity, StateIndex, VaultRecord};
+use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultRecord};
 use meari_core::model::{EntryKey, EntryRecord, manifest_object_key};
 use meari_core::names::{NameProblem, NameRules, check_name};
 use meari_core::policy::{ConflictNamer, GcPlanner, SafetyThresholds, SyncPlan, SyncPlanner};
 use meari_core::storage::{ETag, ManifestCodec, ObjectStore};
 use thiserror::Error;
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::local::apply::cleanup_leftover_temporaries;
@@ -287,9 +288,8 @@ impl SyncEngine {
         vault_id: &str,
         options: &SyncOptions,
     ) -> Result<VaultRecord, EngineError> {
-        let index = Arc::clone(&self.index);
-        let id = vault_id.to_owned();
-        let vault = tokio::task::spawn_blocking(move || index.get_vault(&id))
+        let vault = self
+            .lookup_vault(vault_id)
             .await
             .map_err(io::Error::other)??
             .ok_or_else(|| EngineError::VaultNotFound(vault_id.to_owned()))?;
@@ -300,6 +300,15 @@ impl SyncEngine {
             });
         }
         Ok(vault)
+    }
+
+    pub(crate) fn lookup_vault(
+        &self,
+        vault_id: &str,
+    ) -> JoinHandle<Result<Option<VaultRecord>, IndexError>> {
+        let index = Arc::clone(&self.index);
+        let id = vault_id.to_owned();
+        tokio::task::spawn_blocking(move || index.get_vault(&id))
     }
 
     async fn read_base(&self, vault_id: &str) -> Result<Vec<EntryRecord>, EngineError> {

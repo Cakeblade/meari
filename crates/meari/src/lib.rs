@@ -1,4 +1,4 @@
-//! Meari command line: vault registration, sync, daemon, status, inbox, and manifest inspection.
+//! Meari command line: vault registration, sync, daemon, status, inbox, trash, and manifest inspection.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -27,9 +27,10 @@ mod state;
 mod status;
 mod sync;
 mod timestamp;
+mod trash;
 mod vault;
 
-use args::{Cli, Command, VaultCommand};
+use args::{Cli, Command, TrashCommand, VaultCommand};
 
 type CommandResult<T> = Result<T, String>;
 
@@ -51,7 +52,7 @@ pub trait Host {
     /// Looks up an environment variable (`std::env::var_os` in the real binary).
     fn var_os(&self, name: &str) -> Option<OsString>;
 
-    /// Builds the remote store for `sync`, `daemon`, and `inspect-manifest --vault`.
+    /// Builds the remote store for `sync`, `daemon`, `trash`, and `inspect-manifest --vault`.
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
 
     /// Resolves when `meari daemon` should stop: Ctrl+C or Ctrl+Break on Windows (also closing
@@ -179,6 +180,21 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
         Command::Daemon(input) => daemon::run(host, state_dir, &input).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,
         Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,
+        Command::Trash { command } => match command {
+            TrashCommand::List {
+                vault_id,
+                dir,
+                limit,
+            } => trash::list(host, state_dir, &vault_id, &dir, usize::from(limit), stdout).await?,
+            TrashCommand::Restore {
+                vault_id,
+                paths,
+                deleted_at,
+            } => {
+                return trash::restore(host, state_dir, &vault_id, &paths, deleted_at, stdout)
+                    .await;
+            }
+        },
     }
     Ok(EXIT_OK)
 }

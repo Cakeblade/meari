@@ -4,5 +4,6 @@ pub mod daemon;
 pub mod hasher;
 pub mod local;
 pub mod lock;
+pub mod restore;
 pub mod round;
 pub mod sync;

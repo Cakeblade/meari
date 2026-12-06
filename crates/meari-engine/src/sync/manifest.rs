@@ -6,6 +6,7 @@ use meari_core::model::{EntryRecord, NodeSnapshot, VaultManifest};
 use meari_core::policy::SyncPlan;
 use meari_core::storage::{CodecError, ETag, MAX_MANIFEST_BYTES, StorageError, WriteCondition};
 use tokio::io::AsyncReadExt as _;
+use tokio::task::JoinError;
 
 use crate::round;
 
@@ -22,9 +23,9 @@ pub(super) enum PreparedRound {
     },
 }
 
-pub(super) struct RemoteManifest {
-    pub(super) manifest: VaultManifest,
-    pub(super) etag: Option<ETag>,
+pub(crate) struct RemoteManifest {
+    pub(crate) manifest: VaultManifest,
+    pub(crate) etag: Option<ETag>,
 }
 
 impl RemoteManifest {
@@ -40,10 +41,28 @@ impl RemoteManifest {
         }
     }
 
-    fn write_condition(&self) -> WriteCondition {
+    pub(crate) fn write_condition(&self) -> WriteCondition {
         self.etag
             .clone()
             .map_or(WriteCondition::IfNotExists, WriteCondition::IfMatch)
+    }
+}
+
+pub(crate) enum ManifestError {
+    Storage(StorageError),
+    Codec(CodecError),
+    Io(io::Error),
+    Join(JoinError),
+}
+
+impl From<ManifestError> for EngineError {
+    fn from(error: ManifestError) -> Self {
+        match error {
+            ManifestError::Storage(error) => error.into(),
+            ManifestError::Codec(error) => error.into(),
+            ManifestError::Io(error) => error.into(),
+            ManifestError::Join(error) => io::Error::other(error).into(),
+        }
     }
 }
 
@@ -86,11 +105,9 @@ impl SyncEngine {
                 .await?;
             let manifest = build_manifest(&remote, &planned.plan, input.options)?;
             let (manifest, raw, size) = control
-                .wait_before_commit(
-                    vault_id,
-                    "encoding manifest",
-                    self.encode_manifest(manifest),
-                )
+                .wait_before_commit(vault_id, "encoding manifest", async {
+                    Ok(self.encode_manifest(manifest).await?)
+                })
                 .await?;
             let condition = remote.write_condition();
             control.check_cancelled(vault_id, "before manifest commit")?;
@@ -143,37 +160,47 @@ impl SyncEngine {
     }
 
     pub(super) async fn read_manifest(&self, key: &str) -> Result<RemoteManifest, EngineError> {
+        Ok(self.read_remote_manifest(key).await?)
+    }
+
+    pub(crate) async fn read_remote_manifest(
+        &self,
+        key: &str,
+    ) -> Result<RemoteManifest, ManifestError> {
         let (meta, body) = match self.store.get_stream(key).await {
             Ok(object) => object,
             Err(StorageError::NotFound) => return Ok(RemoteManifest::missing()),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(ManifestError::Storage(error)),
         };
         let mut raw = Vec::new();
         body.take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut raw)
-            .await?;
+            .await
+            .map_err(ManifestError::Io)?;
         manifest_size(&raw)?;
         let codec = Arc::clone(&self.codec);
         let manifest = tokio::task::spawn_blocking(move || codec.decode(&raw))
             .await
-            .map_err(io::Error::other)??;
+            .map_err(ManifestError::Join)?
+            .map_err(ManifestError::Codec)?;
         Ok(RemoteManifest {
             manifest,
             etag: Some(meta.etag),
         })
     }
 
-    async fn encode_manifest(
+    pub(crate) async fn encode_manifest(
         &self,
         manifest: VaultManifest,
-    ) -> Result<(VaultManifest, Vec<u8>, u64), EngineError> {
+    ) -> Result<(VaultManifest, Vec<u8>, u64), ManifestError> {
         let codec = Arc::clone(&self.codec);
         let (manifest, raw) = tokio::task::spawn_blocking(move || {
             let raw = codec.encode(&manifest)?;
             Ok::<_, CodecError>((manifest, raw))
         })
         .await
-        .map_err(io::Error::other)??;
+        .map_err(ManifestError::Join)?
+        .map_err(ManifestError::Codec)?;
         let size = manifest_size(&raw)?;
         Ok((manifest, raw, size))
     }
@@ -213,13 +240,13 @@ fn build_manifest(
     )?)
 }
 
-fn manifest_size(raw: &[u8]) -> Result<u64, EngineError> {
-    let size = u64::try_from(raw.len()).map_err(io::Error::other)?;
+fn manifest_size(raw: &[u8]) -> Result<u64, ManifestError> {
+    let size =
+        u64::try_from(raw.len()).map_err(|error| ManifestError::Io(io::Error::other(error)))?;
     if size > MAX_MANIFEST_BYTES {
-        return Err(CodecError::ManifestTooLarge {
+        return Err(ManifestError::Codec(CodecError::ManifestTooLarge {
             limit: MAX_MANIFEST_BYTES,
-        }
-        .into());
+        }));
     }
     Ok(size)
 }

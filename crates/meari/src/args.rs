@@ -29,6 +29,21 @@ impl Cli {
                 "--all can only be used when listing issues with meari inbox",
             ));
         }
+        if let Command::Trash {
+            command:
+                TrashCommand::Restore {
+                    paths,
+                    deleted_at: Some(_),
+                    ..
+                },
+        } = &self.command
+            && paths.len() > 1
+        {
+            return Err(Error::raw(
+                ErrorKind::ArgumentConflict,
+                "--deleted-at requires exactly one path",
+            ));
+        }
         Ok(self)
     }
 }
@@ -54,6 +69,59 @@ pub(super) enum Command {
     Status,
     /// List or act on synchronization issues.
     Inbox(Inbox),
+    /// List or restore files in a vault's remote trash.
+    Trash {
+        #[command(subcommand)]
+        command: TrashCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum TrashCommand {
+    /// List deleted files, newest first.
+    List {
+        /// ID of the registered vault.
+        vault_id: String,
+        /// Show files originally under this vault-relative directory (empty for the whole vault).
+        #[arg(long, value_name = "DIR", default_value = "", value_parser = trash_dir)]
+        dir: String,
+        /// Maximum number of items to show (1 to 1000).
+        #[arg(long, value_name = "N", default_value_t = 200, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+    },
+    /// Restore one or more deleted files.
+    Restore {
+        /// ID of the registered vault.
+        vault_id: String,
+        /// Original vault-relative file paths, using `/` as the separator.
+        #[arg(required = true, value_name = "PATH", value_parser = trash_relative_path)]
+        paths: Vec<String>,
+        /// Deletion time in milliseconds since the Unix epoch, for a single path.
+        #[arg(long, value_name = "MS", allow_negative_numbers = true)]
+        deleted_at: Option<i64>,
+    },
+}
+
+fn trash_dir(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    trash_relative_path(value)
+}
+
+/// The vault-relative path rule shared by `--dir` and restore paths (frontend §6 공통): `/`
+/// separates components, and no portable name contains `\`.
+fn trash_relative_path(value: &str) -> Result<String, String> {
+    if value.contains('\\') {
+        return Err("use '/' to separate path components".to_owned());
+    }
+    if value
+        .split('/')
+        .any(|component| matches!(component, "" | "." | ".."))
+    {
+        return Err("use a vault-relative path without empty, '.' or '..' components".to_owned());
+    }
+    Ok(value.to_owned())
 }
 
 #[derive(Args)]
