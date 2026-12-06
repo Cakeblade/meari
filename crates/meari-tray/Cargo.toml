@@ -1,0 +1,27 @@
+[package]
+name = "meari-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "meari-tray"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# The tray talks to the daemon only over 127.0.0.1, so it depends on meari-core for the DTOs and
+# never pulls object_store or SQLite into a resident process (docs/plans/M4.md W6).
+[dependencies]
+meari-core.workspace = true
+serde_json.workspace = true
+
+# Desktop pieces are Windows-only, so Linux builds and tests need no GTK.
+[target.'cfg(windows)'.dependencies]
+notify-rust.workspace = true
+open.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }
+tao.workspace = true
+tray-icon.workspace = true

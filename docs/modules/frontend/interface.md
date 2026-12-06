@@ -1,52 +1,239 @@
 # 프론트엔드 제어 인터페이스 (frontend/interface.md)
 
-> **연관 문서:** 웹 대시보드, 트레이, CLI의 역할 분담은 [개요 문서 (overview.md)](./overview.md)를 참고한다.
+> **연관 문서:** 웹 대시보드, 트레이, CLI의 역할 분담은 [개요 문서 (overview.md)](./overview.md)를 참고한다. 데몬 쪽 기동·종료 순서와 휴지통 복원 엔진은 [daemon/interface.md](../daemon/interface.md) §6·§7, 상태 폴더의 파일 형식은 [data-spec.md](../../data-spec.md) §5에 있다.
+>
+> **v2 (M4, 2026-12-06):** "같은 경로의 콘텐츠 협상"을 버리고 JSON API와 화면 경로를 나눴다. 인증·세션·발견 파일·보안 헤더를 정하고, 결재 응답·동작표·일괄 복원·오류 형식을 고정했다. 결정 근거는 [plans/M4.md](../../plans/M4.md) W1~W8.
 
-## 1. 설계 목적
-온디맨드 로컬 웹 대시보드, 시스템 트레이(`meari-tray`), 터미널 CLI가 모두 **동일한 단일 규격**으로 [동기화 데몬](../daemon/overview.md)과 통신하도록 `127.0.0.1` 루프백 HTTP API의 요청·응답 양식을 고정한다.
+## 1. 설계 목적과 경로 구분
+`meari daemon`이 `127.0.0.1`에 여는 HTTP 서버의 입출력을 고정한다. DTO는 `meari-core::api`에 있다.
 
-* **바인딩 원칙:** `http://127.0.0.1:<port>` 전용 (외부 인터페이스 바인딩 금지).
-* **인증 헤더:** 모든 API 요청은 OS 사용자 데이터 폴더에 생성된 로컬 토큰을 `X-Meari-Token` 헤더(웹 대시보드 접속 시 `HttpOnly` 로컬 세션 쿠키로 교환)로 전달해야 한다.
-* **콘텐츠 협상:** CLI와 트레이는 `Accept: application/json`으로 구조화된 JSON을 주고받으며, 웹 대시보드(HTMX)는 같은 동작을 HTML 조각 또는 페이지로 렌더링 받는다. 아래 명세는 기준이 되는 정규 데이터 입출력(JSON 스키마 대응)을 정의한다.
+* **두 갈래의 경로:** 같은 경로에서 형식을 고르지 않는다.
+  * **JSON API (`/api/v1/...`):** 트레이, `meari dashboard`, 스크립트가 쓴다. 토큰 헤더로 인증한다(§3②). 요청·응답 본문은 JSON이다.
+  * **화면 (`/`, `/vaults/...`, `/inbox/...`, `/login`, `/logout`, `/assets/...`):** 브라우저가 쓴다. 세션 쿠키로 인증한다(§3③). HTML 페이지와 HTMX 조각을 준다.
+* **CLI와의 관계 (W4):**
+  * CLI 명령(`status`, `inbox`, `vault`, `trash`)은 지금처럼 `state.db`와 엔진을 직접 쓴다. 데몬이 꺼져 있어도 동작해야 하기 때문이다.
+  * HTTP를 부르는 CLI 명령은 `meari dashboard` 하나다(§8①).
+  * **규칙은 한 벌만 둔다:** 아래 세 규칙은 `meari` 크레이트 안의 공용 함수로 두고 CLI와 HTTP 처리기가 같이 부른다.
+    * `available_actions` 도출(§7①의 표)
+    * 결재·확인의 오류 매핑(§7②의 표)
+    * 볼트 등록 검증(§5②)
+* **목록이 보여 주는 것:** 디렉터리 목록과 검색은 이 기기의 Base(마지막으로 원격과 합의한 항목, daemon §2 3번)만 보여 준다. 아직 올리지 않은 로컬 새 파일은 나오지 않는다. 엔진은 `Conflict`·`Blocked` 상태를 기록하지 않으므로 `status`는 사실상 늘 `synced`다.
+* **화면 언어:** 영어로 시작한다(CLI와 같음). 다국어는 나중이다.
 
 ---
 
-## 2. 상태 및 볼트 관리 입출력
+## 2. 서버 수명과 발견
 
-### ① 전체 데몬·볼트 상태 조회
-* **입력:** `GET /api/v1/status`
+### ① 기동·종료 순서
+* **기동 (반드시 이 순서):** 데몬 잠금 → 남은 `http.json` 지우기 → 결재 요청 지우기 → 토큰 준비 → 포트 바인딩 → 발견 파일 쓰기 → 볼트 루프와 HTTP 서비스 시작.
+  * 두 번째 데몬은 잠금에서 "이미 실행 중"으로 끝나고, 첫 데몬의 `http.json`을 건드리지 않는다.
+  * 잠금 뒤 단계가 실패하면 종료 코드 1이다. 발견 파일은 남기지 않고, 잠금은 풀린다.
+* **종료:** 신호(또는 `POST /api/v1/shutdown`) → 새 연결 접수 중단 → 진행 중인 요청과 복원 작업, 볼트 루프를 종료 유예(30초) 하나로 묶어 기다림 → `http.json` 삭제 → 잠금 해제.
+  * 종료 신호 뒤에 도착한 쓰기 요청(POST·DELETE, `shutdown` 제외)은 `503 unavailable`이다. 읽기 요청은 연결이 남아 있는 동안 처리한다.
+* 자세한 계약은 daemon/interface.md §6 "HTTP 계층과 조립"이다.
+
+### ② 바인딩
+* `127.0.0.1`에만 연다. IPv6 루프백(`[::1]`)과 외부 인터페이스는 열지 않는다.
+* HTTP/1.1만 쓴다(HTTP/2를 켜지 않는다). 그래서 모든 요청에 `Host`가 있다.
+* 포트는 기본 `47700`(`meari_core::api::DEFAULT_HTTP_PORT`)이고 `meari daemon --http-port <N>`으로 바꾼다.
+  * `0`이면 OS가 고르고, 발견 파일에 실제 포트를 쓴다(시험용).
+  * 그 밖에는 1024~65535만 받는다. `Host` 검사가 포트를 요구하므로(§3①) 브라우저가 포트를 빼는 80번은 쓸 수 없다.
+
+### ③ 발견 파일 `http.json`
+* 형식은 `HttpDiscovery { port, pid, started_at_ms }`다. 파일 규칙은 data-spec §5다.
+* **클라이언트(CLI·트레이)의 절차:**
+  1. 상태 폴더의 `http.json`을 읽는다. 없으면 "데몬 꺼짐"이다.
+  2. 데몬 잠금으로 데몬이 실제로 도는지 본다(`daemon_running`). 잠금이 풀려 있으면 남은 파일이므로 "데몬 꺼짐"이고, 그 포트로 토큰을 보내지 않는다.
+  3. `http.json`을 다시 읽어 1과 같을 때만 넘어간다. 없거나 다르면 1부터 다시 한다(데몬이 막 뜨는 중이다).
+  4. 토큰 헤더를 붙여 `127.0.0.1:<port>`로 요청한다. 프록시 설정은 쓰지 않는다.
+  5. 연결 오류가 나면 1부터 다시 하기 전까지 토큰을 보내지 않는다.
+  * 2·3의 이유: 남은 파일의 포트를 다른 프로세스가 차지했을 때 토큰을 넘기지 않으려는 것이다. 새 데몬은 잠금을 얻자마자 남은 파일을 지우므로(daemon §6), 3까지 하면 남는 창이 거의 없다.
+
+### ④ 토큰 `api.token`
+* 무작위 32바이트를 소문자 16진수 64자로 쓴 값이다. 데몬이 처음 뜰 때 만들고, 파일 규칙(권한 포함)은 data-spec §5다.
+* 값은 `Debug`를 가린 뉴타입으로 들고, 로그·오류 문구·응답에 남기지 않는다(engineering-rules §5.1).
+* 비교는 길이가 같을 때 모든 바이트를 훑는 상수 시간 비교다(직접 쓴다. 새 의존성 없음).
+* 교체는 파일을 지우고 데몬을 다시 켜는 것으로 한다.
+
+---
+
+## 3. 요청 검사와 보안 헤더
+
+### ① 모든 요청: `Host`
+* `Host` 헤더가 정확히 하나이고, 값이 정확히 `127.0.0.1:<실제 포트>` 또는 `localhost:<실제 포트>`여야 한다. 바이트 단위로 비교한다.
+* 아니면 `403 forbidden`이다. 없음, 둘 이상, 포트 다름, 포트 생략, `127.0.0.1.evil:<포트>`, `[::1]:<포트>`가 모두 여기에 걸린다.
+* DNS 리바인딩을 막으려는 것이다. 정적 파일(`/assets/...`)도 검사한다.
+
+### ② JSON API: 토큰
+* **검사 순서:** `Host` → 토큰 → 경로·메서드.
+  * 토큰이 없거나 틀리면, 경로가 있든 없든 메서드가 맞든 틀리든 `401 unauthorized`다. 인증 전에는 어떤 경로가 있는지 알려 주지 않는다.
+  * 인증 뒤 없는 경로는 `404 not_found`, 메서드가 틀리면 `405 method_not_allowed`다. 이 기본 응답도 `ApiError` 본문과 §3④의 헤더를 단다.
+  * 구현 주의(axum): 토큰 검사를 `route_layer`에 걸면 경로 판정이 먼저 돌아 없는 경로가 `404`가 된다. `/api/v1` 전체를 감싸는 층에 건다. `nest`와 fallback이 겹치는 방식은 계약 테스트로 확인한다.
+* `X-Meari-Token` 헤더(`meari_core::api::TOKEN_HEADER`)만 본다.
+  * 쿼리 문자열의 토큰은 무시한다.
+  * 세션 쿠키로는 JSON API를 쓸 수 없다. 코드 발급(`/api/v1/session/code`)도 마찬가지다.
+
+### ③ 화면: 세션과 쓰기 요청
+* **검사 순서:** `Host`(403) → `/assets/...`·`/login`은 여기서 바로 처리 → 세션(401) → 쓰기 요청이면 `HX-Request`·`Origin`(403) → 경로·메서드(404·405).
+* **세션:** 화면 경로는 세션 쿠키가 있어야 한다(`/login`과 `/assets/...` 제외).
+  * 세션이 없거나 만료됐으면 `401`이다.
+    * 보통 요청이면 로그인 안내 페이지다. 안내 문구는 "이 컴퓨터에서 `meari dashboard`를 실행하라"이고, 동작을 일으키는 링크는 없다.
+    * HTMX 요청(`HX-Request: true`)이면 조각 자리에 안내 페이지를 끼우지 않도록 `HX-Refresh: true`를 함께 준다. 페이지 전체가 다시 읽혀 안내 페이지가 된다. 오류 응답에서도 HTMX가 이 헤더를 따르는지는 M4-d에서 확인한다.
+* **읽기(GET):** 화면의 GET 경로는 부작용이 없다(`/login` 제외).
+* **쓰기(POST):** 세션에 더해 아래를 모두 요구한다. 어긋나면 `403`이다.
+  * `HX-Request: true` 헤더
+  * `Origin`이 `http://` + 요청의 `Host`와 정확히 같음. `Origin`이 없거나 `null`이면 거부한다.
+* 세션이 있는 쓰기 경로에 GET이면 `405`다.
+* **무엇이 막는가:**
+  * 같은 PC 다른 포트의 루프백 페이지는 "같은 사이트"라 `SameSite`가 막지 못한다.
+  * 막는 것은 `Origin` 일치 검사, 그리고 사용자 정의 헤더(`HX-Request`) 때문에 생기는 CORS 사전 요청이다.
+  * CORS 응답 헤더(`Access-Control-*`)는 어떤 경로에서도 내지 않는다.
+
+### ④ 응답 헤더 (모든 응답)
+| 헤더 | 값 | 이유 |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` | 인라인 스크립트·스타일 금지, 클릭재킹 방지 |
+| `X-Frame-Options` | `DENY` | 오래된 브라우저의 클릭재킹 방지 |
+| `Cache-Control` | `no-store` | 볼트 내용이 디스크 캐시에 남지 않게 |
+| `Referrer-Policy` | `no-referrer` | 경로가 담긴 주소를 밖으로 보내지 않게 |
+| `X-Content-Type-Options` | `nosniff` | 형식 추측 금지 |
+
+* 클릭재킹을 따로 막는 이유: 같은 출처의 iframe 안 HTMX 요청은 `HX-Request`·`Origin` 검사를 통과하기 때문이다.
+* CSP 때문에 화면은 인라인 `<script>`·`<style>`·`style=""` 속성을 쓰지 않는다. 스크립트와 CSS는 `/assets`에서만 받는다.
+
+### ⑤ 브라우저 로그인 (일회용 코드)과 세션
+1. CLI(`meari dashboard`)나 트레이가 토큰 헤더로 `POST /api/v1/session/code`를 부른다(§8①).
+2. 데몬은 60초 동안 한 번만 쓸 수 있는 코드를 준다.
+3. 브라우저로 `http://127.0.0.1:<포트>/login?code=<코드>`를 연다. 주소는 늘 `127.0.0.1`이다(`localhost`와 쿠키가 갈리지 않게).
+4. 데몬은 세션 쿠키를 주고 `303`으로 `/`에 넘긴다. 주소창에서 코드가 지워진다.
+* **`/login` 규칙:**
+  * `GET`일 때만 코드를 쓴다. `HEAD`를 포함한 다른 메서드는 `405`다. axum의 `get()` 경로는 `HEAD`에도 같은 처리기를 돌리므로(M4-0에서 확인) 따로 막아야 한다. 코드가 `HEAD`에 소모되지 않게 하려는 것이다.
+  * 코드가 없거나, 모르거나, 썼거나, 60초가 지났으면 `403`과 "로그인 링크가 만료됐다. `meari dashboard`를 다시 실행하라"는 페이지다. 쿠키는 주지 않는다.
+  * 이미 세션이 있어도 코드가 맞으면 새 세션을 준다.
+* **코드:** 무작위 32바이트(16진수 64자). 남아 있는 코드는 최대 16개이고, 17번째를 만들면 가장 오래된 코드를 버린다.
+* **쿠키:** `meari_session_<포트>=<세션 id>; HttpOnly; SameSite=Strict; Path=/`. `Max-Age`가 없으므로 브라우저를 닫으면 사라진다. 평문 HTTP라 `Secure`는 붙이지 않는다.
+* **세션:**
+  * id는 무작위 32바이트(16진수 64자)이고 데몬 메모리에만 있다. 데몬이 다시 켜지면 모두 사라진다.
+  * 유휴 30분이 지나면 만료된다. 화면 요청마다 유휴 시계를 다시 센다.
+  * 만든 뒤 12시간이 지나면 요청이 와도 만료된다.
+  * 최대 16개다. 17번째를 만들면 가장 오래 쓰지 않은 세션을 버린다.
+* **로그아웃:** `POST /logout`(쓰기 규칙 적용). 세션을 지우고 같은 이름의 쿠키를 `Max-Age=0`으로 내려 보낸 뒤 `HX-Redirect: /`를 준다.
+* **토큰을 주소에 넣지 않는 이유:** 브라우저 기록에 남기 때문이다.
+
+### ⑥ 남는 위험 (사용자가 받아들임, 2026-12-06)
+1. **쿠키는 포트를 가리지 않는다(RFC 6265 §8.5).** 브라우저가 같은 PC의 다른 루프백 서버(다른 OS 사용자가 연 것 포함)에 접속하면 세션 쿠키가 그 서버로 간다. 그 서버는 이를 재사용할 수 있다. 유휴·최대 수명과 로그아웃으로 줄인다. 근본 대책(출처 범위 저장소 + 헤더)은 미룬다.
+2. **Linux 다중 사용자:** 브라우저를 띄우는 명령줄에 로그인 코드가 실려 다른 사용자가 `/proc`로 볼 수 있다. 60초 일회용이라 위험이 낮다.
+3. **Windows 상태 폴더 위치:** 상태 폴더를 사용자 프로필 밖(예: `D:\`)에 두면 다른 사용자가 `api.token`을 읽을 수 있다. `unsafe` 금지라 접근 권한을 직접 걸 수 없으니 usage.md에 경고한다.
+
+* **SSH 터널(Linux 서버):** 로컬 쪽 포트를 원래 포트와 같게 맞춰야 `Host`·`Origin` 검사를 통과한다(`ssh -L 47700:127.0.0.1:47700`).
+
+---
+
+## 4. 오류 형식
+
+### ① JSON API
+`/api/v1` 경로의 모든 오류는 아래 본문(`ApiError`)과 표의 상태 코드다. 요청 본문이나 쿼리를 해석하지 못하면(형식 오류, 잘못된 `Content-Type` 포함) `400 bad_request`다. 요청 본문은 4 MiB까지 받고, 넘으면 역시 `400`이다(axum 기본 2 MiB의 `413`을 바꾼다. 1,000개 복원 요청이 들어가는 크기다).
+
+```json
+{ "error": "issue_closed", "message": "issue #14 is already closed (superseded)", "replaced_by": 17 }
+```
+
+| 상태 | `error` (`ApiErrorCode`) | 언제 |
+|---|---|---|
+| 400 | `bad_request` | 본문·쿼리 해석 실패, 잘못된 볼트 id·경로·`dir`, `use_default_filter: false`, 빈 검색어, 복원 항목 0개나 1,000개 초과 |
+| 401 | `unauthorized` | 토큰 없음·틀림 |
+| 403 | `forbidden` | `Host` 검사 실패 |
+| 404 | `not_found` | 없는 경로, 등록되지 않은 볼트, 없는 이슈, 없는 폴더 |
+| 405 | `method_not_allowed` | 경로는 있지만 메서드가 다름 |
+| 409 | `issue_closed` | 닫힌 이슈를 결재·확인함. 대체된 보류 이슈면 `replaced_by`에 지금 열린 보류 이슈 번호 |
+| 409 | `action_not_allowed` | 그 이슈 종류에 허용되지 않은 동작 |
+| 409 | `vault_conflict` | 같은 볼트 id가 있거나 경로가 다른 볼트와 겹침 |
+| 409 | `remote_mismatch` | 볼트에 등록된 원격이 데몬의 원격 설정과 다름 |
+| 500 | `internal` | 상태 DB 오류, 장부 해석 오류, 원격 저장소 인증 실패(`Unauthorized`, 다시 해도 안 됨), 그 밖의 내부 오류 |
+| 501 | `not_implemented` | 미룬 경로(§5③) |
+| 503 | `unavailable` | 그 밖의 원격 저장소 오류·커밋 경합·종료로 인한 복원 취소(다시 시도), 종료 신호 뒤의 쓰기 요청 |
+
+* `replaced_by`는 `issue_closed`에서만 값이 있고, 그 밖에는 `null`이다.
+* 상태 코드는 `ApiErrorCode::http_status`가 정한다.
+* `message`는 사람이 읽는 영어 문장이다. 토큰·세션 id·코드를 담지 않는다.
+
+### ② 화면
+* 페이지 요청의 오류는 같은 상태 코드의 오류 페이지다.
+* HTMX 요청의 오류는 같은 상태 코드의 오류 조각이다. 화면의 HTMX 설정이 4xx·5xx 응답도 바꿔 끼우게 한다(§9②).
+
+---
+
+## 5. 상태·볼트
+
+### ① 상태: `GET /api/v1/status`
 * **출력 (`DaemonStatusResponse`):**
   ```json
   {
     "daemon_state": "idle | syncing | attention_required",
     "unresolved_issue_count": 2,
-    "active_transfers": { "uploading": 0, "downloading": 0 },
+    "latest_issue_id": 17,
+    "active_transfers": { "uploading": 0, "downloading": 3 },
     "vaults": [
       {
         "vault_id": "papers",
         "local_path": "D:\\Workspace\\Papers",
         "state": "synced | syncing | hold",
-        "last_synced_at_ms": 1763885000000
+        "last_synced_at_ms": 1763885000000,
+        "last_error": null,
+        "watch_error": null,
+        "hold_issue_id": null
       }
     ]
   }
   ```
+* **볼트 하나 (`VaultStatusDto`):**
+  * `state`: DB가 `hold`면 `hold`다. 아니면 그 볼트의 라운드 잠금이 잡혀 있을 때 `syncing`(`vault_locked`, daemon §6 "잠금"), 그 밖에는 `synced`다.
+  * `hold_issue_id`: 그 볼트의 열린 `mass_change_hold` 이슈 번호다.
+  * 나머지는 `vaults` 행 그대로다. 순서는 `vault_id` 오름차순이다.
+* **이슈 수와 번호:**
+  * `unresolved_issue_count`: 열린 이슈 수.
+  * `latest_issue_id`: 열린 것과 닫힌 것을 모두 합쳐 가장 큰 이슈 번호다. 이슈가 하나도 없으면 `null`이다. 이슈 번호는 재사용되지 않으므로(`AUTOINCREMENT`) 트레이는 이전 값과의 차이로 새 이슈 수를 센다.
+  * 두 값은 `list_issues(true)` 한 번으로 구한다. 이슈가 많아져 느려지면 전용 질의를 더한다(M5).
+* **`active_transfers`:** 모든 볼트를 합친, 지금 전송 허가를 쥔 올리기·받기 수다(daemon §5 `TransferLimits::active`).
+* **`daemon_state`:** 위에서부터 처음 맞는 것이다.
+  1. `attention_required`: 열린 이슈가 있거나 `hold`인 볼트가 있다. 사람이 결재하거나 확인할 일이 있다는 뜻이다.
+  2. `syncing`: `syncing`인 볼트가 있거나 전송이 하나라도 있다.
+  3. `idle`: 그 밖.
+  * `last_error`·`watch_error`는 `daemon_state`를 바꾸지 않는다. 오류는 데몬이 스스로 다시 시도하고, 일시 오류까지 "주의"로 치면 오프라인 노트북이 내내 주의 아이콘이 된다. 두 값은 볼트 항목에 있으므로 화면과 트레이 툴팁이 따로 보여 준다.
 
-### ② 원격 볼트 목록 조회 및 로컬 연결·해제
-* **원격 버킷 내 볼트 조회:** `GET /api/v1/remote-vaults` → 버킷 `vaults/index.json`에 등록된 볼트 ID 목록과 현재 기기 연결 여부 반환.
-* **로컬 폴더 볼트 연결:** `POST /api/v1/vaults`
-  * **입력:** `{ "vault_id": "papers", "local_path": "D:\\Workspace\\Papers", "use_default_filter": true }`
-  * **출력:** 성공 시 연결된 볼트 정보 반환, 동일 기기 내 기존 볼트와 절대 경로 포함 관계가 겹칠 경우 `409 Conflict` 반환.
-* **볼트 연결 해제:** `DELETE /api/v1/vaults/{vault_id}` (로컬 파일과 원격 데이터는 유지하고 이 기기의 동기화 매핑만 해제)
+### ② 볼트 목록과 연결
+* **목록:** `GET /api/v1/vaults` → `VaultListResponse { vaults }`. 항목은 ①과 같은 `VaultStatusDto`다.
+* **연결:** `POST /api/v1/vaults`
+  * **입력 (`ConnectVaultRequest`):** `{ "vault_id": "papers", "local_path": "D:\\Workspace\\Papers", "use_default_filter": true }`
+  * **검증(CLI `vault add`와 같은 함수):**
+    1. `use_default_filter`가 거짓이면 `400`이다. 사용자 제외 규칙은 M5다.
+    2. 볼트 id 문자 집합(`[a-z0-9_-]`)과 길이.
+    3. 로컬 경로: 있는 폴더, 정규화, 절대 경로, UTF-8.
+    4. 상태 폴더가 볼트 안에 있지 않음.
+    5. 데몬의 원격 설정으로 `register_vault`. `VaultAlreadyExists`·`OverlappingVaultPath`는 `409 vault_conflict`, `InvalidVaultPath`는 `400`이다.
+    * 1~4의 실패는 `400 bad_request`다.
+  * **출력:** `201`과 새 볼트의 `VaultStatusDto`.
+  * 감독자가 다음 볼트 목록 읽기(5초 안)에 그 볼트의 루프를 띄운다.
+
+### ③ 미룬 경로 (M5)
+아래 경로는 인증 뒤 `501 not_implemented`다.
+* `GET /api/v1/remote-vaults`: 버킷의 볼트 목록(`vaults/index.json`).
+* `DELETE /api/v1/vaults/{vault_id}`: 이 기기의 볼트 연결 해제.
 
 ---
 
-## 3. FTP 스타일 디렉터리·검색·휴지통 탐색 입출력
+## 6. 탐색·검색·휴지통
 
-데몬의 `StateIndex`(마운트된 볼트) 또는 원격 `VaultManifest` 메모리 이진 탐색(미연결 볼트·휴지통) 결과를 그대로 반환한다.
+### 공통
+* **경로의 볼트 id:** 등록되지 않았으면 `404`다.
+* **`dir` 쿼리:** 볼트 기준 상대 경로이고 구분자는 `/`다. 생략하거나 `""`이면 루트다.
+  * 앞뒤 `/`, 빈 구성 요소, `.`·`..` 구성 요소가 있으면 `400`이다.
+* **시각:** `mtime_ms`는 `mtime_ns`를 1,000,000으로 내림 나눗셈(`div_euclid`)한 값이다.
+* **`hash_short`:** 해시 다이제스트의 앞 4바이트를 소문자 16진수 8자로 쓴 것이다. 폴더는 `null`이다.
 
-### ① 직속 디렉터리 리스팅 (`Index of /...`)
-* **입력:** `GET /api/v1/vaults/{vault_id}/entries?dir=2026/papers` (`dir` 생략 시 루트 `""`)
+### ① 직속 디렉터리 목록 (`Index of /...`)
+* **입력:** `GET /api/v1/vaults/{vault_id}/entries?dir=2026/papers`
+* 루트가 아닌 `dir`이 인덱스에 폴더로 없으면 `404`다.
 * **출력 (`DirListingResponse`):**
   ```json
   {
@@ -59,26 +246,83 @@
     ]
   }
   ```
+  * `parent_dir`은 루트면 `null`, 맨 위 폴더면 `""`다.
+  * `items`는 `list_dir` 순서(폴더 먼저, 이름순)다.
 
-### ② 파일명 빠른 검색 (Random Search)
+### ② 이름 검색
 * **입력:** `GET /api/v1/vaults/{vault_id}/search?q=draft&limit=50`
-* **출력:** 일치하는 항목들의 `(parent_dir, name, is_dir, status, size, mtime_ms)` 배열.
+  * `q`는 앞뒤 공백을 뺀 값이고, 비면 `400`이다.
+  * `limit`은 기본 50이고, 서버가 1~500으로 자른다.
+* **출력 (`SearchResponse`):** `{ "vault_id", "query", "items": [SearchEntryDto], "truncated" }`
+  * `truncated`는 `limit`보다 많이 맞았는지다. 서버는 `limit + 1`개를 찾아 판단한다.
 
-### ③ 원격 휴지통 탐색 및 개별 복원
-* **휴지통 목록 조회:** `GET /api/v1/vaults/{vault_id}/trash` → 삭제된 항목 목록(`original_parent`, `original_name`, `hash_short`, `size`, `deleted_at_ms`) 및 휴지통 총용량 반환.
-* **선택 항목 복원:** `POST /api/v1/vaults/{vault_id}/trash/restore`
-  * **입력:** `{ "original_parent": "2026/papers", "original_name": "old.pdf", "deleted_at_ms": 1763800000000 }`
-  * **출력:** 복원 완료 경로 (동명 파일이 이미 있으면 충돌 분리 규칙과 동일하게 사본 이름으로 복원).
+### ③ 휴지통 목록
+* **입력:** `GET /api/v1/vaults/{vault_id}/trash?dir=2026&limit=200`
+  * 원격 장부를 읽는다(`SyncEngine::list_trash`, daemon §7). 요청마다 장부 `GET` 한 번이다.
+  * `dir`은 원래 위치가 `dir`이거나 그 아래인 항목만 고른다. 휴지통에는 지워진 폴더가 따로 없고 파일만 있으므로 트리가 아니라 거르기다.
+    * 구성 요소 단위로, 바이트 그대로(대소문자 구분) 비교한다. `original_parent == dir`이거나 `original_parent`가 `dir + "/"`로 시작하면 맞다. 그래서 `2026`은 `20261`과 맞지 않는다.
+  * HTTP 계층은 휴지통 목록과 복원을 한 번에 하나만 돌린다(daemon §6 "HTTP 계층과 조립").
+  * `limit`은 기본 200이고, 서버가 1~1,000으로 자른다. GC가 없어 휴지통이 계속 커지기 때문이다.
+* **출력 (`TrashListResponse`):**
+  ```json
+  {
+    "vault_id": "papers",
+    "dir": "2026",
+    "total_count": 5120,
+    "total_bytes": 734003200,
+    "matched_count": 31,
+    "items": [
+      { "original_parent": "2026/papers", "original_name": "old.pdf", "hash_short": "9f8e7d6c", "size": 18840, "deleted_at_ms": 1763800000000 }
+    ]
+  }
+  ```
+  * `total_count`·`total_bytes`는 휴지통 전체, `matched_count`는 `dir`에 맞은 수다.
+  * `items`는 최근에 지운 것부터(`deleted_at_ms` 내림차순, 같으면 `original_parent`·`original_name` 오름차순) 최대 `limit`개다.
+* **오류:** 등록된 원격이 다르면 `409 remote_mismatch`, 원격 저장소 오류는 `503`(인증 실패는 `500`), 장부 해석 오류는 `500`이다.
+
+### ④ 휴지통 복원 (일괄)
+* **입력:** `POST /api/v1/vaults/{vault_id}/trash/restore`
+  ```json
+  { "items": [ { "original_parent": "2026/papers", "original_name": "old.pdf", "deleted_at_ms": 1763800000000 } ] }
+  ```
+  * 항목은 1~1,000개다. 아니면 `400`이다.
+  * 휴지통 항목은 `(original_parent, original_name, deleted_at_ms)`로 가린다(data-spec §4②).
+* **출력 (`RestoreTrashResponse`):** 요청 순서대로 항목마다 결과 하나다.
+  ```json
+  {
+    "vault_id": "papers",
+    "results": [
+      { "item": { "original_parent": "2026/papers", "original_name": "old.pdf", "deleted_at_ms": 1763800000000 },
+        "status": "restored", "path": "2026/papers/old (restored).pdf" }
+    ]
+  }
+  ```
+  | `status` | 뜻 | `path` |
+  |---|---|---|
+  | `restored` | 장부에 되살렸다 | 되살린 경로(원래 이름 또는 `(restored)` 사본 이름) |
+  | `already_present` | 같은 내용이 이미 그 자리에 있어 아무것도 하지 않았다 | 그 내용이 있는 경로 |
+  | `not_found` | 그런 휴지통 항목이 없다(이미 복원됨 포함) | `null` |
+  | `restore_path_blocked` | 조상 경로가 파일이거나 대소문자만 다른 이름이다 | 막은 조상 경로 |
+  | `blob_missing` | 원격에 블롭이 없다 | `null` |
+* **규칙:** 판정·이름·커밋은 daemon §7이다. 요약:
+  * 성공한 항목만 모아 장부를 한 번 커밋한다. 하나도 없으면 커밋하지 않는다.
+  * 같은 원래 위치의 서로 다른 항목이 여럿이면 요청 순서대로 판정한다. 첫 번째는 원래 이름이 되고, 두 번째는 `old (restored).pdf`가 된다. 두 번째가 첫 번째와 같은 내용이면 `already_present`다.
+  * 로컬 파일과 인덱스는 건드리지 않는다. 다음 라운드가 원격에만 있는 항목으로 보고 받는다.
+* **처리기:**
+  * 복원을 데몬의 작업 추적기에 `spawn`한 뒤 기다린다. 취소 토큰은 데몬의 종료 토큰이다. 클라이언트가 끊겨도 커밋 구간이 끊기지 않는다. 종료 때는 유예 안에서 끝나기를 기다린다.
+  * `restored`가 하나라도 있으면 그 볼트의 장부 폴링을 바로 깨운다(`PollRequests::request`, daemon §6).
+* **오류:** 요청 전체가 실패하면 아래다. 이때 장부는 바뀌지 않았거나, 바뀌었는지 모른다(원격 오류). 목록을 다시 읽어 확인한다.
+  * `409 remote_mismatch`
+  * `503 unavailable`: 원격 저장소 오류(인증 실패 제외), 커밋 경합 3회 초과, 종료로 인한 취소(`Cancelled`)
+  * `500 internal`: 원격 인증 실패, 장부 해석 오류, 상태 DB 오류, 기기 이름 오류
 
 ---
 
-## 4. 이슈·알림 보관함 (Issue Inbox) 입출력
+## 7. 이슈 보관함
 
-충돌, 파일 차단 오류, 대량 변경 보류(Hold), 휴지통 임계치 도달 알림을 조회하고 사람의 결정을 전달한다.
-
-### ① 미해결 이슈 목록 조회
-* **입력:** `GET /api/v1/inbox?include_resolved=false`
-* **출력 (`InboxListResponse`):**
+### ① 이슈 목록
+* **입력:** `GET /api/v1/inbox?include_resolved=false` (생략하면 `false`)
+* **출력 (`InboxListResponse`):** `issue_id` 내림차순이다.
   ```json
   {
     "issues": [
@@ -87,19 +331,96 @@
         "vault_id": "papers",
         "kind": "conflict | blocked | mass_change_hold | trash_threshold",
         "target_path": "project/build_out",
-        "detail_msg": "단일 배치에서 파일 1,840개(620 MB) 생성이 감지되어 전송을 보류했습니다.",
-        "available_actions": ["approve_sync", "exclude_path"],
+        "detail_msg": "mass create: 1840 entries, 650117120 bytes under project/build_out",
+        "approval_requested": false,
+        "resolution": null,
+        "available_actions": ["approve_sync"],
         "created_at_ms": 1763885100000
       }
     ]
   }
   ```
+  * `resolution`은 열린 이슈면 `null`, 닫혔으면 `completed | acknowledged | superseded`다.
+* **동작표 (`available_actions`, 공용 함수):** M4가 만드는 이슈는 `conflict`와 `mass_change_hold`뿐이다(`blocked`·`trash_threshold`는 M5).
 
-### ② 이슈 결재 명령 전달
-* **입력:** `POST /api/v1/inbox/{issue_id}/resolve`
+  | 이슈 | 상태 | `available_actions` |
+  |---|---|---|
+  | `mass_change_hold` | 열림, 결재 요청 없음 | `["approve_sync"]` |
+  | `mass_change_hold` | 열림, 결재 요청됨 | `[]` (라운드가 실행하기를 기다림) |
+  | `conflict`·`blocked`·`trash_threshold` | 열림 | `["acknowledge"]` |
+  | 모든 종류 | 닫힘 | `[]` |
+
+  * `exclude_path`·`approve_gc`는 M4에서 어떤 이슈에도 나오지 않는다.
+
+### ② 결재·확인
+* **입력:** `POST /api/v1/inbox/{issue_id}/resolve`, 본문 `{ "action": "approve_sync | exclude_path | acknowledge | approve_gc" }`
+* **처리와 결과 (공용 함수, CLI `inbox approve`·`ack`와 같음):** 검사 순서는 없음 → 닫힘 → 허용되지 않음이다(daemon §2 8번).
+
+  | 상황 | 결과 |
+  |---|---|
+  | 이슈 없음 | `404 not_found` |
+  | 닫힌 이슈 | `409 issue_closed`(대체됐으면 `replaced_by`) |
+  | 열린 보류 + `approve_sync` | `request_approval` → `200 { "issue_id": 14, "resolved": false, "follow_up_triggered": true }`. 이미 요청돼 있어도 같다 |
+  | 열린 비보류 + `acknowledge` | `acknowledge` → `200 { "issue_id": 15, "resolved": true, "follow_up_triggered": false }` |
+  | 보류 + `acknowledge`, 비보류 + `approve_sync` | `409 action_not_allowed` |
+  | 열린 이슈 + `exclude_path`·`approve_gc` | `409 action_not_allowed` |
+
+  * `approve_sync`는 결재 요청만 기록한다. 이슈는 데몬의 결재 라운드가 끝까지 돌 때 닫힌다(daemon §6 "보류와 결재"). 우편함이 5초 안에 읽는다.
+  * 보류 중에 휴지통 복원 등으로 그 기기의 계획이 바뀌면 토큰이 달라져 이슈가 대체되고, 걸려 있던 결재는 실행되지 않는다. 계획이 그대로면 토큰도 그대로다. 어느 쪽이든 사람이 본 계획만 실행된다(daemon §7).
+
+---
+
+## 8. 세션 코드와 데몬 제어
+
+### ① 로그인 코드: `POST /api/v1/session/code`
+* 본문은 없다. 토큰 헤더만 받는다.
+* **출력 (`SessionCodeResponse`):**
   ```json
-  {
-    "action": "approve_sync | exclude_path | acknowledge | approve_gc"
-  }
+  { "code": "<16진수 64자>", "login_url": "http://127.0.0.1:47700/login?code=<코드>", "expires_in_secs": 60 }
   ```
-* **출력:** 갱신된 이슈 상태(`resolved: true`) 및 데몬 후속 작업 트리거 여부 반환.
+* **`meari dashboard`:**
+  * 발견 절차(§2③)를 밟는다. 데몬이 꺼져 있으면 종료 코드 1과 "데몬을 먼저 띄우라"는 안내다.
+  * 코드를 받아 기본 브라우저로 `login_url`을 연다.
+  * `--no-open`이면 열지 않고 주소만 출력한다(SSH 터널용).
+
+### ② 데몬 끄기: `POST /api/v1/shutdown`
+* 본문은 없다. 토큰 헤더만 받는다.
+* `202 Accepted`(본문 없음)를 준 뒤 종료 신호와 같은 순서로 끝난다(§2①). 이미 끝나는 중이어도 `202`다.
+* 트레이가 창 없이 띄운 데몬을 끄는 수단이다.
+
+---
+
+## 9. 화면
+
+### ① 경로
+| 경로 | 메서드 | 내용 |
+|---|---|---|
+| `/` | GET | 볼트 상태 요약과 열린 이슈(결재 버튼) |
+| `/inbox` | GET | 닫힌 것까지 모든 이슈(`?include_resolved=true`와 같음) |
+| `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync|acknowledge` → 바뀐 이슈 행 조각 |
+| `/vaults` | GET | 볼트 목록과 연결 폼 |
+| `/vaults` | POST | 폼 `vault_id`, `local_path` → 결과 조각(§5② 검증, 기본 필터 고정) |
+| `/vaults/{vault_id}/browse?dir=` | GET | `Index of /<dir>` 목록 |
+| `/vaults/{vault_id}/search?q=` | GET | 검색 결과 |
+| `/vaults/{vault_id}/trash?dir=` | GET | 휴지통 목록(고르는 칸 포함) |
+| `/vaults/{vault_id}/trash/restore` | POST | 고른 항목 → 항목별 결과 조각 |
+| `/login?code=` | GET | 세션 시작 → `303 /` |
+| `/logout` | POST | 세션 끝 → `HX-Redirect: /` |
+| `/assets/htmx.min.js`, `/assets/meari.css` | GET | 내장 정적 파일. 세션 없이 받는다 |
+
+* 화면 처리기는 JSON API와 같은 공용 함수와 같은 규칙을 쓴다. 다른 것은 표현(HTML)뿐이다.
+* 모든 화면에 로그아웃 버튼이 있다.
+
+### ② HTML과 HTMX 규칙
+* **HTMX:** 2.0.11을 내장한다(`crates/meari/assets/htmx.min.js`, 0BSD, tech-stack §4①). 페이지마다 아래 설정을 `<meta name="htmx-config">`로 준다.
+  * `includeIndicatorStyles: false`: HTMX가 인라인 `<style>`을 넣지 않게(CSP).
+  * `allowEval: false`, `allowScriptTags: false`
+  * `selfRequestsOnly: true`
+  * `historyCacheSize: 0`: 볼트 내용을 `localStorage`에 남기지 않게.
+  * `responseHandling`에서 4xx·5xx 응답도 바꿔 끼운다(§4②).
+* **이스케이프:** 모든 이름·경로·메시지는 문맥에 맞게 이스케이프한다.
+  * 본문과 속성은 askama의 HTML 이스케이프를 쓴다.
+  * URL 쿼리와 폼 값에 넣는 경로는 퍼센트 인코딩한다. 이름의 `/`, `?`, `#`, `%`, `&`, 줄바꿈이 그대로 남지 않게 하려는 것이다. 폼 전송은 줄바꿈을 CRLF로 바꾸므로, 이름을 폼 값에 그대로 넣지 않는다.
+  * JSON을 문자열로 속성에 넣지 않는다. 필요한 값은 hidden input이나 퍼센트 인코딩한 값으로 넘긴다.
+* **경로 표시:** `Index of` 제목의 브레드크럼은 구성 요소마다 링크다. 이상한 이름에서도 링크를 따라가면 같은 폴더로 돌아온다.
+* **고전 FTP 목록:** 고정폭 글꼴의 표다. 열은 `MODE`, `STATUS`, `HASH`, `SIZE`, `MODIFIED`, `NAME`이다(overview §3①).

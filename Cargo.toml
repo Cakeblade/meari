@@ -6,6 +6,7 @@ members = [
     "crates/meari-index",
     "crates/meari-engine",
     "crates/meari",
+    "crates/meari-tray",
 ]
 
 [workspace.package]
@@ -22,27 +23,44 @@ meari-index = { path = "crates/meari-index" }
 meari-engine = { path = "crates/meari-engine" }
 
 # Shared external crates
+# Local control API and dashboard (M4, W5/W7): HTTP/1.1 only, so every request carries `Host`.
+askama = "0.16"
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+# API token, login codes, and session ids (M4, W1). Already in the tree through object_store.
+getrandom = "0.4"
 # Filesystem change notifications for the daemon (M3, V2). 9.0 (Rust 1.91) reports a Windows
 # buffer overflow as a rescan and keeps watching, where 8.2 dropped the watch; the only default
 # feature is macOS-specific.
 notify = { version = "9.0", default-features = false }
+# Desktop tray (M4, W6), Windows only. Under `rust-version = "1.91"` the resolver keeps
+# tray-icon 0.26 and tao 0.37; their next releases need Rust 1.92. The tray menu uses tray-icon's
+# re-export of muda.
+notify-rust = "4"
 # S3-compatible client for R2 (M2, U1). The default `fs` feature is not needed.
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
+# Opens the dashboard in the default browser (M4).
+open = "5"
 postcard = { version = "1", features = ["alloc"] }
+# Plain-HTTP client for 127.0.0.1 only (M4): `meari dashboard` and the tray. No TLS of its own.
+reqwest = { version = "0.13", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tao = "0.37"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", features = ["io"] }
+# Router tests call the service directly (`ServiceExt::oneshot`) without opening a port.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.26"
 zstd = "0.13"
 
 [workspace.lints.rust]

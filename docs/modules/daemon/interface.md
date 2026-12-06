@@ -7,6 +7,8 @@
 
 특히 **단건 조회(Random Search)**와 **폴더별 목록 조회(Listing)** 인터페이스를 명확히 분리·고정하여, 기본 SQLite B-Tree 구현체를 나중에 인메모리 트리(Radix Tree / FST)나 다른 임베디드 KV 엔진으로 바꾸더라도 데몬과 웹 탐색기 코드는 그대로 동작하게 만든다.
 
+그 뒤 동기화 라운드(§5, M2), 데몬 런타임(§6, M3)과 HTTP 계층 조립(§6, M4), 휴지통 복원(§7, M4)의 계약이 더해졌다.
+
 ---
 
 ## 2. 로컬 상태 및 탐색 인덱스 (`StateIndex`)
@@ -320,6 +322,12 @@ pub struct RoundControl {
 pub struct TransferLimits {
     pub all: Arc<Semaphore>,              // 모든 블롭 전송 (기본 8)
     pub large: Arc<Semaphore>,            // 멀티파트 기준(8 MiB) 이상 파일 추가 허가 (기본 2)
+    /* M4: 진행 중 전송 수 (비공개, 복제본끼리 공유) */
+}
+impl TransferLimits {
+    pub fn new(all: usize, large: usize) -> Self;
+    /// M4: 지금 허가를 쥔 올리기·받기 수. 이 값을 나눠 쓰는 모든 라운드를 합한다
+    pub fn active(&self) -> meari_core::api::ActiveTransfers;
 }
 
 pub struct SkippedEntry { pub key: EntryKey, pub reason: SkipReason }
@@ -358,6 +366,13 @@ impl SyncEngine {
 }
 ```
 `sync_once`는 취소하지 않는 토큰, 빈 미룬 키, 허가 1·1(M2와 같은 차례 전송)로 `sync_once_with`를 부른다.
+
+**전송 수 세기 (`TransferLimits::active`, M4):** 데몬 상태 API(frontend §5①)가 쓴다.
+* **올리기:** 업로드 작업 하나(같은 해시는 하나, 블롭 `head` 포함)가 허가를 얻은 때부터 놓을 때까지 1로 센다.
+* **받기:** 다운로드 작업 하나가 허가를 얻은 때부터 놓을 때까지 1로 센다.
+* 허가를 기다리는 작업은 세지 않는다. 그래서 두 수의 합은 `all` 허가 수를 넘지 않는다.
+* 세는 값은 복제본(`Clone`)끼리 공유한다. 감독자가 모든 볼트에 나눠 준 값 하나로 전체를 센다.
+* 수를 놓는 것은 허가를 놓는 것과 같이 RAII로 한다. 오류·취소로 작업을 버려도 수가 남지 않는다.
 
 ### 라운드 순서와 불변식
 1. **준비:** 기기 이름 검사(`check_name(device_name, NameRules::Windows)`, 실패하면 `InvalidDeviceName`) → 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
@@ -410,7 +425,8 @@ impl SyncEngine {
 `meari daemon`이 등록된 볼트를 계속 동기화하는 규칙이다. 판단은 `meari-engine::daemon`의 순수 함수로 두고 계약 테스트로 고정한다. 판단은 셋이다: 스케줄러, 오류 분류, 라운드 결과 → 기록. 런타임(감시자·볼트 작업 루프·감독자)은 그 판단을 실행만 한다. CLI `meari sync`도 라운드 결과를 같은 순수 함수로 기록한다.
 
 ### 구성
-* **감독자:** 데몬 잠금, 볼트 목록, 우편함, 전역 전송 허가(`TransferLimits`), 종료.
+* **감독자:** 볼트 목록, 우편함, 전역 전송 허가(`TransferLimits`), 종료. 데몬 잠금은 M4부터 호출자가 먼저 얻어 넘길 수 있다(`run_daemon_with_lock`).
+* **HTTP 계층(M4):** `meari` 크레이트에 있고 감독자와 같은 tokio 런타임에서 돈다. 아래 "HTTP 계층과 조립"과 [frontend/interface.md](../frontend/interface.md).
 * **볼트 작업 루프:** 볼트 하나. 스케줄러 + 라운드(`sync_once_with`) + 장부 폴링 + 결과 기록.
 * **스케줄러(순수):**
   * 입력: 로컬 변경 표시(경로 포함), 폴링 결과, 라운드 결과, 결재 요청, 밖에서 풀린 보류, 현재 시각(`Instant`).
@@ -445,6 +461,7 @@ impl VaultScheduler {
     pub fn hold_released(&mut self, now: Instant);
     pub fn set_watching(&mut self, now: Instant, watching: bool);
     pub fn resumed(&mut self, now: Instant);                        // 절전에서 재개
+    pub fn poll_now(&mut self, now: Instant);                       // M4: 밖에서 장부를 바꿈(휴지통 복원)
     pub fn is_held(&self) -> bool;
 }
 
@@ -519,11 +536,21 @@ pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가
     pub remote: RemoteIdentity,
     pub safety_limits: SafetyThresholds,
     pub transfers: TransferLimits,      // 모든 볼트가 나눠 쓰는 전송 허가
+    pub poll_requests: PollRequests,    // M4: 밖에서 볼트 루프의 장부 폴링을 깨운다
     pub config: RuntimeConfig,
+}
+/// M4: 볼트 루프에 "지금 장부를 폴링하라"를 보낸다. 복제본끼리 같은 통로다
+pub struct PollRequests { /* tokio broadcast 송신자 (볼트 id) */ }
+impl PollRequests {
+    pub fn new() -> Self;                       // Default도 같다
+    pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
 }
 pub async fn run_vault(context: Arc<DaemonContext>, vault: VaultRecord,
                        shutdown: CancellationToken, resumed: watch::Receiver<u64>);
 pub async fn run_daemon(context: Arc<DaemonContext>, shutdown: CancellationToken) -> Result<(), DaemonError>;
+/// M4: 호출자가 이미 쥔 데몬 잠금(lock_daemon의 가드)으로 돈다. 잠금은 호출자가 놓는다
+pub async fn run_daemon_with_lock(context: Arc<DaemonContext>, lock: &LockGuard,
+                                  shutdown: CancellationToken) -> Result<(), DaemonError>;
 pub enum DaemonError { AlreadyRunning, Lock(io::Error), Index(IndexError) }
 pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Duration, gap: Duration) -> bool;
 ```
@@ -553,7 +580,10 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * 스케줄러가 보류 중인데 이 볼트의 열린 보류 이슈가 없으면 `hold_released`.
     * 읽기 실패는 경고 로그다.
   * **재개:** `resumed`가 바뀌면 `scheduler.resumed`.
-  * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
+  * **폴링 요청(M4):** 시작할 때 `context.poll_requests`를 구독한다. 자기 볼트 id가 오면 `scheduler.poll_now`다. 놓친 요청이 있으면(`Lagged`) 자기 것일 수 있으므로 `poll_now`다. 통로가 닫히면 그 분기를 끈다.
+    * 기다리는 중, 라운드 중, 밀린 기록 중에는 받는다(밀린 기록 중에는 표시만 하고, 폴링은 기록이 끝난 뒤다).
+    * 장부 폴링(`HEAD`) 중에는 받지 않는다. 지금처럼 종료만 본다. 그동안 온 요청은 통로에 남았다가 폴링이 끝난 뒤 처리된다. 폴링 중에 받아 표시하면, 복원 전 장부를 읽었을 수 있는 그 폴링의 `poll_finished`가 표시를 지워 요청을 잃는다.
+  * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 폴링 요청 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
   * **종료:**
     * 기다리는 중이면 곧바로 돌아온다. 폴링 중이면 버린다.
     * 라운드 중이면 그 라운드가 취소 규칙(engineering-rules §5.4)대로 끝나기를 기다리고, 기록한 뒤 돌아온다.
@@ -564,14 +594,43 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * **CLI 기본 필터:** `<수준>,object_store=warn`이다. 저장소 클라이언트가 재시도마다 남기는 info를 숨긴다. `RUST_LOG`가 있으면 그것을 쓴다.
 * **`run_daemon`**(감독자):
   * 데몬 잠금을 `lock_wait` 동안 얻는다. 막히면 `AlreadyRunning`, 그 밖의 잠금 오류는 `Lock`. 잠금은 돌아올 때까지 쥔다.
+  * **`run_daemon_with_lock`(M4):** 잠금 얻기와 결재 요청 지우기(아래)를 빼고 `run_daemon`과 같다. 호출자가 둘 다 먼저 한다. `run_daemon`은 잠금을 얻고 결재 요청을 지운 뒤 이것을 부른다. `meari daemon`은 HTTP 기동 순서(아래 "HTTP 계층과 조립") 때문에 이것을 쓴다. 이 함수는 잠금을 놓지 않는다.
+    * 결재 요청을 HTTP 서비스보다 먼저 지워야, 기동 직후 API로 들어온 결재가 지워지지 않는다.
+    * 빌린 잠금(`&LockGuard`)을 담은 future라 `spawn`하지 않고, 호출자의 태스크에서 HTTP 서비스와 함께 기다린다.
   * `clear_approval_requests`로 꺼져 있던 사이의 결재 요청을 지우고 개수를 로그로 남긴다. 실패하면 `Index`.
   * **볼트 띄우기:** 등록된 볼트마다 `run_vault`를 띄운다. `mailbox_interval`마다 볼트 목록을 다시 읽어 새 볼트를 띄운다(목록 읽기 실패는 경고 로그).
     * 등록된 원격이 `context.remote`와 다른 볼트(V8)는 루프를 띄우지 않는다. 처음 볼 때 `RemoteMismatch` 오류 문구로 `record_round(Failed)`를 한 번 남긴다. 원격 설정은 데몬이 사는 동안 바뀌지 않으므로, 루프를 띄워 다른 버킷에 폴링하지 않는다.
     * 종료 신호 없이 끝난 루프(패닉 등)는 error 로그를 남기고, 다음 목록 읽기에서 다시 띄운다.
   * 같은 주기에 벽시계와 단조 시계의 경과를 비교해 `resumed_from_sleep`이면 모든 루프에 재개를 알린다.
   * `shutdown`이 걸리면 루프들이 끝나기를 `shutdown_grace`까지 기다리고 돌아온다. 쉬고 있는 루프만 있으면 곧바로 돌아온다. 넘으면 경고 로그 뒤 `Ok`이고, 도는 `spawn_blocking`은 기다리지 않는다. 호출자(CLI)는 `run_daemon`이 돌아오면 런타임을 `shutdown_background`로 닫고 끝낸다.
-* **조립(M3-e):** `inbox`와 `engine.index`는 같은 `Arc<SqliteStateIndex>`다. 모든 볼트가 DB 연결 하나를 나눠 쓴다.
+* **조립(M3-e):** `inbox`와 `engine.index`는 같은 `Arc<SqliteStateIndex>`다. 모든 볼트가 DB 연결 하나를 나눠 쓴다. HTTP 계층은 연결을 따로 연다(아래).
 * **`resumed_from_sleep`:** 벽시계 경과가 단조 시계 경과보다 `gap` 넘게 길면 참이다. 벽시계가 뒤로 갔으면(`None`) 거짓이다.
+
+### HTTP 계층과 조립 (M4)
+`meari daemon`이 감독자와 HTTP 서버를 한 프로세스에서 조립하는 규칙이다. 요청 검사·경로·DTO는 [frontend/interface.md](../frontend/interface.md)다.
+
+* **기동 순서 (반드시):**
+  1. **데몬 잠금:** `lock_daemon`. 막히면 "이미 실행 중"으로 종료 코드 1이다. 첫 데몬의 `http.json`을 건드리지 않는다.
+  2. **남은 발견 파일 지우기:** 잠금을 얻었으므로 지금 있는 `http.json`은 강제 종료된 옛 데몬의 것이다. 바로 지운다(없으면 그대로). 지우지 못하면 종료 코드 1이다. 이 단계가 없으면 클라이언트가 남은 파일과 "잠금 쥠"을 보고, 다른 프로세스가 차지했을 수 있는 옛 포트로 토큰을 보낸다.
+  3. **결재 요청 지우기:** `clear_approval_requests`(지운 개수를 로그로). 실패하면 종료 코드 1이다.
+  4. **토큰 준비:** `api.token`을 읽거나 만든다(data-spec §5). 권한이 넓으면(Unix) 시작을 거부한다.
+  5. **포트 바인딩:** `127.0.0.1:<--http-port>`. 실패하면 종료 코드 1이다.
+  6. **발견 파일:** `http.json`을 임시 파일에 쓰고 이름을 바꾼다. 실패하면 종료 코드 1이다.
+  7. **시작:** HTTP 서비스와 `run_daemon_with_lock`(1의 가드)을 같은 태스크에서 같이 기다린다.
+  * 2~6이 실패하면 발견 파일을 남기지 않고 돌아오며, 잠금은 가드가 놓여 풀린다.
+* **종료 순서:**
+  1. 신호(Ctrl+C 등) 또는 `POST /api/v1/shutdown`이 같은 종료 토큰을 건다. 이때부터 `shutdown`을 뺀 모든 쓰기 요청(POST·DELETE)은 `503 unavailable`이다.
+  2. HTTP 서버는 새 연결을 받지 않는다(axum 우아한 종료). 진행 중인 복원 작업은 커밋 전이면 `Cancelled`로 끝나고, 커밋 중이면 끝까지 간다(§7 5번).
+  3. HTTP 우아한 종료, 작업 추적기(복원), 볼트 루프를 **`shutdown_grace`(30초) 하나로** 같이 기다린다. axum의 우아한 종료는 진행 중인 요청을 기한 없이 기다리므로 이 유예로 묶는다. 넘으면 경고 로그를 남기고 남은 것을 버린다.
+  4. `http.json`을 지운다. 잠금을 쥐고 있으므로 이 파일은 이 데몬의 것이다. 지우기 실패는 경고 로그다(다음 클라이언트가 풀린 잠금으로 "꺼짐"을 안다).
+  5. 데몬 잠금을 놓는다.
+* **DB 연결:** HTTP 계층은 `state.db`에 연결을 하나 따로 연다(`SqliteStateIndex::open`). 볼트 루프의 큰 `apply_batch` 뒤에 API 읽기가 줄 서지 않게 하려는 것이다. 쓰기(결재 요청, 확인, 볼트 등록)는 `IMMEDIATE` 트랜잭션과 `busy_timeout`으로 데몬의 쓰기와 줄을 선다(§2 6번).
+  * 블로킹 DB 호출은 `spawn_blocking`으로 부른다.
+* **엔진:** 휴지통 목록·복원(§7)은 `context.engine`을 쓴다. 기기 이름과 원격은 `context.device_name`·`context.remote`다.
+* **복원 작업:** 처리기는 복원을 데몬의 작업 추적기(`tokio_util::task::TaskTracker`)에 띄우고 결과를 기다린다. 취소 토큰은 데몬의 종료 토큰이다. 클라이언트가 끊겨도 작업은 끝까지 간다. 끝나고 `restored`가 하나라도 있으면 `context.poll_requests.request(vault_id)`.
+* **볼트 연결:** `POST /api/v1/vaults`로 등록한 볼트는 감독자가 다음 목록 읽기(`mailbox_interval`)에 띄운다. 감독자를 따로 부르지 않는다.
+* **휴지통 장부 읽기:** 휴지통 목록과 복원은 요청마다 장부 전체를 읽는다. HTTP 계층은 이 둘을 한 번에 하나만 돌린다(세마포어 1, 나머지는 줄을 선다). 동시 요청이 겹쳐 최대 메모리가 장부 크기의 배수로 늘지 않게 하려는 것이다.
+* **로그:** 요청마다 info 로그를 남기지 않는다(상태 조회가 5초마다 온다). 오류 응답(5xx)과 거부(401·403)는 debug, 기동·종료와 바인딩 주소는 info다. 요청은 메서드와 경로만 남기고 쿼리 문자열은 남기지 않는다(`/login?code=`). 토큰·세션 id·코드는 남기지 않는다(engineering-rules §5.1).
 
 ### 기본값
 | 항목 | 기본값 | 바꾸는 곳 |
@@ -589,7 +648,10 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 배타 잠금 얻기 | 막히면 1초 동안 다시 시도 | |
 | 절전 재개 판단 | 벽시계 경과가 단조 시계 경과보다 10초 넘게 길 때 | |
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
-| 종료 유예 | 30초 | |
+| 종료 유예 | 30초(볼트 루프, HTTP 요청, 복원 작업을 같이 기다림) | |
+| HTTP 포트 (M4) | 47700, `127.0.0.1`만 | `--http-port` |
+| 로그인 코드 (M4) | 60초 한 번, 최대 16개 | |
+| 화면 세션 (M4) | 유휴 30분, 최대 12시간, 최대 16개 | |
 
 ### 트리거와 라운드
 1. **트리거:** 거른 로컬 이벤트, 폴링 ETag가 "본 ETag"와 다름, 결재 요청, 밖에서 풀린 보류, 미룬 키 만료, 안전 스캔, 재시도 시각. 모두 같은 전체 라운드를 부른다(증분 스캔 없음).
@@ -616,6 +678,11 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
    * **취소:** `Failed(Cancelled)`는 재시도를 잡지 않는다(종료 중).
    * **재개:** `resumed`는 폴링을 곧바로 할 일로 만들고, 걸린 재시도를 지금으로 당기며, 일시 오류·폴링·곧 다시 시도의 대기 시간을 처음 값으로 되돌린다.
    * **감시:** `set_watching(false)`면 안전 스캔 간격이 1분, `true`면 15분이다.
+   * **폴링 요청(`poll_now`, M4):** "폴링 요청" 표시를 단다. 표시가 있으면 `next_action`은 폴링을 곧바로 할 일로 본다. 폴링 간격과 폴링 실패 대기를 건너뛰지만, 대기 시간의 진행(폴링·일시 오류·곧 다시 시도)은 바꾸지 않는다(`resumed`와 다른 점).
+     * **표시를 지우는 것:** 그 뒤에 시작한 라운드(`next_action`이 `Run`을 냄)와 끝난 폴링(`poll_finished`)이다. 요청은 복원 커밋이 끝난 뒤에 오므로, 그 뒤 시작한 라운드나 폴링은 새 장부를 본다.
+     * **라운드 중에 받으면:** 그 라운드는 표시를 지우지 않는다(라운드가 커밋 전 장부를 읽었을 수 있다). 라운드가 끝나 폴링 시각을 다시 세도 표시가 남아, 라운드 뒤 곧바로 폴링한다. 라운드가 이미 새 장부를 읽었으면 그 폴링은 "본 ETag"와 같아 라운드를 부르지 않는다.
+     * **우선순위:** 할 일이 겹치면 지금처럼 라운드가 폴링보다 먼저다(라운드가 표시를 지운다).
+     * 폴링 결과는 평소와 같이 다룬다. 원격 변경이면 오류 대기·보류 간격·첫 라운드 규칙을 그대로 따른다.
 
 ### 오류 분류
 분류는 `_` 없는 `match`로 쓴다(새 오류 변형이 생기면 컴파일이 알려 준다).
@@ -657,7 +724,8 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **감시 실패:** 감시를 걸지 못하면 `set_watch_error`로 기록하고 그 볼트는 1분마다 안전 스캔한다. 다시 걸리면 지운다.
 
 ### 잠금
-* **데몬 잠금:** `locks/.daemon.lock`은 데몬이 사는 동안 쥔다. 같은 상태 폴더에 데몬은 하나다.
+* **데몬 잠금:** `locks/.daemon.lock`은 데몬이 사는 동안 쥔다. 같은 상태 폴더에 데몬은 하나다. M4부터 `http.json`을 지울 때까지 쥔다(위 "HTTP 계층과 조립").
+* **트레이 잠금(M4):** `locks/.tray.lock`은 트레이가 사는 동안 쥔다. 막히면 두 번째 트레이는 조용히 끝난다.
 * **볼트 잠금:** `locks/<vault_id>.lock`은 라운드 동안만 쥔다. 라운드 사이에는 CLI `sync`가 돌 수 있다.
 * **잠겨 있는지 보기**(`meari status`, `inbox approve`): 아무것도 만들지 않는다. 파일이 없으면 "안 잠김"이고, 있으면 읽기 전용으로 열어 `try_lock_shared`로 본다.
 * **배타 잠금 얻기**(데몬 시작, 라운드, CLI `sync`): 막히면 최대 1초 동안 짧게 다시 시도한 뒤 실패한다. 보기 쪽의 순간적인 공유 잠금과 부딪혀 오판하지 않게 하려는 것이다.
@@ -669,3 +737,125 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **잠들기:** 스케줄러가 낸 깨어날 시각으로 `sleep_until`한다. 몰아서 깨우는 `interval`은 쓰지 않는다.
 * **절전 재개:** 벽시계와 단조 시계의 차이가 갑자기 벌어지면 재개로 보고, 재시도 간격을 초기화한 뒤 바로 폴링한다.
 * **로그:** 건너뛴 키는 디버그 수준으로만 남기고, 볼트의 건너뛴 키 집합이 바뀔 때만 경고한다.
+
+---
+
+## 7. 휴지통 복원 (M4)
+
+원격 장부의 휴지통 항목을 다시 `entries`로 되살린다. 블롭은 복사하지 않고 그대로 쓴다. 웹 API(frontend §6③④)와 CLI `meari trash list|restore`가 같은 엔진 함수를 부른다. 타입은 `meari-engine::restore`에 두고 M4-a 계약 테스트로 고정한다.
+
+### 입출력 모양
+```rust
+/// 휴지통 항목 하나를 가리킨다 (data-spec §4② 식별자)
+pub struct TrashRef { pub original_parent: String, pub original_name: String, pub deleted_at_ms: i64 }
+
+pub struct RestoreOptions {
+    pub device_name: String,              // 장부 writer_device. 라운드와 같은 검사
+    pub remote: RemoteIdentity,           // 이번 실행의 설정. 등록 값과 다르면 오류
+}
+
+pub enum RestoreStatus {
+    Restored { key: EntryKey },           // 되살린 키 (원래 이름 또는 (restored) 사본 이름)
+    AlreadyPresent { key: EntryKey },     // 같은 내용이 이미 있는 키. 아무것도 바꾸지 않음
+    NotFound,                             // 그런 휴지통 항목이 없다 (이미 복원됨 포함)
+    PathBlocked { key: EntryKey },        // 막은 조상 키 (파일이거나 대소문자만 다른 이름)
+    BlobMissing,                          // 원격에 블롭이 없다
+}
+pub struct RestoreItem { pub target: TrashRef, pub status: RestoreStatus }
+
+pub struct RestoreReport {
+    pub items: Vec<RestoreItem>,          // 요청 순서와 같다
+    pub final_etag: Option<ETag>,         // 커밋했으면 그 장부의 ETag, 커밋하지 않았으면 None
+}
+
+pub struct TrashListing {
+    pub entries: Vec<TrashEntry>,         // 최근에 지운 것부터 (deleted_at_ms 내림차순, 같으면 원래 위치 오름차순)
+    pub etag: Option<ETag>,               // 읽은 장부의 ETag. 장부가 없으면 None
+}
+
+/// EngineError와 따로 둔다. EngineError에 변형을 더하면 daemon::outcome::classify 계약이 바뀐다
+pub enum RestoreError {
+    InvalidDeviceName { name: String, problem: NameProblem },
+    VaultNotFound(String),
+    RemoteMismatch { registered: RemoteIdentity, configured: RemoteIdentity },
+    Storage(StorageError),                // 커밋 결과를 모를 수도 있다 (아래 5번)
+    Codec(CodecError),
+    Index(IndexError),
+    CommitContention { attempts: u32 },   // 412 재판정 3회 초과
+    Cancelled,                            // 커밋 전 취소. 원격 무변경
+}
+
+/// 순수 판정 (아래 4번). 저장소 없이 계약 테스트로 이름·조상·순서를 고정한다
+pub struct RestorePlan {
+    pub manifest: Option<VaultManifest>,  // 커밋할 장부. Restored가 없으면 None
+    pub items: Vec<RestoreItem>,          // 요청 순서
+}
+pub fn plan_restore(
+    current: &VaultManifest,              // 읽은 장부
+    items: &[TrashRef],
+    missing_blobs: &BTreeSet<TaggedHash>, // 3번에서 원격에 없다고 확인한 해시
+    namer: &dyn ConflictNamer,
+    device_name: &str,                    // 새 장부의 writer_device
+    now_ms: i64,                          // updated_at_ms = max(now_ms, current.updated_at_ms + 1)
+) -> RestorePlan;
+
+impl SyncEngine {
+    pub async fn list_trash(&self, vault_id: &str, remote: &RemoteIdentity)
+        -> Result<TrashListing, RestoreError>;
+    pub async fn restore_from_trash(&self, vault_id: &str, options: &RestoreOptions, items: &[TrashRef],
+                                    cancel: &CancellationToken)
+        -> Result<RestoreReport, RestoreError>;
+}
+```
+
+### 규칙
+1. **준비:** 기기 이름 검사(`check_name(device_name, NameRules::Windows)`, `restore_from_trash`만) → 볼트 조회(`VaultNotFound`) → 원격 식별자 비교(`RemoteMismatch`). 로컬 루트는 보지 않는다.
+2. **장부 읽기:** 장부 `GET`(`MAX_MANIFEST_BYTES`로 자름). 장부가 없으면 휴지통이 빈 것으로 본다. `list_trash`는 빈 목록, `restore_from_trash`는 모든 항목이 `NotFound`이고 커밋하지 않는다.
+3. **블롭 확인:** 요청 항목과 맞는 휴지통 항목들의 블롭을 `HEAD`로 확인한다.
+   * 같은 해시는 한 번만 확인한다. 동시에 최대 8개다.
+   * `NotFound`면 그 해시는 "없음"이다. 그 밖의 오류는 복원 전체를 `Storage`로 끝낸다(아무것도 커밋하지 않음).
+   * 다시 판정할 때(5번) 이미 확인한 해시는 다시 묻지 않고, 다시 읽은 장부에서 처음 맞는 항목의 해시만 그때 확인한다.
+   * 재사용해도 되는 근거: 블롭은 그 해시를 가리키는 항목이 장부에 남아 있는 동안 지워지지 않는다. M4에는 GC가 없고, M5의 GC도 장부에서 참조를 뺀 커밋 뒤에 다시 읽어 확인한 블롭만 지운다(plans/M4.md "범위 밖"의 M5 메모). 다시 읽은 장부에 그 휴지통 항목이 남아 있으면 블롭도 남아 있다.
+4. **판정 (`plan_restore`, 요청 순서대로, 작업 중 장부를 고치며):** 작업 중 장부는 읽은 장부의 `entries`와 `trash` 사본이다. 항목마다 아래를 차례로 본다.
+   * **찾기:** 작업 중 휴지통에서 `(original_parent, original_name, deleted_at_ms)`가 같은 첫 항목. 없으면 `NotFound`다. 같은 항목이 요청에 두 번 있으면 두 번째는 `NotFound`다.
+   * **블롭:** 3번에서 "없음"이면 `BlobMissing`이다. 작업 중 장부는 바꾸지 않는다.
+   * **조상:** `original_parent`의 조상 경로를 위에서부터(`a`, `a/b`, …) 본다. 각 조상의 부모 폴더 안에서 이름을 `to_lowercase()`로 비교해 같은 항목을 찾는다(라운드의 대소문자 충돌 판정과 같은 비교).
+     * 정확히 같은 이름의 폴더 하나뿐이면 통과다.
+     * 맞는 항목이 없으면 그 조상은 만들 폴더다.
+     * 그 밖(파일이 있음, 대소문자만 다른 이름이 있음)이면 `PathBlocked { key }`이다. 작업 중 장부는 바꾸지 않는다.
+     * `key`는 막은 조상 가운데 가장 위의 것에서, 정확히 같은 이름의 폴더가 아닌 항목 중 키의 BINARY 순서로 첫 항목이다.
+     * 이유: 조상 자리에 폴더를 넣으면 그 파일 항목이 `BTreeMap::insert`로 덮어써져 휴지통 없이 사라지고, 다른 기기는 R11로 그 파일을 지운다. 대소문자만 다른 이름은 Windows가 둘 다 건너뛴다.
+   * **자리:** 원래 부모 폴더 안에서 이름을 `to_lowercase()`로 비교해 `original_name`과 같은 항목들을 본다.
+     * 없으면 원래 이름이다.
+     * 그 가운데 휴지통 항목과 해시가 같은 파일이 있으면 `AlreadyPresent { key }`이다. 그런 파일이 여럿이면 이름의 BINARY 순서로 첫 파일이다. 작업 중 장부는 바꾸지 않는다(휴지통 항목도 남는다).
+     * 같은 이름의 **폴더**가 자리에 있으면 사본 이름이 된다(아래). 폴더 항목을 덮어써 그 하위가 고아가 되는 일이 없다.
+     * 그 밖에는 사본 이름이다. `ConflictNamer`에 원래 이름, 기기 이름 자리에 `"restored"`, 형제로 원래 부모 폴더의 모든 이름을 넘긴다. 예: `old (restored).pdf`, 그것도 있으면 `old (restored 2).pdf`(대소문자 무시 비교는 namer가 한다).
+     * 이유: 대소문자만 다른 원격 키는 Windows가 둘 다 건너뛰므로, 원래 이름으로 넣으면 기존 파일까지 모든 Windows 기기에서 멈춘다.
+   * **반영:** 만들 조상 폴더를 부모부터 폴더 항목(`is_dir: true`, 해시 없음, 크기 0)으로 넣고, 파일 항목을 정한 이름으로 넣고, 작업 중 휴지통에서 그 항목 하나를 뺀다. 결과는 `Restored { key }`다.
+     * 파일 항목: 휴지통 항목의 해시·크기, `mtime_ns = deleted_at_ms.saturating_mul(1_000_000)`(원래 수정 시각을 모른다).
+     * 폴더 항목의 `mtime_ns`도 같은 값이다.
+   * 그래서 같은 원래 위치의 서로 다른 항목이 여럿이면, 첫 번째가 원래 이름이 되고 두 번째는 사본 이름이 된다. 두 번째가 첫 번째와 같은 내용이면 `AlreadyPresent`다.
+5. **커밋:** `Restored`가 하나도 없으면 커밋하지 않는다(`final_etag: None`). 있으면 작업 중 장부를 **한 번에** 커밋한다.
+   * `entries`는 키 순으로 정렬하고, `updated_at_ms = now_ms.max(읽은 장부의 updated_at_ms.saturating_add(1))`, `writer_device = device_name`이다. 휴지통 식별자가 겹치지 않는 근거가 이 단조 증가다(data-spec §4②).
+   * `If-Match`는 2번에서 읽은 ETag다.
+   * **412:** 장부를 다시 읽어 2번부터(3번의 확인 결과는 재사용) 다시 판정한다. 커밋 시도는 최대 3회, 넘으면 `CommitContention`이다.
+   * **결과를 모름(전송 오류·시간 초과·5xx):** 라운드의 커밋 복구(§5 6번)와 같다.
+     * 다시 읽은 장부가 이번 호출에서 시도한 장부 중 하나와 같으면 커밋된 것으로 보고 그 시도의 결과를 돌려준다.
+     * 다시 읽은 장부의 ETag가 조건으로 쓴 ETag와 같으면(원격이 움직이지 않음) 원래 오류(`Storage`)로 끝낸다. 자동으로 다시 쓰지 않는다(engineering-rules §5.2).
+     * 그 밖(다른 쓰기가 끼어듦)이면 412처럼 다시 판정한다.
+       * 우리 커밋이 반영된 뒤에 다른 쓰기가 끼어들었다면, 다시 판정에서 이미 되살린 항목은 휴지통에 없으므로 `NotFound`로 보고된다. 유실은 아니고 보고가 틀린 것이다. 호출자는 목록으로 확인할 수 있다.
+     * 다시 읽기도 실패하면 `Storage`로 끝낸다. 이때 커밋 결과는 모른다. 호출자는 목록을 다시 읽어 확인하라고 안내한다.
+   * `Unauthorized`면 바로 끝낸다.
+   * **취소(engineering-rules §5.4):** 커밋 전 구간(장부 읽기, 블롭 확인, 412 뒤 다시 읽기)은 `cancel`과 함께 기다리고, 걸리면 진행 중 요청을 버리고 `Cancelled`로 끝낸다(원격 무변경). 커밋 요청과 결과를 알기 위한 다시 읽기는 끊지 않고, 커밋이 정해진 뒤 취소를 본다. 커밋됐으면 그 결과를 돌려주고, 아니면 다시 판정하지 않고 `Cancelled`다. 데몬은 종료 토큰을, CLI는 취소하지 않는 토큰을 넘긴다.
+6. **로컬:** 로컬 파일·인덱스·`last_etag`는 건드리지 않는다. 볼트 잠금도 쥐지 않는다.
+   * 복원은 원격 장부만 바꾸는 조건부 커밋이라 다른 기기의 커밋과 다를 것이 없다. 같은 볼트의 라운드는 412가 나면 다시 읽어 판정한다.
+   * 잠금을 쥐면 라운드 내내 기다려야 해서 바쁠 때마다 실패한다.
+   * 다음 라운드가 원격에만 있는 항목으로 보고 받는다. 안전 브레이크는 로컬 삭제·원격 휴지통 이동·올리기·충돌만 세고 내려받기는 세지 않으므로(`DefaultSyncPlanner`의 `summarize_*`), 대량 복원은 받는 기기에서 보류를 일으키지 않는다.
+
+### 라운드·보류와의 관계 (3-Way 경계)
+* **라운드 도중 복원:** 라운드의 커밋이 412를 받고 다시 판정해 복원 항목을 받는다. 라운드가 이미 장부를 읽은 뒤 커밋까지 마쳤으면, 데몬은 폴링 요청(§6)으로 곧바로 다시 폴링해 다음 라운드에서 받는다.
+* **보류 중 복원:** 복원이 그 기기의 계획을 바꾸면 결재 토큰이 달라지고, 이슈가 대체되고, 걸려 있던 결재 요청은 실행되지 않는다(§6 "보류와 결재"). 되살린 키가 그 기기의 제외 집합(필터, 쓸 수 없는 이름, 대소문자 충돌)에 들어가 계획이 그대로면 토큰도 그대로이고 같은 계획이 실행된다. 어느 쪽이든 사람이 본 계획만 실행된다는 성질이 지켜진다. M4-a 보류 테스트는 되살린 키가 그 기기에 보이도록 꾸민다.
+* **복원한 기기의 Base에 그 키가 남아 있는 경우:** Remote와 Base가 같아 아무 일도 하지 않는다. 그 키의 로컬 삭제 예정이 빠지므로 바람직하다.
+* **오프라인이던 다른 기기:** Base에 키가 남아 있고 그 기기도 로컬에서 지웠다면, 돌아올 때 다시 휴지통으로 보낸다(복원이 되돌려짐). 유실은 아니다.
+* **같은 경로의 동기화 전 로컬 파일:** 충돌 사본이 된다.
+* **Base에 옛 내용이 있고 로컬에서 고친 기기:** 어떤 기기의 Base에 키 K(옛 해시 h_old)가 남아 있고 그 기기가 로컬에서 K를 고쳤는데(h_new), 원래 이름으로 h_old를 되살리면, 그 기기에서는 Remote = Base, Local ≠ Base라 업로드가 K를 h_new로 덮어쓴다. h_old는 장부에도 휴지통에도 없게 된다(블롭은 GC 전까지 남는다). 보통의 수정 전파와 같은 의미이지만, 복원 전보다 되살릴 수 있는 범위가 줄어든다.

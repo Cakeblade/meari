@@ -20,8 +20,11 @@ meari (핵심 본체 단일 바이너리)           meari-tray (데스크톱 전
  └── 터미널 CLI 제어 명령어 일체            └── 클릭 시 기본 브라우저로 대시보드 호출
 ```
 
-* **`meari`:** 그래픽 라이브러리 의존성이 전혀 없는 순수 시스템·네트워크 바이너리다. 데몬 실행과 CLI 리모컨 역할을 겸한다.
+* **`meari`:** 그래픽 라이브러리 의존성이 전혀 없는 순수 시스템·네트워크 바이너리다. 데몬, `127.0.0.1` 제어 API와 웹 대시보드, CLI를 겸한다. CLI는 데몬이 꺼져 있어도 동작하도록 상태 DB와 엔진을 직접 쓰고, `meari dashboard`만 데몬의 API를 부른다(M4 W4).
 * **`meari-tray`:** GUI 데스크톱 환경에서만 선택적으로 자동 실행되는 가벼운 상태 표시기다. 로컬 API로 `meari` 데몬의 상태만 구독한다.
+  * M4는 Windows만 지원한다. 데스크톱 의존성은 `[target.'cfg(windows)'.dependencies]`에 두고, 다른 OS에서는 안내만 하고 끝난다. 그래서 Linux의 `cargo test --workspace`가 GTK 없이 통과한다.
+  * `meari-core`(DTO와 파일 형식)에만 의존한다. `object_store`·SQLite가 상주 프로세스에 들어오지 않는다.
+  * M4-0 시제품(릴리스 빌드): 실행 파일 2.0 MB, 실행 중 작업 집합 약 12 MB(목표 20 MB 이하).
 
 ---
 
@@ -43,15 +46,27 @@ meari (핵심 본체 단일 바이너리)           meari-tray (데스크톱 전
 ## 4. 프론트엔드 및 제어 창구 스택
 
 ### ① 온디맨드 웹 대시보드 (No-Node 순수 Rust 빌드 구조)
-* **화면 렌더링:** `axum` (`127.0.0.1` 전용 웹 서버) + **`askama`** (컴파일 타임 타입 검증 HTML 템플릿)
-* **동적 상호작용:** **`HTMX`** (단일 경량 스크립트 내장) + 순수 고정폭(Monospace) CSS
+* **화면 렌더링:** `axum` 0.8 (`127.0.0.1` 전용 웹 서버, 기능은 `http1`·`tokio`·`json`·`query`·`form`만. HTTP/2는 켜지 않는다) + **`askama`** 0.16 (컴파일 타임 타입 검증 HTML 템플릿, HTML 이스케이프와 `urlencode` 필터)
+* **동적 상호작용:** **`HTMX`** 2.0.11 (단일 경량 스크립트 내장) + 순수 고정폭(Monospace) CSS
+  * 파일: `crates/meari/assets/htmx.min.js`(52,182바이트, SHA-256 `d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717`)와 라이선스 `htmx.LICENSE`(0BSD).
+  * 출처: npm `htmx.org@2.0.11`의 `dist/htmx.min.js`. npm 무결성 해시(`sha512-Thx/Wtpe…`)를 확인했고, GitHub 태그 `v2.0.11`의 같은 파일과 SHA-256이 같다(2026-12-06). 줄바꿈이 없는 한 줄 파일이라 git 줄 끝 변환을 타지 않는다.
+  * 4.x(npm `next`)는 쓰지 않는다. 판을 올릴 때는 같은 방법으로 확인하고 이 줄을 고친다.
+* **보조 크레이트:** `getrandom` 0.4(토큰·코드·세션 id), `open` 5(브라우저 열기), `reqwest` 0.13(`default-features = false`, `meari dashboard`가 평문 `127.0.0.1`만 부름), 시험 전용 `tower` 0.5(`ServiceExt::oneshot`). 모두 `object_store` 경유로 이미 잠금 파일에 있던 판이다.
 * **단일 빌드 및 자원 절약 원리:**
   * 프로젝트에 Node.js, `npm`, `node_modules`나 별도의 프론트엔드 번들러를 일절 두지 않고 오직 **`cargo build` 한 번**으로 백엔드와 웹 UI 전체를 단일 실행 파일로 컴파일한다.
   * 평상시에는 브라우저 창이 열려 있지 않으므로 **GUI 메모리 점유율이 0MB**이며, 사용자가 대시보드 탭을 열었을 때만 데몬이 가벼운 HTML 조각을 즉시 렌더링해 내려준다.
 
 ### ② CLI 및 데스크톱 트레이
 * **CLI 파서:** `clap` — 직관적인 서브커맨드(`vault`, `status`, `inbox`, `trash` 등) 구성.
-* **시스템 트레이 & 알림:** `tray-icon` + `muda` (웹뷰 없는 순수 네이티브 트레이 메뉴), `notify-rust` (Windows·Linux 네이티브 토스트 알림 호출).
+* **시스템 트레이 & 알림 (Windows, M4):**
+  * `tray-icon` 0.26: 웹뷰 없는 네이티브 트레이. 메뉴는 `tray-icon`이 다시 내보내는 `muda`(`tray_icon::menu`)를 쓴다. `muda`를 따로 의존하지 않아 판이 어긋나지 않는다.
+  * 이벤트 루프 `tao` 0.37: 워크스페이스가 `unsafe_code = "forbid"`라 Win32 메시지 루프를 직접 쓰지 않는다. `tray-icon`과 같은 팀이 만든다. `run_return`으로 루프가 끝나면 `main`으로 돌아와 정상 종료한다.
+  * `TrayIcon`은 `Rc<RefCell<…>>`를 들고 있어 `Send`가 아니다. 그래서 아이콘은 루프 스레드에만 두고, 상태 조회 스레드는 `EventLoopProxy::send_event`로 갱신을 넘긴다. 트레이·메뉴 이벤트도 각 크레이트의 `set_event_handler`에서 프록시로 넘긴다.
+  * `notify-rust` 4: 토스트 알림. Windows에서 앱 id를 주지 않으면 PowerShell의 AUMID를 써서 알림 출처가 "Windows PowerShell"로 보인다. 자기 이름으로 보이려면 AUMID 등록이 필요하다(M4-f에서 정함).
+  * `reqwest` 0.13 `blocking`·`json`(`default-features = false`, TLS 없음), `open` 5.
+  * 콘솔 창 없이 데몬 띄우기: `std::os::windows::process::CommandExt::creation_flags(CREATE_NO_WINDOW)`로 `unsafe` 없이 된다.
+  * **판:** `rust-version = "1.91"`에서 resolver 3이 이 판들을 고른다. 다음 판(`tray-icon` 0.28, `tao` 0.38, `muda` 0.22)은 Rust 1.92가 필요하다.
+  * **빌드 주의:** `reqwest`는 `object_store`와 같은 판이라, 워크스페이스 전체를 함께 빌드하면 기능이 합쳐져 트레이에도 TLS가 들어간다. 배포용 트레이는 `cargo build --release -p meari-tray`로 따로 빌드한다.
 
 ---
 

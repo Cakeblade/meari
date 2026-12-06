@@ -74,7 +74,7 @@
      * [완료] M2-d 동기화 라운드 (`SyncEngine::sync_once`, 순수 판단 `round/`, 이름 검증 `meari-core::names`, 외부 검토 반영 d-03). 워크스페이스 테스트 184개, 장애 주입 통합 테스트 포함
      * [완료] M2-e CLI와 실제 R2 수동 확인 (`meari vault add/list`·`sync --accept`·`inspect-manifest`, 볼트 경로 검사 보강). 워크스페이스 테스트 212개, WSL Linux에서도 통과. 실제 R2에서 점검표 6개(Windows 기기 둘 + Linux 기기 하나) 통과
    * **현재 위치 (2026-12-06)**
-     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(커밋 `4f440f8`). M3-e 완료(커밋 `9a44c4a`). M3-f(실제 환경 확인) 실행 완료(2026-12-05): 점검표 13개 중 12개 통과, 13번 메모리 목표 초과(파일 5만 개 첫 동기화 최대 92~313 MB). M3-g(후속 수정) 실행 완료(2026-12-05): 전송 상한·내려받기 중간 취소·남은 임시 파일 정리를 넣었다. 종료는 0.3초 안이고 강제 종료 뒤 정리를 확인했다. 메모리는 올리기 65 MB로 목표 안이지만, 받기와 정상 라운드는 Windows 116~121 MB, Linux 145~206 MB로 목표 초과다. 원인은 세 쪽 5만 개를 펼치는 라운드다. M3-g 완료(커밋 `21b0626`). M3-h(라운드 메모리) 완료(2026-12-06): 라운드 안 중복 복제를 없애 5만 개 라운드의 힙을 87 MB에서 44 MB로 줄였다. 실제 R2 최대 메모리는 Windows 63~73 MB, Linux 76~80 MB(usage.md의 glibc 할당기 설정)다. mimalloc은 실측에서 기준에 못 미쳐 넣지 않았다. **M3 완료.** 다음은 M4 계획이다.
+     * M2 완료(M2-0~M2-e, M2-e 커밋 `08e45e1`). M3 계획 승인(2026-11-29), M3-0 완료(커밋 `eaaf4f7`), M3-a 완료(커밋 `ddc0625`), M3-b 완료(커밋 `7ad0ded`). M3-c 완료(커밋 `cdf94e0`). M3-d 완료(커밋 `4f440f8`). M3-e 완료(커밋 `9a44c4a`). M3-f(실제 환경 확인) 실행 완료(2026-12-05): 점검표 13개 중 12개 통과, 13번 메모리 목표 초과(파일 5만 개 첫 동기화 최대 92~313 MB). M3-g(후속 수정) 실행 완료(2026-12-05): 전송 상한·내려받기 중간 취소·남은 임시 파일 정리를 넣었다. 종료는 0.3초 안이고 강제 종료 뒤 정리를 확인했다. 메모리는 올리기 65 MB로 목표 안이지만, 받기와 정상 라운드는 Windows 116~121 MB, Linux 145~206 MB로 목표 초과다. 원인은 세 쪽 5만 개를 펼치는 라운드다. M3-g 완료(커밋 `21b0626`). M3-h(라운드 메모리) 완료(2026-12-06): 라운드 안 중복 복제를 없애 5만 개 라운드의 힙을 87 MB에서 44 MB로 줄였다. 실제 R2 최대 메모리는 Windows 63~73 MB, Linux 76~80 MB(usage.md의 glibc 할당기 설정)다. mimalloc은 실측에서 기준에 못 미쳐 넣지 않았다. **M3 완료.** M4 계획 승인(2026-12-06, [plans/M4.md](./plans/M4.md) v2). M4-0(리드 준비) 완료(2026-12-06): 의존성 확인·추가(트레이는 MSRV 1.91에 맞는 `tray-icon` 0.26·`tao` 0.37), HTMX 2.0.11 내장, `meari-tray` 뼈대, `meari-core::api` DTO와 계약 문서 갱신(frontend v2, daemon §5·§6·§7, data-spec §4②·§5). 다음은 M4-a(휴지통 복원 엔진과 `meari trash`)다.
      * Linux 확인: 이 PC의 WSL2 Ubuntu 22.04에 Rust와 C 컴파일러가 있다. 저장소 `.cargo/config.toml`의 Windows `target-dir`은 `CARGO_TARGET_DIR=$HOME/.cache/meari-target`으로 덮어 쓴다. Linux 전용 테스트는 Windows에서 컴파일되지 않으므로, 단계마다 WSL에서도 `cargo test --workspace`를 돌린다.
      * 운영 변경 (2026-11-28): 워커 모델을 `gpt-6.2-sol`로 바꿨다. 린트를 보강했다(rust-magic-linter 참고, 채택·비채택 이유는 [engineering-rules.md](./engineering-rules.md) §7.2). 워커 하네스가 위치와 상관없이 모든 빌드·린트 설정(`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.cargo/`, `CARGO_HOME`의 cargo 설정)을 되돌리고, 워커가 새로 단 `#[expect]`를 리드에게 알린다.
      * 실제 R2 테스트: 사용자 환경 변수 `MEARI_S3_TEST_*`(이 PC에 설정됨)로 `cargo test -p meari-storage --test contract_s3_store -- --ignored`. 워커 스크립트는 이 변수들을 Codex에 넘기지 않는다.
@@ -99,7 +99,15 @@
      * [완료] M3-f 실제 환경 확인 (Windows 2 + WSL Linux 1, 실제 R2, 점검표 13개). 12개 통과, 13번 메모리는 M3-g·M3-h에서 맞췄다. 결과와 발견 사항은 plans/M3.md "M3-f 진행 결과"(커밋 `edce005`)
      * [완료] M3-g M3-f 후속 수정 (2026-12-05 사용자 승인): g-01 전송 상한, g-02 내려받기 중간 취소, g-03 남은 엔진 임시 파일 정리, 리드의 로그 정리와 계약 문서, g-04 실제 환경 재측정. 완료(커밋 `21b0626`). 메모리 목표는 M3-h로
      * [완료] M3-h 라운드 메모리 (2026-12-05 사용자 승인): 커밋 재시도 계약 테스트, h-01 라운드 안 중복 복제 줄이기, h-01b 판정기 내부, h-02 Linux 할당기 비교(mimalloc 대신 glibc 설정, 2026-12-06 사용자 결정), h-03 실제 환경 재측정. 워크스페이스 테스트 341개(Windows)·344개(Linux). 결과는 plans/M3.md "M3-h" 절
-   * **M4 (다음, 계획 전):** `127.0.0.1` FTP 스타일 웹 대시보드(인박스 결재·탐색기) 및 `meari-tray` 크레이트 추가·연결
+   * **M4 (진행 중):** `127.0.0.1` 로컬 제어 API, 웹 대시보드(인박스 결재·탐색·휴지통 복원), `meari-tray`(Windows). 단계 계획·결정 사항은 [plans/M4.md](./plans/M4.md)(v2, 2026-12-06 승인).
+     * [완료] M4-0 준비(리드): 의존성 확인·추가, HTMX 내장, `meari-tray` 뼈대, DTO·계약 문서 갱신, 트레이 이벤트 루프 시제품(`tao`, 작업 집합 12 MB). 어드바이저 검토 반영. 결과는 plans/M4.md "M4-0 진행 결과"
+     * M4-a 휴지통 복원 엔진과 `meari trash` ← **다음**
+     * M4-b HTTP 보안 뼈대
+     * M4-c JSON API
+     * M4-d 웹 대시보드와 `meari dashboard`
+     * M4-e 웹 실제 환경 확인
+     * M4-f `meari-tray`(Windows)
+     * M4-g 트레이 실제 환경 확인
 
 ---
 
