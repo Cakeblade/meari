@@ -19,18 +19,26 @@ use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
 
 use super::errors::ApiFailure;
 use super::extract::ApiJson;
+use super::inbox::read_issues;
 use super::{WebContext, WebState};
 
 pub(super) async fn status(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<DaemonStatusResponse>, ApiFailure> {
+    load_status(state).await.map(|(status, _)| Json(status))
+}
+
+pub(super) async fn load_status(
+    state: Arc<WebState>,
+) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
     tokio::task::spawn_blocking(move || read_status(&state.context))
         .await
         .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The status task failed."))?
-        .map(Json)
 }
 
-fn read_status(context: &WebContext) -> Result<DaemonStatusResponse, ApiFailure> {
+fn read_status(
+    context: &WebContext,
+) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
     let issues = read_issues(context, true)?;
     let vaults = read_vaults(context, &issues)?;
     let unresolved_issue_count = issues
@@ -39,13 +47,14 @@ fn read_status(context: &WebContext) -> Result<DaemonStatusResponse, ApiFailure>
         .count();
     let latest_issue_id = issues.iter().map(|issue| issue.issue_id).max();
     let active_transfers = context.daemon.transfers.active();
-    Ok(DaemonStatusResponse {
+    let status = DaemonStatusResponse {
         daemon_state: daemon_state(&vaults, unresolved_issue_count, active_transfers),
         unresolved_issue_count,
         latest_issue_id,
         active_transfers,
         vaults,
-    })
+    };
+    Ok((status, issues))
 }
 
 fn daemon_state(
@@ -70,23 +79,17 @@ fn daemon_state(
 pub(super) async fn list(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<VaultListResponse>, ApiFailure> {
+    let vaults = load_vaults(state).await?;
+    Ok(Json(VaultListResponse { vaults }))
+}
+
+pub(super) async fn load_vaults(state: Arc<WebState>) -> Result<Vec<VaultStatusDto>, ApiFailure> {
     tokio::task::spawn_blocking(move || {
         let issues = read_issues(&state.context, false)?;
-        let vaults = read_vaults(&state.context, &issues)?;
-        Ok(Json(VaultListResponse { vaults }))
+        read_vaults(&state.context, &issues)
     })
     .await
     .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault listing task failed."))?
-}
-
-fn read_issues(
-    context: &WebContext,
-    include_resolved: bool,
-) -> Result<Vec<InboxIssue>, ApiFailure> {
-    context
-        .inbox
-        .list_issues(include_resolved)
-        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue list could not be read."))
 }
 
 fn read_vaults(
@@ -148,21 +151,28 @@ pub(super) async fn connect(
     State(state): State<Arc<WebState>>,
     ApiJson(request): ApiJson<ConnectVaultRequest>,
 ) -> Result<(StatusCode, Json<VaultStatusDto>), ApiFailure> {
+    let vault = connect_vault(state, request).await?;
+    Ok((StatusCode::CREATED, Json(vault)))
+}
+
+pub(super) async fn connect_vault(
+    state: Arc<WebState>,
+    request: ConnectVaultRequest,
+) -> Result<VaultStatusDto, ApiFailure> {
     if !request.use_default_filter {
         return Err(ApiFailure::new(
             ApiErrorCode::BadRequest,
             "The default filter is required.",
         ));
     }
-    let vault = tokio::task::spawn_blocking(move || register_vault(&state.context, &request))
+    tokio::task::spawn_blocking(move || register_vault(&state.context, &request))
         .await
         .map_err(|_| {
             ApiFailure::new(
                 ApiErrorCode::Internal,
                 "The vault registration task failed.",
             )
-        })??;
-    Ok((StatusCode::CREATED, Json(vault)))
+        })?
 }
 
 fn register_vault(

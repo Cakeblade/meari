@@ -1,0 +1,23 @@
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">ID</th>
+        <th scope="col">Vault</th>
+        <th scope="col">Kind</th>
+        <th scope="col">Path</th>
+        <th scope="col">Details</th>
+        <th scope="col">Created (UTC)</th>
+        <th scope="col">Status</th>
+        <th scope="col">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for issue in issues %}
+      {% include "issue_row.html" %}
+      {% else %}
+      <tr><td colspan="8">No issues.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

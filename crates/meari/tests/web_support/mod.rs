@@ -690,6 +690,324 @@ fn content_length(head: &str) -> TestResult<usize> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Screens (M4-d): pages, attributes, and the encodings the screen contract fixes
+
+/// The status, `content-type`, and body of a screen request with session `id`.
+pub struct Page {
+    pub status: StatusCode,
+    pub content_type: String,
+    pub html: String,
+}
+
+impl Web {
+    /// `GET uri` as a page request with session `id`.
+    pub async fn page(&self, id: &str, uri: &str) -> TestResult<Page> {
+        self.screen(request("GET", uri, &session(id))?).await
+    }
+
+    /// `GET uri` as an HTMX request with session `id`.
+    pub async fn fragment(&self, id: &str, uri: &str) -> TestResult<Page> {
+        let mut headers = session(id);
+        headers.push(("hx-request", "true".to_owned()));
+        self.screen(request("GET", uri, &headers)?).await
+    }
+
+    /// A screen write: `POST uri` with every header a write needs and this form body.
+    pub async fn submit(&self, id: &str, uri: &str, form: &[(&str, &str)]) -> TestResult<Page> {
+        let mut headers = write(id);
+        headers.push((
+            "content-type",
+            "application/x-www-form-urlencoded".to_owned(),
+        ));
+        self.screen(with_body("POST", uri, &headers, form_body(form))?)
+            .await
+    }
+
+    async fn screen(&self, request: Request<Body>) -> TestResult<Page> {
+        let response = self.send(request).await?;
+        let status = response.status();
+        let content_type = header_value(response.headers(), "content-type")
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Page {
+            status,
+            content_type,
+            html: text(response).await?,
+        })
+    }
+}
+
+impl Page {
+    /// Whether this is a whole page rather than a fragment.
+    pub fn is_document(&self) -> bool {
+        self.html
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("<!doctype html>")
+    }
+}
+
+/// Percent-encodes every byte but the RFC 3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`),
+/// with upper-case hex: the screen contract's encoding of query values and item tokens.
+pub fn pct(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.extend(format!("%{byte:02X}").chars());
+        }
+    }
+    encoded
+}
+
+/// An `application/x-www-form-urlencoded` body (every value `pct`-encoded, which form decoders
+/// accept).
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(name, value)| format!("{}={}", pct(name), pct(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// The item token of a trash entry: `<deleted_at_ms>:<pct(parent)>:<pct(name)>`.
+pub fn item_token(parent: &str, name: &str, deleted_at_ms: i64) -> String {
+    format!("{deleted_at_ms}:{}:{}", pct(parent), pct(name))
+}
+
+/// Decodes the HTML character references askama writes (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, and numeric ones).
+pub fn html_unescape(text: &str) -> String {
+    let mut decoded = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        let (before, from_amp) = rest.split_at(start);
+        decoded.push_str(before);
+        let Some(end) = from_amp.find(';') else {
+            decoded.push_str(from_amp);
+            return decoded;
+        };
+        let entity = from_amp.get(1..end).unwrap_or_default();
+        let character = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        if let Some(character) = character {
+            decoded.push(character);
+            rest = from_amp.get(end + 1..).unwrap_or_default();
+        } else {
+            decoded.push('&');
+            rest = from_amp.get(1..).unwrap_or_default();
+        }
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+/// The unescaped values of every `attribute="…"` in `html`, in order, then of every
+/// `attribute='…'`.
+pub fn attribute_values(html: &str, attribute: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for quote in ['"', '\''] {
+        let marker = format!(" {attribute}={quote}");
+        let mut rest = html;
+        while let Some(start) = rest.find(&marker) {
+            let after = rest.get(start + marker.len()..).unwrap_or_default();
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            values.push(html_unescape(after.get(..end).unwrap_or_default()));
+            rest = after.get(end..).unwrap_or_default();
+        }
+    }
+    values
+}
+
+/// Every start tag (`<…>`) that contains `needle`, in order.
+pub fn tags_with<'a>(html: &'a str, needle: &str) -> Vec<&'a str> {
+    let mut tags = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        let after = rest.get(start..).unwrap_or_default();
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = after.get(..=end).unwrap_or_default();
+        if tag.contains(needle) {
+            tags.push(tag);
+        }
+        rest = after.get(end + 1..).unwrap_or_default();
+    }
+    tags
+}
+
+/// The unescaped `value` of every tag with `name="<name>"`, in order.
+pub fn input_values(html: &str, name: &str) -> Vec<String> {
+    tags_with(html, &format!(" name=\"{name}\""))
+        .into_iter()
+        .flat_map(|tag| attribute_values(tag, "value"))
+        .collect()
+}
+
+/// Every attribute name in every tag of `html`, lower-cased, in order.
+pub fn attribute_names(html: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for tag in tags_with(html, "") {
+        let mut quote = None;
+        let mut name = String::new();
+        for character in tag.chars() {
+            if let Some(open) = quote {
+                if character == open {
+                    quote = None;
+                }
+                continue;
+            }
+            match character {
+                '"' | '\'' => quote = Some(character),
+                '=' => {
+                    if !name.is_empty() {
+                        names.push(name.to_ascii_lowercase());
+                    }
+                    name.clear();
+                }
+                other if other.is_ascii_alphanumeric() || "-_:.@".contains(other) => {
+                    name.push(other);
+                }
+                _ => name.clear(),
+            }
+        }
+    }
+    names
+}
+
+fn ensure(holds: bool, what: impl FnOnce() -> String) -> TestResult {
+    if holds { Ok(()) } else { Err(what().into()) }
+}
+
+/// Markup no screen may carry (frontend §3④, §9②): style elements and attributes, `<base>`,
+/// `javascript:` addresses, event handlers, and the HTMX attributes that take JSON or eval
+/// (`hx-on…`, `hx-vals`, `hx-headers`, `hx-vars`, `hx-request`, with or without `data-`).
+pub fn check_markup(what: &str, html: &str) -> TestResult {
+    let lower = html.to_ascii_lowercase();
+    for bad in ["<style", "<base", "javascript:"] {
+        ensure(!lower.contains(bad), || format!("{what}: contains {bad}"))?;
+    }
+    for name in attribute_names(html) {
+        let bare = name.strip_prefix("data-").unwrap_or(&name);
+        let forbidden = bare == "style"
+            || bare.starts_with("on")
+            || bare.starts_with("hx-on")
+            || matches!(bare, "hx-vals" | "hx-headers" | "hx-vars" | "hx-request");
+        ensure(!forbidden, || format!("{what}: attribute {name}"))?;
+    }
+    Ok(())
+}
+
+/// The frame every session page carries (docs/plans/M4.md "M4-d 설계"): a whole document with
+/// `Meari` in its title, the HTMX config, the HTMX script and the stylesheet from `/assets` (and
+/// no other script), exactly one `#messages` slot, the navigation links, the logout button, and
+/// none of the markup `check_markup` refuses.
+pub fn check_frame(what: &str, page: &Page) -> TestResult {
+    let html = &page.html;
+    ensure(page.is_document(), || format!("{what}: not a whole page"))?;
+    ensure(page.content_type.starts_with("text/html"), || {
+        format!("{what}: content type {}", page.content_type)
+    })?;
+    let title = section(html, "<title>", "</title>").unwrap_or_default();
+    ensure(title.contains("Meari"), || {
+        format!("{what}: title {title:?}")
+    })?;
+    ensure(tags_with(html, " name=\"htmx-config\"").len() == 1, || {
+        format!("{what}: one htmx-config meta")
+    })?;
+    let mut rest = html.as_str();
+    let mut scripts = 0;
+    while let Some(start) = rest.find("<script") {
+        let after = rest.get(start..).unwrap_or_default();
+        let end = after
+            .find('>')
+            .ok_or_else(|| format!("{what}: open script tag"))?;
+        let tag = after.get(..=end).unwrap_or_default();
+        ensure(
+            attribute_values(tag, "src") == ["/assets/htmx.min.js"],
+            || format!("{what}: script {tag}"),
+        )?;
+        let body = after.get(end + 1..).unwrap_or_default();
+        ensure(body.starts_with("</script>"), || {
+            format!("{what}: script with content")
+        })?;
+        scripts += 1;
+        rest = body;
+    }
+    ensure(scripts == 1, || {
+        format!("{what}: {scripts} script elements")
+    })?;
+    let stylesheet = tags_with(html, "<link").into_iter().any(|tag| {
+        attribute_values(tag, "rel") == ["stylesheet"]
+            && attribute_values(tag, "href") == ["/assets/meari.css"]
+    });
+    ensure(stylesheet, || format!("{what}: no stylesheet link"))?;
+    let slots = html.matches("id=\"messages\"").count();
+    ensure(slots == 1, || format!("{what}: {slots} #messages slots"))?;
+    let posts = attribute_values(html, "hx-post");
+    ensure(posts.iter().any(|post| post == "/logout"), || {
+        format!("{what}: no logout button")
+    })?;
+    let links = attribute_values(html, "href");
+    for target in ["/", "/inbox", "/vaults"] {
+        ensure(links.iter().any(|link| link == target), || {
+            format!("{what}: no link to {target}")
+        })?;
+    }
+    check_markup(what, html)
+}
+
+/// A fragment (an HTMX answer): HTML without `<!doctype`, `<html`, or `<title>`, and none of the
+/// markup `check_markup` refuses.
+pub fn check_fragment(what: &str, page: &Page) -> TestResult {
+    let lower = page.html.to_ascii_lowercase();
+    ensure(!page.is_document() && !lower.contains("<html"), || {
+        format!("{what}: a whole page, not a fragment")
+    })?;
+    ensure(!lower.contains("<title"), || {
+        format!("{what}: a fragment with a title")
+    })?;
+    ensure(page.content_type.starts_with("text/html"), || {
+        format!("{what}: content type {}", page.content_type)
+    })?;
+    ensure(!page.html.trim().is_empty(), || format!("{what}: empty"))?;
+    check_markup(what, &page.html)
+}
+
+/// The part of `html` from the first `start` to the next `end` after it (both included).
+pub fn section<'a>(html: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = html.find(start)?;
+    let after = html.get(from..)?;
+    let to = after.find(end)? + end.len();
+    after.get(..to)
+}
+
+/// The element that opens with `id="<id>"`, up to the end of its table row.
+pub fn row<'a>(html: &'a str, id: &str) -> Option<&'a str> {
+    let marker = format!("id=\"{id}\"");
+    let from = html.find(&marker)?;
+    let start = html.get(..from)?.rfind('<')?;
+    let after = html.get(start..)?;
+    let to = after.find("</tr>")? + "</tr>".len();
+    after.get(..to)
+}
+
+// ---------------------------------------------------------------------------------------------
 // The gated store
 
 /// A point of the store's traffic that can be held or failed.

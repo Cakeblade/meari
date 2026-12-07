@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meari::{EXIT_ERROR, EXIT_OK, Host, ShutdownSignal};
+use meari::{BrowserOpening, EXIT_ERROR, EXIT_OK, Host, ShutdownSignal};
 use meari_core::model::{join_rel_path, manifest_object_key};
 use meari_core::storage::{ManifestCodec as _, ObjectStore, StorageError};
 use meari_index::sqlite::SqliteStateIndex;
@@ -43,6 +43,8 @@ pub struct FakeHost {
     pub opened: Mutex<Vec<OpenedStore>>,
     /// Cancelling it is the stop signal; `None` never signals.
     pub stop: Option<CancellationToken>,
+    /// Every address `meari dashboard` asked the browser to open.
+    pub browsed: Mutex<Vec<String>>,
 }
 
 impl Host for FakeHost {
@@ -73,6 +75,23 @@ impl Host for FakeHost {
             .push(opened);
         Ok(Arc::<InMemoryObjectStore>::clone(&self.store))
     }
+
+    /// Records the address; fails instead when the variable `FAKE_BROWSER` is `fail`.
+    fn open_browser(&self, url: String) -> BrowserOpening {
+        if self
+            .vars
+            .get("FAKE_BROWSER")
+            .is_some_and(|value| value == "fail")
+        {
+            return Box::pin(async { Err(std::io::Error::other("no browser in this test")) });
+        }
+        let recorded = self
+            .browsed
+            .lock()
+            .map(|mut browsed| browsed.push(url))
+            .map_err(|_| std::io::Error::other("poisoned"));
+        Box::pin(async move { recorded })
+    }
 }
 
 #[derive(Debug)]
@@ -81,6 +100,8 @@ pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub opened: Vec<OpenedStore>,
+    /// Every address the command asked the browser to open.
+    pub browsed: Vec<String>,
 }
 
 impl Output {
@@ -137,16 +158,19 @@ pub async fn run_meari_until(
         store: Arc::clone(store),
         opened: Mutex::new(Vec::new()),
         stop,
+        browsed: Mutex::new(Vec::new()),
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = meari::run(argv, &host, &mut stdout, &mut stderr).await;
     let opened = host.opened.into_inner().map_err(|_| "poisoned")?;
+    let browsed = host.browsed.into_inner().map_err(|_| "poisoned")?;
     Ok(Output {
         code,
         stdout: String::from_utf8(stdout)?,
         stderr: String::from_utf8(stderr)?,
         opened,
+        browsed,
     })
 }
 

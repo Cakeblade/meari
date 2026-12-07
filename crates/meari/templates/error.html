@@ -1,0 +1,11 @@
+{% if !fragment %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Meari</title>
+</head>
+<body>
+{% endif -%}
+<p role="alert">{{ message }}</p>
+{% if !fragment %}</body>
+</html>{% endif %}

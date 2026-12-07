@@ -68,6 +68,12 @@ pub(super) enum Command {
     InspectManifest(Inspect),
     /// Start the background sync daemon.
     Daemon(Daemon),
+    /// Open the running daemon's dashboard.
+    Dashboard {
+        /// Print the login URL without opening a browser (for SSH tunnels).
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Show daemon and vault synchronization status.
     Status,
     /// List or act on synchronization issues.

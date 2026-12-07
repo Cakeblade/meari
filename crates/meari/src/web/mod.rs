@@ -16,6 +16,7 @@ use tokio_util::task::TaskTracker;
 
 mod api;
 mod browse;
+mod browse_pages;
 mod errors;
 mod extract;
 mod guard;
@@ -110,7 +111,18 @@ pub fn router(context: WebContext) -> Router {
         .route(LOGIN_PATH, get(pages::login))
         .route("/logout", post(pages::logout))
         .route("/", get(pages::home))
+        .route("/inbox", get(pages::inbox))
+        .route("/inbox/{issue_id}/resolve", post(pages::resolve_issue))
+        .route("/vaults", get(pages::vaults).post(pages::connect_vault))
+        .route("/vaults/{vault_id}/browse", get(browse_pages::browse))
+        .route("/vaults/{vault_id}/search", get(browse_pages::search))
+        .route("/vaults/{vault_id}/trash", get(browse_pages::trash))
+        .route(
+            "/vaults/{vault_id}/trash/restore",
+            post(browse_pages::restore),
+        )
         .route("/assets/htmx.min.js", get(pages::htmx))
+        .route("/assets/meari.css", get(pages::stylesheet))
         .fallback(errors::not_found)
         .method_not_allowed_fallback(errors::method_not_allowed)
         .layer(DefaultBodyLimit::max(extract::MAX_BODY_BYTES))

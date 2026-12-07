@@ -1,0 +1,8 @@
+<tr id="vault-{{ vault.vault_id }}">
+  <th scope="row">{{ vault.vault_id }}</th>
+  <td>{{ vault.local_path }}</td>
+  <td>
+    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/browse">Browse</a>
+    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/trash">Trash</a>
+  </td>
+</tr>

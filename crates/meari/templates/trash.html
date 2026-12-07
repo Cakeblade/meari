@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}Trash for {{ listing.vault_id }}{% endblock %}
+
+{% block content %}
+<h1>Trash for {{ listing.vault_id }}</h1>
+<p>{{ listing.total_count }} items, {{ listing.total_bytes }} bytes total.</p>
+<p>Showing {{ listing.items.len() }} of {{ listing.matched_count }} matching items under <code>{% if listing.dir.is_empty() %}/{% else %}{{ listing.dir }}{% endif %}</code>.</p>
+<form hx-post="/vaults/{{ listing.vault_id|urlencode_strict }}/trash/restore" hx-target="#restore-results">
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">SELECT</th>
+          <th scope="col">HASH</th>
+          <th scope="col">SIZE</th>
+          <th scope="col">DELETED</th>
+          <th scope="col">ORIGINAL PATH</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in listing.items %}
+        {% let path = self::join_rel_path(item.original_parent.as_str(), item.original_name.as_str()) %}
+        <tr>
+          <td><input type="checkbox" name="item" value="{{ item.deleted_at_ms }}:{{ item.original_parent|urlencode_strict }}:{{ item.original_name|urlencode_strict }}" aria-label="Select {{ path }}"></td>
+          <td>{{ item.hash_short }}</td>
+          <td>{{ self::format_size(*item.size) }}</td>
+          <td class="timestamp">{{ self::format_utc_minute(*item.deleted_at_ms) }}</td>
+          <td>{{ path }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5">No matching trash items.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <button type="submit"{% if listing.items.is_empty() %} disabled{% endif %}>Restore selected</button>
+</form>
+<div id="restore-results"></div>
+{% endblock %}

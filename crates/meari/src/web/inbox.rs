@@ -4,14 +4,17 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use meari_core::api::{ApiErrorCode, InboxListResponse, ResolveIssueRequest, ResolveIssueResponse};
+use meari_core::api::{
+    ApiErrorCode, InboxAction, InboxListResponse, ResolveIssueRequest, ResolveIssueResponse,
+};
+use meari_core::index::InboxIssue;
 use serde::Deserialize;
 
 use crate::rules::{self, ResolveError, kind_name, resolution_name};
 
-use super::WebState;
 use super::errors::ApiFailure;
 use super::extract::{ApiJson, ApiPath, ApiQuery};
+use super::{WebContext, WebState};
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -23,16 +26,29 @@ pub(super) async fn list(
     State(state): State<Arc<WebState>>,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<InboxListResponse>, ApiFailure> {
-    let inbox = Arc::clone(&state.context.inbox);
-    let issues = tokio::task::spawn_blocking(move || inbox.list_issues(query.include_resolved))
-        .await
-        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue listing task failed."))?
-        .map_err(|_| {
-            ApiFailure::new(ApiErrorCode::Internal, "The issue list could not be read.")
-        })?;
+    let issues = load_issues(state, query.include_resolved).await?;
     Ok(Json(InboxListResponse {
         issues: issues.into_iter().map(rules::issue_dto).collect(),
     }))
+}
+
+pub(super) async fn load_issues(
+    state: Arc<WebState>,
+    include_resolved: bool,
+) -> Result<Vec<InboxIssue>, ApiFailure> {
+    tokio::task::spawn_blocking(move || read_issues(&state.context, include_resolved))
+        .await
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue listing task failed."))?
+}
+
+pub(super) fn read_issues(
+    context: &WebContext,
+    include_resolved: bool,
+) -> Result<Vec<InboxIssue>, ApiFailure> {
+    context
+        .inbox
+        .list_issues(include_resolved)
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue list could not be read."))
 }
 
 pub(super) async fn resolve(
@@ -40,15 +56,41 @@ pub(super) async fn resolve(
     ApiPath(issue_id): ApiPath<i64>,
     ApiJson(request): ApiJson<ResolveIssueRequest>,
 ) -> Result<Json<ResolveIssueResponse>, ApiFailure> {
-    let inbox = Arc::clone(&state.context.inbox);
-    let resolved = tokio::task::spawn_blocking(move || {
-        let checked = rules::check_resolution(inbox.as_ref(), issue_id, request.action)?;
-        checked.apply(inbox.as_ref())
+    resolve_issue(state, issue_id, request.action)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn resolve_issue(
+    state: Arc<WebState>,
+    issue_id: i64,
+    action: InboxAction,
+) -> Result<ResolveIssueResponse, ApiFailure> {
+    tokio::task::spawn_blocking(move || {
+        let inbox = state.context.inbox.as_ref();
+        let checked = rules::check_resolution(inbox, issue_id, action)?;
+        checked.apply(inbox)
     })
     .await
     .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue resolution task failed."))?
-    .map_err(|error| resolve_error(&error))?;
-    Ok(Json(resolved))
+    .map_err(|error| resolve_error(&error))
+}
+
+pub(super) async fn load_issue(
+    state: Arc<WebState>,
+    issue_id: i64,
+) -> Result<InboxIssue, ApiFailure> {
+    tokio::task::spawn_blocking(move || {
+        state
+            .context
+            .inbox
+            .get_issue(issue_id)
+            .map_err(ResolveError::from)?
+            .ok_or(ResolveError::NotFound(issue_id))
+    })
+    .await
+    .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue lookup task failed."))?
+    .map_err(|error| resolve_error(&error))
 }
 
 fn resolve_error(error: &ResolveError) -> ApiFailure {

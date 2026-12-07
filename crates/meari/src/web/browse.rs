@@ -26,11 +26,20 @@ pub(super) async fn entries(
     ApiPath(vault_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<DirParams>,
 ) -> Result<Json<DirListingResponse>, ApiFailure> {
+    load_entries(state, vault_id, params).await.map(Json)
+}
+
+pub(super) async fn load_entries(
+    state: Arc<WebState>,
+    vault_id: String,
+    params: DirParams,
+) -> Result<DirListingResponse, ApiFailure> {
     let dir = query_dir(&params.dir)?;
     tokio::task::spawn_blocking(move || list_dir(state.context.index.as_ref(), vault_id, dir))
         .await
-        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The directory listing task failed."))?
-        .map(Json)
+        .map_err(|_| {
+            ApiFailure::new(ApiErrorCode::Internal, "The directory listing task failed.")
+        })?
 }
 
 fn list_dir(
@@ -97,6 +106,14 @@ pub(super) async fn search(
     ApiPath(vault_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Result<Json<SearchResponse>, ApiFailure> {
+    load_search(state, vault_id, params).await.map(Json)
+}
+
+pub(super) async fn load_search(
+    state: Arc<WebState>,
+    vault_id: String,
+    params: SearchParams,
+) -> Result<SearchResponse, ApiFailure> {
     let limit = query_limit(params.limit.as_deref(), 50, 500)?;
     let keyword = params.q.trim();
     if keyword.is_empty() {
@@ -111,7 +128,6 @@ pub(super) async fn search(
     })
     .await
     .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The search task failed."))?
-    .map(Json)
 }
 
 fn search_names(

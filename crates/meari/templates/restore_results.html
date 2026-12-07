@@ -1,0 +1,21 @@
+<div class="table-scroll">
+  <table>
+    <caption>Restore results</caption>
+    <thead>
+      <tr>
+        <th scope="col">Original path</th>
+        <th scope="col">Status</th>
+        <th scope="col">Path</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for result in results %}
+      <tr>
+        <td>{{ self::join_rel_path(result.item.original_parent.as_str(), result.item.original_name.as_str()) }}</td>
+        <td>{{ self::restore_status(*result.status) }}</td>
+        <td>{% if let Some(path) = result.path %}{{ path }}{% else %}-{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

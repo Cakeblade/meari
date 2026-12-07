@@ -10,20 +10,35 @@ pub(super) fn now_ms() -> i64 {
 }
 
 pub(super) fn format_utc(timestamp_ms: i64) -> CommandResult<String> {
-    let seconds = timestamp_ms.div_euclid(1_000);
-    let millis = timestamp_ms.rem_euclid(1_000);
-    let seconds_in_day = seconds.rem_euclid(86_400);
-    let hour = seconds_in_day / 3_600;
-    let minute = (seconds_in_day % 3_600) / 60;
-    let second = seconds_in_day % 60;
-    let (year, month, day) = civil_date(seconds.div_euclid(86_400));
-    if !(0..=9_999).contains(&year) {
+    let Some((year, month, day, hour, minute)) = utc_minute(timestamp_ms) else {
         return Err(format!(
             "manifest timestamp {timestamp_ms} ms is outside the RFC 3339 year range"
         ));
-    }
+    };
+    let second = timestamp_ms.div_euclid(1_000).rem_euclid(60);
+    let millis = timestamp_ms.rem_euclid(1_000);
     Ok(format!(
         "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+    ))
+}
+
+pub(super) fn format_utc_minute(timestamp_ms: i64) -> String {
+    let Some((year, month, day, hour, minute)) = utc_minute(timestamp_ms) else {
+        return "-".to_owned();
+    };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn utc_minute(timestamp_ms: i64) -> Option<(i64, i64, i64, i64, i64)> {
+    let minutes = timestamp_ms.div_euclid(60_000);
+    let minutes_in_day = minutes.rem_euclid(1_440);
+    let (year, month, day) = civil_date(minutes.div_euclid(1_440));
+    (0..=9_999).contains(&year).then_some((
+        year,
+        month,
+        day,
+        minutes_in_day / 60,
+        minutes_in_day % 60,
     ))
 }
 
@@ -71,6 +86,22 @@ mod tests {
     fn refuses_years_outside_the_rfc_3339_range() {
         for millis in [i64::MIN, 253_402_300_800_000, i64::MAX] {
             assert!(format_utc(millis).is_err());
+        }
+    }
+
+    #[test]
+    fn formats_utc_minutes_within_four_digit_years() {
+        for (millis, expected) in [
+            (i64::MIN, "-"),
+            (-62_167_219_200_001, "-"),
+            (-62_167_219_200_000, "0000-01-01 00:00"),
+            (-1, "1969-12-31 23:59"),
+            (1_700_000_000_123, "2023-11-14 22:13"),
+            (253_402_300_799_999, "9999-12-31 23:59"),
+            (253_402_300_800_000, "-"),
+            (i64::MAX, "-"),
+        ] {
+            assert_eq!(format_utc_minute(millis), expected);
         }
     }
 }

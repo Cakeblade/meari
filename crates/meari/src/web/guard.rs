@@ -9,9 +9,9 @@ use axum::middleware::Next;
 use axum::response::Response;
 use meari_core::api::{ApiErrorCode, TOKEN_HEADER};
 
-use super::errors;
 use super::sessions::SessionId;
 use super::{LOGIN_PATH, SHUTDOWN_PATH, WebState, is_api_path};
+use super::{errors, pages};
 
 const SECURITY_HEADERS: [(&str, &str); 5] = [
     (
@@ -31,7 +31,7 @@ pub(super) async fn check_request(
 ) -> Response {
     let path = request.uri().path();
     let Some(host) = loopback_host(&state, request.headers()) else {
-        return errors::for_path(path, ApiErrorCode::Forbidden);
+        return errors::for_path(path, request.headers(), ApiErrorCode::Forbidden);
     };
 
     if is_api_path(path) {
@@ -44,7 +44,7 @@ pub(super) async fn check_request(
                 request.extensions_mut().insert(session);
             }
             Err(ApiErrorCode::Unauthorized) => return login_notice(request.headers()),
-            Err(error) => return errors::for_path(path, error),
+            Err(error) => return errors::for_path(path, request.headers(), error),
         }
     }
 
@@ -105,15 +105,8 @@ fn check_screen(
 }
 
 fn login_notice(headers: &HeaderMap) -> Response {
-    let mut response = errors::html(
-        ApiErrorCode::Unauthorized,
-        "Run <code>meari dashboard</code> on this computer to sign in.",
-    );
-    if headers
-        .get_all("hx-request")
-        .iter()
-        .any(|value| value == "true")
-    {
+    let mut response = pages::login_notice();
+    if errors::is_htmx(headers) {
         response
             .headers_mut()
             .insert("hx-refresh", HeaderValue::from_static("true"));

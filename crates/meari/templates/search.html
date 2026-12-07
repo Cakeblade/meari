@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+
+{% block title %}Search {{ results.vault_id }}{% endblock %}
+
+{% block content %}
+<h1>Search {{ results.vault_id }}</h1>
+{% let vault_id = results.vault_id %}
+{% let query = results.query %}
+{% include "search_form.html" %}
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">MODE</th>
+        <th scope="col">STATUS</th>
+        <th scope="col">SIZE</th>
+        <th scope="col">MODIFIED</th>
+        <th scope="col">PATH</th>
+        <th scope="col">PARENT</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in results.items %}
+      <tr>
+        <td>{{ self::entry_mode(*item.is_dir) }}</td>
+        <td>{{ self::entry_status(*item.status) }}</td>
+        <td>{% if item.is_dir %}-{% else %}{{ self::format_size(*item.size) }}{% endif %}</td>
+        <td class="timestamp">{{ self::format_mtime(*item.mtime_ms) }}</td>
+        <td>{{ self::join_rel_path(item.parent_dir.as_str(), item.name.as_str()) }}</td>
+        <td><a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ item.parent_dir|urlencode_strict }}">{% if item.parent_dir.is_empty() %}/{% else %}{{ item.parent_dir }}{% endif %}</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6">No matches.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if results.truncated %}<p>More matches are available.</p>{% endif %}
+{% endblock %}

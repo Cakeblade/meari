@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h1>Meari dashboard</h1>
+<h2>Vault status</h2>
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">Vault</th>
+        <th scope="col">Status</th>
+        <th scope="col">Last sync (UTC)</th>
+        <th scope="col">Last error</th>
+        <th scope="col">Watch error</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for vault in vaults %}
+      <tr id="vault-{{ vault.vault_id }}">
+        <th scope="row">{{ vault.vault_id }}</th>
+        <td>{{ vault.state }}</td>
+        <td class="timestamp">{{ vault.last_synced }}</td>
+        <td>{{ vault.last_error }}</td>
+        <td>{{ vault.watch_error }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">No vaults connected.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<h2>Open issues</h2>
+{% include "issue_table.html" %}
+{% endblock %}

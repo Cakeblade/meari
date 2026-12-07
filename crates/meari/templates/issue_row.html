@@ -1,0 +1,17 @@
+<tr id="issue-{{ issue.id }}">
+  <th scope="row">{{ issue.id }}</th>
+  <td>{{ issue.vault_id }}</td>
+  <td>{{ issue.kind }}</td>
+  <td>{{ issue.target_path }}</td>
+  <td>{{ issue.detail_msg }}</td>
+  <td class="timestamp">{{ issue.created_at }}</td>
+  <td>{{ issue.status }}</td>
+  <td>
+    {% for action in issue.actions %}
+    <form hx-post="/inbox/{{ issue.id }}/resolve" hx-target="#issue-{{ issue.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="action" value="{{ action.value }}">
+      <button type="submit">{{ action.label }}</button>
+    </form>
+    {% endfor %}
+  </td>
+</tr>

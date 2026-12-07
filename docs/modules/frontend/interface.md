@@ -393,6 +393,11 @@
   * 발견 절차(§2③)를 밟는다. 데몬이 꺼져 있으면 종료 코드 1과 "데몬을 먼저 띄우라"는 안내다.
   * 코드를 받아 기본 브라우저로 `login_url`을 연다.
   * `--no-open`이면 열지 않고 주소만 출력한다(SSH 터널용).
+  * 발견과 토큰 읽기가 실패하면 종료 코드 1이다. 토큰 파일 문제는 문구에 경로만 넣고 내용은 넣지 않는다. 데몬이 꺼져 있으면 `meari daemon`을 먼저 띄우라고 안내한다.
+  * 요청은 프록시 없이, 시간 제한 10초, 리다이렉트와 재시도 없이 보낸다. 200이 아니면 종료 코드 1이다.
+  * 응답의 `login_url`은 `http://127.0.0.1:<발견한 포트>/login?code=<code>`(코드는 소문자 16진수 64자)와 정확히 같을 때만 쓴다. 아니면 열지도 출력하지도 않고 종료 코드 1이다. 포트를 가로챈 프로세스에 대비한 것이다.
+  * `--no-open`의 출력은 주소 한 줄이다.
+  * 열 때는 코드가 없는 안내만 출력한다(터미널 기록에 코드를 남기지 않음). 브라우저를 열지 못하면 종료 코드 1이고, 오류 문구에 주소를 넣어 60초 안에 열게 한다.
 
 ### ② 데몬 끄기: `POST /api/v1/shutdown`
 * 본문은 없다. 토큰 헤더만 받는다.
@@ -435,3 +440,20 @@
   * JSON을 문자열로 속성에 넣지 않는다. 필요한 값은 hidden input이나 퍼센트 인코딩한 값으로 넘긴다.
 * **경로 표시:** `Index of` 제목의 브레드크럼은 구성 요소마다 링크다. 이상한 이름에서도 링크를 따라가면 같은 폴더로 돌아온다.
 * **고전 FTP 목록:** 고정폭 글꼴의 표다. 열은 `MODE`, `STATUS`, `HASH`, `SIZE`, `MODIFIED`, `NAME`이다(overview §3①).
+
+### ③ 화면 표식과 조각 (M4-d)
+계약 테스트가 보는 표식이다. 결정 근거는 [plans/M4.md](../../plans/M4.md) "M4-d 설계"와 그 어드바이저 검토다.
+* **바탕 틀 (세션이 있는 페이지):** `<!doctype html>`, `<title>`의 `Meari`, `<meta name="htmx-config">`, `<script src="/assets/htmx.min.js"></script>`(유일한 스크립트), `<link rel="stylesheet" href="/assets/meari.css">`, 길잡이 링크(`/`, `/inbox`, `/vaults`), 로그아웃 폼(`hx-post="/logout"`), 오류 자리 `id="messages"` 정확히 하나.
+  * HTMX 설정은 템플릿에 고정한 리터럴이다(서버 값이 들어가지 않으므로 "JSON을 속성에 넣지 않는다"의 예외). 설정은 얕게 합쳐지므로 `responseHandling` 배열 전체를 적는다:
+    `{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"historyRestoreAsHxRequest":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true,"target":"#messages","swapOverride":"innerHTML"},{"code":"...","swap":false}]}`
+  * 금지: `<style>`, `style=`, `<base>`, `javascript:`, `on…` 속성, `hx-on…`·`hx-vals`·`hx-headers`·`hx-vars`·`hx-request`(`data-` 접두 포함). `meari.css`에 `url(`·`@import`를 쓰지 않는다.
+* **로그인 안내(401)와 만료된 로그인 링크(403):** 바탕 틀 없는 최소 페이지다. `meari dashboard`를 실행하라는 안내뿐이고 폼·`hx-post`가 없다.
+* **페이지와 조각:** GET의 성공은 늘 페이지다. 화면 경로의 오류는 HTMX 요청(`HX-Request: true`)이 아니면 같은 상태 코드의 오류 페이지, HTMX 요청이면 오류 조각이다. 쓰기(POST)의 성공과 오류는 늘 조각이다. 조각에는 `<!doctype`, `<html`, `<title>`이 없다. 화면 경로의 해석 실패(경로·쿼리·폼, 폼이 아닌 `Content-Type`, 4 MiB 초과)는 400 HTML이다.
+* **쓰기 결과의 자리:**
+  * 결재: 이슈 행 `<tr id="issue-<번호>">`의 폼이 `hx-target="#issue-<번호>" hx-swap="outerHTML"`이다. 성공 조각은 바뀐 행이다. `/`와 `/inbox`는 같은 행 템플릿을 쓴다.
+  * 연결: `/vaults`의 `<tbody id="vault-rows">`에 `hx-swap="beforeend"`로 새 행 `<tr id="vault-<id>">`를 붙인다(201).
+  * 복원: 휴지통 페이지의 `#restore-results`에 항목별 결과 표를 넣는다.
+* **`Index of`:** 제목은 `Index of vault://<id>/<dir>/`(루트는 `Index of vault://<id>/`)다. 브레드크럼 `<nav class="breadcrumb">`는 루트(`?dir=`)부터 현재 폴더까지 구성 요소마다 링크다. 루트가 아니면 목록 표 맨 위에 `..` 행이 있다. 크기는 1,024 단위 소수 한 자리(`B`, `KB`, `MB`, `GB`, `TB`), 시각은 UTC `YYYY-MM-DD HH:MM`이고 범위 밖이면 `-`다.
+* **인코딩:** URL 쿼리 값은 RFC 3986 비예약 문자(`A-Z a-z 0-9 - . _ ~`) 말고 모든 바이트를 대문자 `%XX`로 쓴다(askama `urlencode_strict`). 그래서 이미 인코딩된 것처럼 보이는 이름(`%41`)도 두 번 풀리지 않는다.
+* **휴지통 고르는 칸:** `<input type="checkbox" name="item" value="<항목 표>">`. 항목 표는 `<deleted_at_ms>:<인코딩한 original_parent>:<인코딩한 original_name>`(인코딩은 위와 같음, 루트 항목은 `123::name`)이다. 폼 전송이 줄바꿈을 CRLF로 바꿔도 값이 변하지 않는다.
+  * 서버는 `:`로 정확히 3칸, 첫 칸은 `i64`, 나머지는 퍼센트 디코딩만 한다(`+`를 공백으로 바꾸지 않고, `%XX`는 대·소문자 모두 받으며, 날 문자는 받음). 깨진 `%`, UTF-8 아님, 칸 수, 숫자 해석 실패면 400이다. `item`이 아닌 폼 키는 무시한다. 0개나 1,000개 초과는 400이다.

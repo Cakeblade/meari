@@ -1,9 +1,11 @@
-//! Request extractors with the JSON API's error format.
+//! Request extractors for API clients and browser screens.
 
-use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
-use axum::http::{StatusCode, request::Parts};
+use axum::http::{HeaderValue, StatusCode, header, request::Parts};
+use axum::response::Response;
+use axum::{Form, Json};
 use meari_core::api::ApiErrorCode;
 use serde::de::DeserializeOwned;
 
@@ -19,12 +21,9 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ApiPath
     type Rejection = ApiFailure;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Path(value) = Path::from_request_parts(parts, state).await.map_err(|_| {
-            ApiFailure::new(
-                ApiErrorCode::BadRequest,
-                "The request path contains missing or invalid parameters.",
-            )
-        })?;
+        let Path(value) = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|_| bad_path())?;
         Ok(Self(value))
     }
 }
@@ -35,14 +34,145 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ApiQuery<T> {
     type Rejection = ApiFailure;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Query(value) = Query::from_request_parts(parts, state).await.map_err(|_| {
-            ApiFailure::new(
-                ApiErrorCode::BadRequest,
-                "The query string contains missing or invalid parameters.",
-            )
-        })?;
+        let Query(value) = Query::from_request_parts(parts, state)
+            .await
+            .map_err(|_| bad_query())?;
         Ok(Self(value))
     }
+}
+
+pub(super) struct ScreenPath<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for ScreenPath<T> {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if decode_percent(parts.uri.path()).is_none() {
+            return Err(bad_path().into_html(&parts.headers));
+        }
+        ApiPath::from_request_parts(parts, state)
+            .await
+            .map(|ApiPath(value)| Self(value))
+            .map_err(|error| error.into_html(&parts.headers))
+    }
+}
+
+pub(super) struct ScreenQuery<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for ScreenQuery<T> {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if parts
+            .uri
+            .query()
+            .is_some_and(|query| decode_percent(query).is_none())
+        {
+            return Err(bad_query().into_html(&parts.headers));
+        }
+        ApiQuery::from_request_parts(parts, state)
+            .await
+            .map(|ApiQuery(value)| Self(value))
+            .map_err(|error| error.into_html(&parts.headers))
+    }
+}
+
+pub(super) struct ScreenForm<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ScreenForm<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        read_form(request, state)
+            .await
+            .map(Self)
+            .map_err(ApiFailure::into_fragment)
+    }
+}
+
+async fn read_form<T: DeserializeOwned, S: Send + Sync>(
+    request: Request,
+    state: &S,
+) -> Result<T, ApiFailure> {
+    const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+
+    let (mut parts, body) = request.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next());
+    if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case(FORM_TYPE)) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The request must use an application/x-www-form-urlencoded Content-Type.",
+        ));
+    }
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(FORM_TYPE));
+
+    let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+        .await
+        .map_err(|error| {
+            let message = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                "The request body exceeds the 4 MiB limit."
+            } else {
+                "The form body could not be read."
+            };
+            ApiFailure::new(ApiErrorCode::BadRequest, message)
+        })?;
+    // Axum's form decoder accepts malformed percent escapes and replaces invalid UTF-8.
+    if std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(decode_percent)
+        .is_none()
+    {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The form body contains invalid URL encoding.",
+        ));
+    }
+    let Form(value) = Form::from_request(Request::from_parts(parts, Body::from(bytes)), state)
+        .await
+        .map_err(|_| {
+            ApiFailure::new(
+                ApiErrorCode::BadRequest,
+                "The form contains missing or invalid fields.",
+            )
+        })?;
+    Ok(value)
+}
+
+fn bad_path() -> ApiFailure {
+    ApiFailure::new(
+        ApiErrorCode::BadRequest,
+        "The request path contains missing or invalid parameters.",
+    )
+}
+
+fn bad_query() -> ApiFailure {
+    ApiFailure::new(
+        ApiErrorCode::BadRequest,
+        "The query string contains missing or invalid parameters.",
+    )
+}
+
+pub(super) fn decode_percent(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return Some(value.to_owned());
+    }
+    let mut parts = value.split('%');
+    let mut decoded = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let digits = part.get(..2)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        decoded.push(u8::from_str_radix(digits, 16).ok()?);
+        decoded.extend_from_slice(part.get(2..)?.as_bytes());
+    }
+    String::from_utf8(decoded).ok()
 }
 
 pub(super) struct ApiJson<T>(pub T);

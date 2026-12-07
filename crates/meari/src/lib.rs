@@ -1,4 +1,5 @@
-//! Meari command line: vault registration, sync, daemon, status, inbox, trash, and manifest inspection.
+//! Meari command line: vault registration, sync, daemon, dashboard, status, inbox, trash,
+//! and manifest inspection.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -17,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 mod args;
 mod config;
 mod daemon;
+mod dashboard;
 pub mod discovery;
 mod inbox;
 mod inspect;
@@ -49,6 +51,9 @@ pub const EXIT_NEEDS_APPROVAL: u8 = 3;
 /// Resolves when a long-running command should stop.
 pub type ShutdownSignal = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+/// Resolves once the browser was asked to open an address (`meari dashboard`).
+pub type BrowserOpening = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'static>>;
+
 /// What the command line needs from its surroundings: environment variables, a way to reach
 /// the remote store, the stop signal, and logging. Tests substitute them.
 pub trait Host {
@@ -70,6 +75,17 @@ pub trait Host {
     /// appended to that file instead of stderr. The default does nothing.
     fn start_logging(&self, _level: &str, _file: Option<&Path>) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Opens `url` in the default browser (`meari dashboard`). The default refuses, so a host
+    /// that cannot show a browser, and every test host, never opens one by accident.
+    fn open_browser(&self, _url: String) -> BrowserOpening {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this host cannot open a browser",
+            ))
+        })
     }
 }
 
@@ -110,6 +126,14 @@ impl Host for SystemHost {
             subscriber.with_writer(io::stderr).try_init()
         };
         result.map_err(|error| format!("could not start logging: {error}"))
+    }
+
+    fn open_browser(&self, url: String) -> BrowserOpening {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || open::that_detached(url))
+                .await
+                .map_err(io::Error::other)?
+        })
     }
 }
 
@@ -181,6 +205,7 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
             inspect::run(host, state_dir, input, stdout).await?;
         }
         Command::Daemon(input) => daemon::run(host, state_dir, &input).await?,
+        Command::Dashboard { no_open } => dashboard::run(host, state_dir, no_open, stdout).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,
         Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,
         Command::Trash { command } => match command {

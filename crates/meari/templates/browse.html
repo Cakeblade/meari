@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+
+{% block title %}Index of {{ listing.vault_id }}{% endblock %}
+
+{% block content %}
+<h1>Index of vault://{{ listing.vault_id }}/{% if !listing.current_dir.is_empty() %}{{ listing.current_dir }}/{% endif %}</h1>
+{% let vault_id = listing.vault_id %}
+<nav class="breadcrumb">
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir=">{{ vault_id }}</a>
+  {% for crumb in breadcrumbs %}
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ crumb.dir|urlencode_strict }}">{{ crumb.name }}</a>
+  {% endfor %}
+</nav>
+{% let query = "" %}
+{% include "search_form.html" %}
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">MODE</th>
+        <th scope="col">STATUS</th>
+        <th scope="col">HASH</th>
+        <th scope="col">SIZE</th>
+        <th scope="col">MODIFIED</th>
+        <th scope="col">NAME</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if let Some(parent) = listing.parent_dir %}
+      <tr>
+        <td>[DIR]</td><td>-</td><td>-</td><td>-</td><td>-</td>
+        <td><a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ parent|urlencode_strict }}">..</a></td>
+      </tr>
+      {% endif %}
+      {% for item in listing.items %}
+      <tr>
+        <td>{{ self::entry_mode(*item.is_dir) }}</td>
+        <td>{{ self::entry_status(*item.status) }}</td>
+        <td>{% if let Some(hash) = item.hash_short %}{{ hash }}{% else %}-{% endif %}</td>
+        <td>{% if item.is_dir %}-{% else %}{{ self::format_size(*item.size) }}{% endif %}</td>
+        <td class="timestamp">{{ self::format_mtime(*item.mtime_ms) }}</td>
+        <td>{% if item.is_dir %}<a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ self::join_rel_path(listing.current_dir.as_str(), item.name.as_str())|urlencode_strict }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

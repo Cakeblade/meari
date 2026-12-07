@@ -22,6 +22,7 @@ use super::extract::{ApiJson, ApiPath, ApiQuery, query_dir, query_limit};
 
 const LIST_STORAGE_ERROR: &str = "The remote storage could not be read.";
 const RESTORE_STORAGE_ERROR: &str = "A remote storage error occurred. The trash may have changed. Read the trash list again to check.";
+pub(super) const MAX_RESTORE_ITEMS: usize = 1_000;
 
 #[derive(Deserialize)]
 pub(super) struct ListParams {
@@ -35,9 +36,17 @@ pub(super) async fn list(
     ApiPath(vault_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListParams>,
 ) -> Result<Json<TrashListResponse>, ApiFailure> {
+    load_trash(&state, vault_id, params).await.map(Json)
+}
+
+pub(super) async fn load_trash(
+    state: &WebState,
+    vault_id: String,
+    params: ListParams,
+) -> Result<TrashListResponse, ApiFailure> {
     let dir = query_dir(&params.dir)?;
     let limit = query_limit(params.limit.as_deref(), 200, 1_000)?;
-    let _permit = acquire_trash(&state).await?;
+    let _permit = acquire_trash(state).await?;
     let daemon = &state.context.daemon;
     let listing = daemon
         .engine
@@ -45,14 +54,14 @@ pub(super) async fn list(
         .await
         .map_err(|error| trash_error(&error, LIST_STORAGE_ERROR))?;
     let selected = rules::select(&listing.entries, &dir, limit);
-    Ok(Json(TrashListResponse {
+    Ok(TrashListResponse {
         vault_id,
         dir,
         total_count: selected.total_count,
         total_bytes: selected.total_bytes(),
         matched_count: selected.matched_count,
         items: selected.items.into_iter().map(trash_item).collect(),
-    }))
+    })
 }
 
 fn trash_item(entry: &TrashEntry) -> TrashItemDto {
@@ -70,7 +79,17 @@ pub(super) async fn restore(
     ApiPath(vault_id): ApiPath<String>,
     ApiJson(request): ApiJson<RestoreTrashRequest>,
 ) -> Result<Json<RestoreTrashResponse>, ApiFailure> {
-    if !(1..=1_000).contains(&request.items.len()) {
+    restore_items(state, vault_id, request.items)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn restore_items(
+    state: Arc<WebState>,
+    vault_id: String,
+    items: Vec<TrashItemRef>,
+) -> Result<RestoreTrashResponse, ApiFailure> {
+    if !(1..=MAX_RESTORE_ITEMS).contains(&items.len()) {
         return Err(ApiFailure::new(
             ApiErrorCode::BadRequest,
             "A restore request must contain 1 to 1,000 items.",
@@ -78,16 +97,15 @@ pub(super) async fn restore(
     }
     let tasks = state.context.tasks.clone();
     tasks
-        .spawn(restore_batch(state, vault_id, request))
+        .spawn(restore_batch(state, vault_id, items))
         .await
         .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The trash restore task failed."))?
-        .map(Json)
 }
 
 async fn restore_batch(
     state: Arc<WebState>,
     vault_id: String,
-    request: RestoreTrashRequest,
+    items: Vec<TrashItemRef>,
 ) -> Result<RestoreTrashResponse, ApiFailure> {
     let context = &state.context;
     let _permit = tokio::select! {
@@ -97,7 +115,7 @@ async fn restore_batch(
         }
         permit = acquire_trash(&state) => permit,
     }?;
-    let targets: Vec<TrashRef> = request.items.into_iter().map(trash_ref).collect();
+    let targets: Vec<TrashRef> = items.into_iter().map(trash_ref).collect();
     let daemon = &context.daemon;
     let options = RestoreOptions {
         device_name: daemon.device_name.clone(),

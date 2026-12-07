@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+  font-family: ui-monospace, Consolas, "Liberation Mono", monospace;
+  line-height: 1.5;
+}
+
+body {
+  margin: 1rem auto;
+  max-width: 100rem;
+  padding-inline: 1rem;
+}
+
+.dashboard-header,
+.dashboard-header nav,
+.connect-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+}
+
+.dashboard-header {
+  justify-content: space-between;
+  border-bottom: 1px solid GrayText;
+  padding-block-end: 0.5rem;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  padding: 0.25rem 0.6rem;
+  border-bottom: 1px solid GrayText;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+thead th {
+  border-bottom-width: 2px;
+}
+
+.timestamp {
+  white-space: nowrap;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+  white-space: nowrap;
+}

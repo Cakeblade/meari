@@ -1,18 +1,150 @@
-//! Browser login, logout, and the embedded dashboard assets.
+//! Dashboard pages, session entry points, and embedded assets.
 
 use std::sync::Arc;
 
+use askama::Template;
 use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
-use axum::response::{Html, IntoResponse as _, Response};
-use meari_core::api::ApiErrorCode;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use meari_core::api::{
+    ApiErrorCode, ConnectVaultRequest, InboxAction, ResolveIssueRequest, VaultStatusDto,
+};
+use meari_core::index::{InboxIssue, VaultState};
 use serde::Deserialize;
 
-use super::WebState;
-use super::errors;
+use crate::rules;
+use crate::timestamp::format_utc_minute;
+
+use super::errors::{self, ApiFailure};
+use super::extract::{ScreenForm, ScreenPath, decode_percent};
 use super::sessions::{SessionId, session_cookie};
+use super::{WebState, inbox, vaults};
 
 const HTMX: &[u8] = include_bytes!("../../assets/htmx.min.js");
+const STYLESHEET: &[u8] = include_bytes!("../../assets/meari.css");
+
+#[derive(Template)]
+#[template(path = "home.html")]
+struct HomePage {
+    vaults: Vec<VaultStatusRow>,
+    issues: Vec<IssueRow>,
+}
+
+#[derive(Template)]
+#[template(path = "inbox.html")]
+struct InboxPage {
+    issues: Vec<IssueRow>,
+}
+
+#[derive(Template)]
+#[template(path = "issue_row.html")]
+struct IssueRowFragment {
+    issue: IssueRow,
+}
+
+#[derive(Template)]
+#[template(path = "vaults.html")]
+struct VaultsPage {
+    vaults: Vec<VaultStatusDto>,
+}
+
+#[derive(Template)]
+#[template(path = "vault_row.html")]
+struct VaultRowFragment {
+    vault: VaultStatusDto,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ConnectVaultForm {
+    vault_id: String,
+    local_path: String,
+}
+
+#[derive(Template)]
+#[template(path = "login_notice.html")]
+struct LoginNotice {
+    expired: bool,
+}
+
+pub(super) async fn home(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let page = vaults::load_status(state)
+        .await
+        .map(|(status, issues)| HomePage {
+            vaults: status
+                .vaults
+                .into_iter()
+                .map(VaultStatusRow::from)
+                .collect(),
+            issues: issues
+                .into_iter()
+                .filter(|issue| issue.resolution.is_none())
+                .map(IssueRow::from)
+                .collect(),
+        });
+    render_page(page, &headers)
+}
+
+pub(super) async fn inbox(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let page = inbox::load_issues(state, true)
+        .await
+        .map(|issues| InboxPage {
+            issues: issues.into_iter().map(IssueRow::from).collect(),
+        });
+    render_page(page, &headers)
+}
+
+pub(super) async fn resolve_issue(
+    State(state): State<Arc<WebState>>,
+    ScreenPath(issue_id): ScreenPath<i64>,
+    ScreenForm(request): ScreenForm<ResolveIssueRequest>,
+) -> Response {
+    let fragment = resolve_issue_row(state, issue_id, request.action).await;
+    errors::render_fragment(StatusCode::OK, fragment)
+}
+
+async fn resolve_issue_row(
+    state: Arc<WebState>,
+    issue_id: i64,
+    action: InboxAction,
+) -> Result<IssueRowFragment, ApiFailure> {
+    inbox::resolve_issue(Arc::clone(&state), issue_id, action).await?;
+    let issue = inbox::load_issue(state, issue_id).await?;
+    Ok(IssueRowFragment {
+        issue: IssueRow::from(issue),
+    })
+}
+
+pub(super) async fn vaults(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let page = vaults::load_vaults(state)
+        .await
+        .map(|vaults| VaultsPage { vaults });
+    render_page(page, &headers)
+}
+
+pub(super) async fn connect_vault(
+    State(state): State<Arc<WebState>>,
+    ScreenForm(form): ScreenForm<ConnectVaultForm>,
+) -> Response {
+    let request = ConnectVaultRequest {
+        vault_id: form.vault_id,
+        local_path: form.local_path,
+        use_default_filter: true,
+    };
+    let fragment = vaults::connect_vault(state, request)
+        .await
+        .map(|vault| VaultRowFragment { vault });
+    errors::render_fragment(StatusCode::CREATED, fragment)
+}
+
+pub(super) fn render_page(
+    page: Result<impl Template, ApiFailure>,
+    headers: &HeaderMap,
+) -> Response {
+    match page.and_then(|page| errors::render(&page)) {
+        Ok(html) => html.into_response(),
+        Err(error) => error.into_html(headers),
+    }
+}
 
 #[derive(Deserialize)]
 struct LoginQuery {
@@ -23,9 +155,10 @@ pub(super) async fn login(
     State(state): State<Arc<WebState>>,
     method: Method,
     uri: Uri,
+    headers: HeaderMap,
 ) -> Response {
     if method != Method::GET {
-        return errors::method_not_allowed(uri).await;
+        return errors::method_not_allowed(uri, headers).await;
     }
     let Some(code) = login_code(&uri) else {
         return expired_login();
@@ -44,7 +177,7 @@ pub(super) async fn login(
         )
             .into_response(),
         Ok(None) => expired_login(),
-        Err(error) => errors::for_path(uri.path(), error),
+        Err(error) => errors::for_path(uri.path(), &headers, error),
     }
 }
 
@@ -52,6 +185,7 @@ pub(super) async fn logout(
     State(state): State<Arc<WebState>>,
     Extension(session): Extension<SessionId>,
     uri: Uri,
+    headers: HeaderMap,
 ) -> Response {
     match end_session(&state, &session) {
         Ok(cookie) => (
@@ -60,57 +194,132 @@ pub(super) async fn logout(
             [("hx-redirect", "/")],
         )
             .into_response(),
-        Err(error) => errors::for_path(uri.path(), error),
+        Err(error) => errors::for_path(uri.path(), &headers, error),
     }
 }
 
-pub(super) async fn home() -> Html<&'static str> {
-    Html(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Meari</title><h1>Meari dashboard</h1></html>",
-    )
-}
-
-pub(super) async fn htmx() -> impl axum::response::IntoResponse {
+pub(super) async fn htmx() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         HTMX,
     )
 }
 
-fn login_code(uri: &Uri) -> Option<String> {
-    let query = uri.query()?;
-    // The form decoder accepts malformed percent escapes and replaces invalid UTF-8.
-    if query.contains('%') {
-        validate_query_encoding(query)?;
-    }
-    let Query(LoginQuery { code }) = Query::try_from_uri(uri).ok()?;
-    (!code.is_empty()).then_some(code)
+pub(super) async fn stylesheet() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLESHEET,
+    )
 }
 
-fn validate_query_encoding(query: &str) -> Option<()> {
-    let mut parts = query.split('%');
-    let mut decoded = parts.next()?.as_bytes().to_vec();
-    for part in parts {
-        let digits = part.get(..2)?;
-        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        decoded.push(u8::from_str_radix(digits, 16).ok()?);
-        decoded.extend_from_slice(part.get(2..)?.as_bytes());
-    }
-    std::str::from_utf8(&decoded).ok()?;
-    Some(())
+pub(super) fn login_notice() -> Response {
+    render_login_notice(StatusCode::UNAUTHORIZED, false)
 }
 
 fn expired_login() -> Response {
-    errors::html(
-        ApiErrorCode::Forbidden,
-        "This login link has expired. Run <code>meari dashboard</code> again.",
-    )
+    render_login_notice(StatusCode::FORBIDDEN, true)
+}
+
+fn render_login_notice(status: StatusCode, expired: bool) -> Response {
+    match errors::render(&LoginNotice { expired }) {
+        Ok(html) => (status, html).into_response(),
+        Err(error) => error.into_html(&HeaderMap::new()),
+    }
+}
+
+fn login_code(uri: &Uri) -> Option<String> {
+    decode_percent(uri.query()?)?;
+    let Query(LoginQuery { code }) = Query::try_from_uri(uri).ok()?;
+    (!code.is_empty()).then_some(code)
 }
 
 fn end_session(state: &WebState, session: &SessionId) -> Result<HeaderValue, ApiErrorCode> {
     let cookie = session_cookie(&state.cookie_name, None)?;
     state.sessions()?.logout(session);
     Ok(cookie)
+}
+
+struct VaultStatusRow {
+    vault_id: String,
+    state: &'static str,
+    last_synced: String,
+    last_error: String,
+    watch_error: String,
+}
+
+impl From<VaultStatusDto> for VaultStatusRow {
+    fn from(vault: VaultStatusDto) -> Self {
+        Self {
+            vault_id: vault.vault_id,
+            state: match vault.state {
+                VaultState::Hold => "hold",
+                VaultState::Syncing => "syncing",
+                VaultState::Synced => "synced",
+            },
+            last_synced: vault
+                .last_synced_at_ms
+                .map_or_else(|| "never".to_owned(), format_utc_minute),
+            last_error: display_text(vault.last_error.unwrap_or_default()),
+            watch_error: display_text(vault.watch_error.unwrap_or_default()),
+        }
+    }
+}
+
+struct IssueRow {
+    id: i64,
+    vault_id: String,
+    kind: &'static str,
+    target_path: String,
+    detail_msg: String,
+    created_at: String,
+    status: &'static str,
+    actions: Vec<IssueForm>,
+}
+
+impl From<InboxIssue> for IssueRow {
+    fn from(issue: InboxIssue) -> Self {
+        let actions = rules::available_actions(&issue)
+            .into_iter()
+            .filter_map(IssueForm::for_action)
+            .collect();
+        let status = match issue.resolution {
+            Some(resolution) => rules::resolution_name(resolution),
+            None if issue.approval_requested => "Approval requested",
+            None => "Open",
+        };
+        Self {
+            id: issue.issue_id,
+            vault_id: issue.vault_id,
+            kind: rules::kind_name(issue.kind),
+            target_path: display_text(issue.target_path),
+            detail_msg: display_text(issue.detail_msg),
+            created_at: format_utc_minute(issue.created_at_ms),
+            status,
+            actions,
+        }
+    }
+}
+
+struct IssueForm {
+    value: &'static str,
+    label: &'static str,
+}
+
+impl IssueForm {
+    fn for_action(action: InboxAction) -> Option<Self> {
+        let (value, label) = match action {
+            InboxAction::ApproveSync => ("approve_sync", "Approve sync"),
+            InboxAction::Acknowledge => ("acknowledge", "Acknowledge"),
+            InboxAction::ExcludePath | InboxAction::ApproveGc => return None,
+        };
+        Some(Self { value, label })
+    }
+}
+
+fn display_text(text: String) -> String {
+    if text.is_empty() {
+        "-".to_owned()
+    } else {
+        text
+    }
 }
