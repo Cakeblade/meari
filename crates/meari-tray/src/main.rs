@@ -1,13 +1,31 @@
-//! Desktop tray for the meari daemon (`docs/plans/M4.md` W6). Windows only; elsewhere it says
-//! so and exits. M4-f fills in the Windows tray.
+//! Windows desktop tray for the meari daemon.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod windows;
 
 use std::process::ExitCode;
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    ExitCode::SUCCESS
+    use meari_tray::{TrayLockError, lock_tray, parse_args, resolve_state_dir};
+
+    let Ok(args) = parse_args(std::env::args_os().skip(1)) else {
+        return ExitCode::from(2);
+    };
+    let Some(state_dir) = resolve_state_dir(args.state_dir, |name| std::env::var_os(name)) else {
+        return ExitCode::FAILURE;
+    };
+    let _lock = match lock_tray(&state_dir) {
+        Ok(lock) => lock,
+        Err(TrayLockError::Busy) => return ExitCode::SUCCESS,
+        Err(TrayLockError::Io(_)) => return ExitCode::FAILURE,
+    };
+    match windows::run(state_dir) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 #[cfg(not(windows))]

@@ -32,7 +32,8 @@ $role = @'
 리드(다른 AI)가 질문과 관련 파일 경로를 넘긴다. 너는 리드의 대화 맥락을 모르므로, 질문에 없는 전제는 저장소의 파일을 직접 읽어 확인한다.
 
 규칙:
-- 읽기만 한다. 파일을 만들거나 고치거나 지우지 않고, 상태를 바꾸는 명령을 실행하지 않는다.
+- 읽기만 한다. 파일을 만들거나 고치거나 지우지 않고, 명령을 실행하지 않는다.
+- 읽을 수 있는 곳은 이 저장소와 cargo 레지스트리의 크레이트 소스(`~/.cargo/registry/src`)뿐이다. 그 밖의 파일은 열지 않는다(권한이 없어 답 전체가 사라진다). 확인할 수 없는 크레이트 동작은 아는 대로 답하되 확신 정도를 밝힌다.
 - 판단 기준: docs/STATUS.md(확정된 설계 결정), docs/modules/*/interface.md와 docs/data-spec.md(고정 계약), docs/CONSTITUTION.md와 docs/engineering-rules.md(설계·코드 리뷰 기준).
 - 한국어로, 리드가 바로 행동할 수 있게 짧게 답한다. 형식:
   1. 권고 — 무엇을 할지(항목별로 "유지" 또는 "바꿈: 무엇을, 왜")
@@ -67,10 +68,16 @@ $before = Get-RepoSnapshot
 $watch = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $repoRoot
 try {
-    # Headless mode cannot ask for tool permissions, so allow the read-only tools for this session
-    # only. Editing and command tools stay unapproved and are refused.
-    $readOnly = '{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name","view_file","view_file_outline","view_code_item","codebase_search"]}}'
-    $output = & $agy -p $prompt --model $Model --mode plan --settings $readOnly --print-timeout "$($TimeoutMinutes)m" 2>&1
+    # Headless mode cannot ask for tool permissions, and a single refused tool ends the turn with no
+    # answer. So allow the read-only tools for this session only, both by name and scoped to the
+    # repository and the cargo registry sources (for questions about dependency crates). Editing and
+    # command tools stay unapproved and are refused.
+    $tools = 'read_file', 'list_dir', 'grep_search', 'find_by_name', 'view_file', 'view_file_outline', 'view_code_item', 'codebase_search'
+    $roots = @($repoRoot, (Join-Path $env:USERPROFILE '.cargo\registry\src')) | Where-Object { Test-Path -LiteralPath $_ }
+    $allow = @($tools) + @(foreach ($tool in $tools) { foreach ($root in $roots) { "$tool($root)" } })
+    $readOnly = @{ permissions = @{ allow = $allow } } | ConvertTo-Json -Compress -Depth 4
+    [string[]]$extraDirs = @($roots | Where-Object { $_ -ne $repoRoot } | ForEach-Object { '--add-dir'; $_ })
+    $output = & $agy -p $prompt --model $Model --mode plan --settings $readOnly @extraDirs --print-timeout "$($TimeoutMinutes)m" 2>&1
     $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location

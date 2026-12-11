@@ -2001,11 +2001,13 @@ name = "meari-tray"
 version = "0.1.0"
 dependencies = [
  "meari-core",
+ "meari-engine",
  "notify-rust",
  "open",
  "reqwest",
  "serde_json",
  "tao",
+ "tempfile",
  "tray-icon",
 ]
 
