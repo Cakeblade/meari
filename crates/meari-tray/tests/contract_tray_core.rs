@@ -75,20 +75,48 @@ fn os(values: &[&str]) -> Vec<OsString> {
 // ---------------------------------------------------------------------------------------------
 // Arguments and the state folder (same rules as the CLI, crates/meari/src/state.rs)
 
+/// Arguments, then the expected state folder and `start_daemon`.
+type ArgsCase = (&'static [&'static str], Option<PathBuf>, bool);
+
 #[test]
-fn arguments_take_only_the_state_folder() {
-    let none = parse_args(os(&[])).map(|args| args.state_dir);
-    assert_eq!(none.ok(), Some(None));
-    let spaced = parse_args(os(&["--state-dir", "D:\\meari"])).map(|args| args.state_dir);
-    assert_eq!(spaced.ok(), Some(Some(PathBuf::from("D:\\meari"))));
-    let joined = parse_args(os(&["--state-dir=D:\\meari"])).map(|args| args.state_dir);
-    assert_eq!(joined.ok(), Some(Some(PathBuf::from("D:\\meari"))));
+fn arguments_take_the_state_folder_and_start_daemon() {
+    let folder = Some(PathBuf::from("D:\\meari"));
+    // M4-g f-03: `--start-daemon` is a bare flag, so a logon task can start the daemon with the
+    // tray; without it the tray leaves the daemon alone.
+    let cases: [ArgsCase; 8] = [
+        (&[], None, false),
+        (&["--state-dir", "D:\\meari"], folder.clone(), false),
+        (&["--state-dir=D:\\meari"], folder.clone(), false),
+        (&["--start-daemon"], None, true),
+        (
+            &["--state-dir", "D:\\meari", "--start-daemon"],
+            folder.clone(),
+            true,
+        ),
+        (
+            &["--start-daemon", "--state-dir", "D:\\meari"],
+            folder.clone(),
+            true,
+        ),
+        (&["--start-daemon", "--state-dir=D:\\meari"], folder, true),
+        (&["--start-daemon", "--start-daemon"], None, true),
+    ];
+    for (input, state_dir, start_daemon) in cases {
+        let parsed = parse_args(os(input)).map(|args| (args.state_dir, args.start_daemon));
+        assert_eq!(parsed.ok(), Some((state_dir, start_daemon)), "{input:?}");
+    }
 
     for bad in [
         &["--state-dir"][..],
         &["--bogus"][..],
         &["daemon"][..],
         &["--state-dir="][..],
+        // The folder value is missing, not "--start-daemon".
+        &["--state-dir", "--start-daemon"][..],
+        &["--start-daemon=1"][..],
+        &["--start-daemon="][..],
+        &["start-daemon"][..],
+        &["--start"][..],
     ] {
         assert!(parse_args(os(bad)).is_err(), "{bad:?} is refused");
     }

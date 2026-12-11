@@ -43,8 +43,10 @@ notify = { version = "9.0", default-features = false }
 notify-rust = "4"
 # S3-compatible client for R2 (M2, U1). The default `fs` feature is not needed.
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
-# Opens the dashboard in the default browser (M4).
-open = "5"
+# Opens the dashboard in the default browser (M4). On Windows, ShellExecute opens it directly:
+# the default launcher runs `powershell.exe` from PATH and falls back to `explorer.exe`, which
+# opened File Explorer instead of the browser on a PC without PowerShell on PATH (M4-g).
+open = { version = "5", features = ["shellexecute-on-windows"] }
 postcard = { version = "1", features = ["alloc"] }
 # Plain-HTTP client for 127.0.0.1 only (M4): `meari dashboard` and the tray. No TLS of its own.
 reqwest = { version = "0.13", default-features = false }

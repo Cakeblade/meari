@@ -24,7 +24,7 @@ enum TrayEvent {
     ActionFinished(Action, Result<(), String>),
 }
 
-pub(super) fn run(state_dir: PathBuf) -> Result<(), String> {
+pub(super) fn run(state_dir: PathBuf, start_daemon: bool) -> Result<(), String> {
     let client = DaemonClient::new()?;
     let mut event_loop = EventLoopBuilder::<TrayEvent>::with_user_event().build();
     event_loop.set_device_event_filter(DeviceEventFilter::Always);
@@ -36,6 +36,9 @@ pub(super) fn run(state_dir: PathBuf) -> Result<(), String> {
     let poll = workers
         .start_polling()
         .map_err(|error| format!("could not start daemon status polling: {error}"))?;
+    if start_daemon {
+        tray.request_action(Action::Start, &workers, &poll);
+    }
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;

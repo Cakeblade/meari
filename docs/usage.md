@@ -1,4 +1,4 @@
-# Meari 사용 안내 (M4 웹 대시보드 기준)
+# Meari 사용 안내 (M4 기준: 웹 대시보드와 Windows 트레이)
 
 `meari` 명령줄 하나로 볼트를 등록하고, 한 번 동기화하거나, 데몬으로 계속 동기화한다. 데몬이 돌 때는 브라우저 대시보드로 이슈를 결재하고, 볼트를 둘러보고, 원격 휴지통에서 되살린다. 이 문서는 사용자용이다. 설계 규칙은 [modules/daemon/interface.md](./modules/daemon/interface.md)에 있다.
 
@@ -30,6 +30,7 @@
 | `meari trash list <id> [--dir <폴더>] [--limit <개수>]` | 원격 휴지통(최근에 지운 것부터, 기본 200개, 최대 1,000개) |
 | `meari trash restore <id> <경로>... [--deleted-at <ms>]` | 휴지통에서 되살린다(§4) |
 | `meari inspect-manifest <파일>` · `--vault <id>` | 장부 정보 |
+| `meari-tray [--state-dir <폴더>] [--start-daemon]` | Windows 트레이: 데몬 띄우기·끄기, 상태 아이콘과 알림, 대시보드 열기(§6) |
 
 **종료 코드:** 0 성공, 1 오류, 2 잘못된 인자, 3 결재 필요(`sync`).
 
@@ -136,18 +137,44 @@ loginctl enable-linger "$USER"     # 로그인하지 않아도 돌게 하려면
 - **설정이 없을 때:** 동작은 같지만, 큰 볼트의 라운드 뒤에도 메모리를 쥐고 있다(§3).
 - **Windows:** 할당기가 스스로 돌려주므로 따로 할 것이 없다.
 
-### Windows (작업 스케줄러)
-비밀값은 사용자 환경 변수로 둔다. 로그온할 때 데몬을 띄우는 작업을 만든다.
+### Windows (트레이와 작업 스케줄러)
+`meari-tray`는 알림 영역의 아이콘이다. 데몬을 콘솔 창 없이 띄우고 끄며, 상태와 새 이슈를 보이고, 대시보드를 연다.
+- **설치:** `cargo install --path crates/meari-tray`로 `meari.exe`와 같은 폴더(`%USERPROFILE%\.cargo\bin`)에 둔다. 트레이는 자기 옆의 `meari.exe`를, 없으면 PATH의 `meari`를 띄운다.
+- **인자:** `--state-dir <폴더>`(CLI와 같은 규칙), `--start-daemon`(뜰 때 데몬이 꺼져 있으면 띄운다). 트레이는 상태 폴더마다 하나만 뜬다. 두 번째는 조용히 끝난다.
+
+**로그온 때 띄우기.** 비밀값은 사용자 환경 변수로 둔다. 로그온할 때 트레이를 `--start-daemon`으로 띄우는 작업을 만든다. 트레이가 데몬을 콘솔 창 없이 띄운다.
+```powershell
+$tray     = "$env:USERPROFILE\.cargo\bin\meari-tray.exe"
+$me       = "$env:USERDOMAIN\$env:USERNAME"
+$action   = New-ScheduledTaskAction -Execute $tray -Argument "--start-daemon"
+$logon    = New-ScheduledTaskTrigger -AtLogOn -User $me
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$user     = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName "Meari tray" -Action $action -Trigger $logon -Settings $settings -Principal $user
+```
+- **설정을 꼭 준다.** 설정이 없으면 작업 스케줄러가 작업을 72시간 뒤에 끝내고, 배터리로는 시작하지 않으며, 배터리로 바뀌면 멈춘다.
+- **옛 데몬 작업이 있으면 먼저 지운다:** `Unregister-ScheduledTask -TaskName "Meari daemon"`. 둘이 함께 뜨면 늦은 쪽 데몬이 잠금 때문에 끝나고, 트레이가 시작 실패 알림을 띄운다(먼저 뜬 데몬은 그대로 돈다).
+- 데몬 로그는 상태 폴더의 `daemon.log`다.
+
+**트레이 쓰기.**
+- **아이콘:** 초록 정상, 파랑 전송 중, 주황 확인할 이슈나 보류가 있음, 회색 데몬 꺼짐. 툴팁에 상태(`Meari: idle`, `Meari: syncing ↑1 ↓0`, `Meari: 2 open issues`)와 오류가 난 볼트를 보인다.
+  - 처음에는 작업 표시줄의 숨겨진 아이콘(`^`) 안에 있을 수 있다. 끌어내 두면 보기 쉽다.
+- **왼쪽 클릭**은 대시보드를 연다. **오른쪽 클릭** 메뉴는 `Open dashboard`, `Start daemon`, `Stop daemon`, `Quit tray`다.
+- **`Quit tray`는 트레이만 끝낸다.** 데몬은 계속 돈다. 데몬을 끄려면 `Stop daemon`을 누른다(안전하게 멈춘다).
+- **알림:** 새 이슈는 조회 한 번에 묶어서 알린다(`Meari: 2 new issues`). 트레이가 뜰 때 이미 있던 이슈는 알리지 않는다. 데몬을 띄우지 못하면 `Meari: daemon failed to start` 알림과 툴팁으로 이유를 알린다. 흔한 원인은 사용자 환경 변수에 자격 증명이 없는 것이다.
+  - 지금은 알림의 출처가 "Windows PowerShell"로 보인다(설치 프로그램과 함께 고칠 예정). 설정에서 "Windows PowerShell" 알림을 끄면 Meari 알림도 보이지 않고 툴팁만 남는다.
+- **작업 스케줄러에서 작업을 "끝내기"하지 않는다.** 트레이가 띄운 데몬까지 신호 없이 함께 끝날 수 있다. 메뉴로 끈다.
+- **로그오프·시스템 종료:** 트레이가 띄운 데몬은 종료 신호를 받지 못하고 OS가 끝낸다(2026-12-11 확인). 비정상 종료에 대비한 설계라 손상은 없다. 다시 로그온하면 트레이가 새 데몬을 띄워 따라잡고, 받다 만 임시 파일(`.meari-xxxxxx.tmp`)은 다음 라운드가 지운다.
+
+**트레이 없이 데몬만 띄우려면** 같은 설정으로 데몬 작업을 만든다. 콘솔 창이 함께 뜬다.
 ```powershell
 $meari  = "$env:USERPROFILE\.cargo\bin\meari.exe"
 $log    = "$env:LOCALAPPDATA\meari\daemon.log"
 $action = New-ScheduledTaskAction -Execute $meari -Argument "daemon --log-file `"$log`""
-$logon  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-Register-ScheduledTask -TaskName "Meari daemon" -Action $action -Trigger $logon
+Register-ScheduledTask -TaskName "Meari daemon" -Action $action -Trigger $logon -Settings $settings -Principal $user
 ```
-- 콘솔 창이 함께 뜬다. 창을 숨기는 일은 트레이 프로그램(`meari-tray`, 개발 중)이 맡는다.
 - 창에서 Ctrl+C나 Ctrl+Break를 누르면 안전하게 멈춘다.
-- 창 닫기·로그오프·시스템 종료와 작업 "끝내기"는 OS가 기다려 주는 시간이 짧거나 없다. 이때는 비정상 종료에 대비한 설계에 기댄다. 다시 켜면 손상 없이 따라잡는다. 받다 만 임시 파일(`.meari-xxxxxx.tmp`)은 다음 라운드가 지운다.
+- 창 닫기·로그오프·시스템 종료와 작업 "끝내기"는 OS가 기다려 주는 시간이 짧거나 없다. 이때도 위처럼 다시 켜면 손상 없이 따라잡는다.
 
 ## 7. 그 밖의 안내
 - **CLI와 데몬을 같이 쓸 때:** 데몬 라운드가 도는 동안 `meari sync`는 잠금 때문에 거부될 수 있다(1초 동안 다시 시도). 반대로 `meari sync`가 도는 동안 데몬은 5초 뒤 다시 시도한다.

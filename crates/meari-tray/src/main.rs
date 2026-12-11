@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         Err(TrayLockError::Busy) => return ExitCode::SUCCESS,
         Err(TrayLockError::Io(_)) => return ExitCode::FAILURE,
     };
-    match windows::run(state_dir) {
+    match windows::run(state_dir, args.start_daemon) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 const STATE_DIR_FLAG: &str = "--state-dir";
 const STATE_DIR_PREFIX: &str = "--state-dir=";
+const START_DAEMON_FLAG: &str = "--start-daemon";
 
 #[derive(Debug)]
 pub struct Args {
     pub state_dir: Option<PathBuf>,
+    pub start_daemon: bool,
 }
 
 #[derive(Debug)]
@@ -37,7 +39,12 @@ where
 {
     let mut args = args.into_iter().map(Into::into);
     let mut state_dir = None;
+    let mut start_daemon = false;
     while let Some(arg) = args.next() {
+        if arg == START_DAEMON_FLAG {
+            start_daemon = true;
+            continue;
+        }
         let value = if arg == STATE_DIR_FLAG {
             args.next()
                 .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
@@ -55,7 +62,10 @@ where
         }
         state_dir = Some(PathBuf::from(value));
     }
-    Ok(Args { state_dir })
+    Ok(Args {
+        state_dir,
+        start_daemon,
+    })
 }
 
 #[cfg(unix)]
