@@ -118,7 +118,11 @@ impl<'a> VaultLoop<'a> {
             self.watcher.mark_for_restart();
         }
         let outcome = round_outcome(&result);
-        let record = round_record(&result, wall_time_ms());
+        let record = round_record(
+            &result,
+            wall_time_ms(),
+            Some(&self.context.config.trash_limits),
+        );
         self.log_round(result);
         self.finish_round(outcome, record, Some(lock)).await;
     }

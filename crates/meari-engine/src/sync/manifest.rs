@@ -4,14 +4,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use meari_core::model::{EntryRecord, NodeSnapshot, VaultManifest};
 use meari_core::policy::SyncPlan;
-use meari_core::storage::{CodecError, ETag, MAX_MANIFEST_BYTES, StorageError, WriteCondition};
+use meari_core::storage::{
+    CodecError, ETag, MAX_MANIFEST_BYTES, ManifestCodec, StorageError, WriteCondition,
+};
 use tokio::io::AsyncReadExt as _;
 use tokio::task::JoinError;
 
 use crate::round;
 
 use super::plan::{Draft, PlannedRound, RoundInput, snapshot_key};
-use super::{EngineError, SyncEngine, SyncOptions, SyncReport};
+use super::{EngineError, SyncEngine, SyncOptions, SyncReport, TrashUsage};
 
 const MAX_COMMIT_ATTEMPTS: u32 = 3;
 
@@ -20,6 +22,7 @@ pub(super) enum PreparedRound {
     Ready {
         planned: PlannedRound,
         etag: Option<ETag>,
+        trash: TrashUsage,
     },
 }
 
@@ -91,6 +94,7 @@ impl SyncEngine {
                 return Ok(PreparedRound::Ready {
                     planned,
                     etag: remote.etag,
+                    trash: TrashUsage::measure(&remote.manifest.trash),
                 });
             }
             if attempt_count == MAX_COMMIT_ATTEMPTS {
@@ -126,6 +130,7 @@ impl SyncEngine {
                     return Ok(PreparedRound::Ready {
                         planned,
                         etag: Some(etag),
+                        trash: TrashUsage::measure(&manifest.trash),
                     });
                 }
                 Err(error @ StorageError::Unauthorized(_)) => {
@@ -152,6 +157,7 @@ impl SyncEngine {
                 return Ok(PreparedRound::Ready {
                     planned,
                     etag: latest.etag,
+                    trash: TrashUsage::measure(&latest.manifest.trash),
                 });
             }
             control.check_cancelled(vault_id, "rechecking manifest commit")?;
@@ -199,17 +205,24 @@ impl SyncEngine {
         &self,
         manifest: VaultManifest,
     ) -> Result<(VaultManifest, Vec<u8>, u64), ManifestError> {
-        let codec = Arc::clone(&self.codec);
-        let (manifest, raw) = tokio::task::spawn_blocking(move || {
-            let raw = codec.encode(&manifest)?;
-            Ok::<_, CodecError>((manifest, raw))
-        })
-        .await
-        .map_err(ManifestError::Join)?
-        .map_err(ManifestError::Codec)?;
-        let size = manifest_size(&raw)?;
-        Ok((manifest, raw, size))
+        encode_manifest(&self.codec, manifest).await
     }
+}
+
+pub(crate) async fn encode_manifest(
+    codec: &Arc<dyn ManifestCodec>,
+    manifest: VaultManifest,
+) -> Result<(VaultManifest, Vec<u8>, u64), ManifestError> {
+    let codec = Arc::clone(codec);
+    let (manifest, raw) = tokio::task::spawn_blocking(move || {
+        let raw = codec.encode(&manifest)?;
+        Ok::<_, CodecError>((manifest, raw))
+    })
+    .await
+    .map_err(ManifestError::Join)?
+    .map_err(ManifestError::Codec)?;
+    let size = manifest_size(&raw)?;
+    Ok((manifest, raw, size))
 }
 
 pub(super) fn into_base_snapshots(records: Vec<EntryRecord>) -> Vec<NodeSnapshot> {

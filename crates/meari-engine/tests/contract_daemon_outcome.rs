@@ -13,7 +13,7 @@ use meari_engine::daemon::outcome::{
     round_outcome, round_record,
 };
 use meari_engine::round::{ApprovalReason, RoundError, SkipReason, SkippedEntry};
-use meari_engine::sync::{EngineError, SyncOutcome, SyncReport};
+use meari_engine::sync::{EngineError, SyncOutcome, SyncReport, TrashUsage};
 
 fn key(parent: &str, name: &str) -> EntryKey {
     EntryKey::new(parent, name)
@@ -36,6 +36,7 @@ fn report(outcome: SyncOutcome, skipped: Vec<SkippedEntry>) -> SyncReport {
         unrepresentable: Vec::new(),
         conflict_copies: Vec::new(),
         final_etag: Some(etag()),
+        trash: TrashUsage::default(),
     }
 }
 
@@ -219,7 +220,7 @@ fn round_results_become_index_records() {
     let mut done = report(SyncOutcome::Completed, Vec::new());
     done.conflict_copies = vec![key("", "b (pc-b).txt"), key("docs", "a (pc-b).txt")];
     assert_eq!(
-        round_record(&Ok(done), 7),
+        round_record(&Ok(done), 7, None),
         Some(RoundRecord::Completed {
             at_ms: 7,
             conflict_copies: vec![
@@ -247,7 +248,7 @@ fn round_results_become_index_records() {
         Vec::new(),
     );
     assert_eq!(
-        round_record(&Ok(held), 8),
+        round_record(&Ok(held), 8, None),
         Some(RoundRecord::NeedsApproval {
             at_ms: 8,
             token: "0123456789ab".to_owned(),
@@ -266,17 +267,17 @@ fn round_results_become_index_records() {
     );
     assert!(
         matches!(
-            round_record(&Ok(emptied), 9),
+            round_record(&Ok(emptied), 9, None),
             Some(RoundRecord::NeedsApproval { target_path, .. }) if target_path.is_empty()
         ),
         "without a hold reason the target is the vault root"
     );
 
-    assert_eq!(round_record(&Err(EngineError::Cancelled), 10), None);
+    assert_eq!(round_record(&Err(EngineError::Cancelled), 10, None), None);
     let error = EngineError::RootMissing(r"D:\Vault".to_owned());
     let message = error.to_string();
     assert_eq!(
-        round_record(&Err(error), 11),
+        round_record(&Err(error), 11, None),
         Some(RoundRecord::Failed { message })
     );
 }

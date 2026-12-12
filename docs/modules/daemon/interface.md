@@ -353,6 +353,13 @@ pub struct SyncReport {
     pub unrepresentable: Vec<String>,     // 키로 나타낼 수 없는(UTF-8이 아닌) 로컬 이름, 손실 변환한 상대 경로
     pub conflict_copies: Vec<EntryKey>,   // M3: 이번 라운드에 이 기기가 실제로 만든 충돌 사본(이름 바꾸기 성공), 키 순
     pub final_etag: Option<ETag>,
+    pub trash: TrashUsage,                // M5: 라운드가 마지막으로 원격과 맞춘 장부의 휴지통 (9번)
+}
+
+/// 장부 휴지통의 크기 (M5)
+pub struct TrashUsage {
+    pub entries: u64,                     // 휴지통 항목 수
+    pub bytes: u64,                       // 항목 크기의 합 (넘치면 u64::MAX에서 멈춤)
 }
 
 /// 라운드 하나의 실행 제어 (M3). `sync_once`는 기본값으로 `sync_once_with`를 부른다
@@ -466,6 +473,10 @@ impl SyncEngine {
    * `NeedsApproval` 보고에도 제외 집합의 보고와 `FileTooLarge`를 담는다.
    * 스캔이 키로 나타낼 수 없어 건너뛴 이름은 `unrepresentable`에 담는다.
    * `conflict_copies`에는 이름 바꾸기에 성공한 충돌 사본의 키를 담는다(데몬이 이슈로 남긴다).
+   * **`trash` (M5):** 라운드가 마지막으로 원격과 맞춘 장부의 휴지통 항목 수와 크기 합이다.
+     * 커밋했으면 커밋한 장부, 커밋하지 않았으면 읽은 장부, 결과를 몰랐다가 커밋된 것으로 본 경우는 그 장부, `NeedsApproval`은 읽은 장부다. 원격 장부가 없으면 0이다.
+     * 장부를 놓기 직전에 수와 크기만 꺼낸다. 이 값 때문에 장부를 더 오래 붙잡지 않는다(M3-h 메모리).
+     * 데몬은 이것으로 휴지통 한도를 판정한다(§6 `round_record`).
 
 ---
 
@@ -525,7 +536,10 @@ pub enum RoundOutcome {
     LockBusy,                             // 볼트 잠금을 얻지 못해 라운드를 돌지 않음 (엔진 밖)
 }
 pub fn round_outcome(result: &Result<SyncReport, EngineError>) -> RoundOutcome;
-pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Option<RoundRecord>;
+pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64,
+                    trash_limits: Option<&TrashLimits>) -> Option<RoundRecord>;   // M5: 세 번째 인자
+/// M5: 휴지통 한도. Default = 1,000개, 1 GiB
+pub struct TrashLimits { pub max_entries: u64, pub max_bytes: u64 }
 pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
 ```
 * **`round_outcome`:**
@@ -534,6 +548,11 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
   * 오류는 `Failed(classify(error))`다.
 * **`round_record`**(데몬과 CLI `sync`가 같이 씀):
   * `Completed`는 `RoundRecord::Completed`다. 충돌 사본마다 경로와 고정 설명을 담는다.
+  * **휴지통 (M5):** `trash_limits`가 `Some(limits)`이면 `Completed`의 `trash`는 `Some(TrashCheck)`다.
+    * `over_limit`은 `trash.entries > max_entries || trash.bytes > max_bytes`다. 한도와 같으면 넘지 않는다.
+    * `detail`은 `trash holds N entries, B bytes; the limit is M entries or L bytes`다(N·B는 보고의 값, M·L은 한도).
+    * `None`이면 `trash: None`이다. **CLI `meari sync`는 `None`을 넘긴다.** 한도는 데몬 인자라서, CLI와 데몬이 서로 다른 한도로 판정하면 이슈가 열렸다 닫혔다 한다. 데몬의 볼트 루프만 `Some(&config.trash_limits)`를 넘긴다.
+    * `NeedsApproval`·`Failed`·`None`(취소)은 한도와 상관없이 같다.
   * `NeedsApproval`은 `RoundRecord::NeedsApproval`이다. 대상은 첫 `Hold` 사유의 `summary_path`이고, 없으면 `""`(볼트 루트)다. 설명은 사유마다 `describe_approval_reason`을 `"; "`로 잇는다.
   * `Cancelled` 오류는 `None`이다(기록하지 않음).
   * 그 밖의 오류는 `Failed { message: 오류의 Display }`다.
@@ -575,6 +594,7 @@ pub struct RuntimeConfig {              // Default = 기본값 표
     pub lock_wait: Duration,            // 배타 잠금을 얻을 때 다시 시도하는 시간
     pub shutdown_grace: Duration,
     pub resume_gap: Duration,           // 절전 재개로 볼 벽시계·단조 시계 차이
+    pub trash_limits: TrashLimits,      // M5: 볼트 루프가 round_record에 넘긴다
 }
 pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가 나눠 쓴다
     pub engine: Arc<SyncEngine>,
@@ -618,7 +638,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * 볼트 잠금을 `lock_wait` 동안 얻는다. 막히면 라운드를 돌지 않고 `LockBusy`다(기록하지 않음). 잠금 파일 I/O 오류는 `RoundRecord::Failed`로 기록하고 `Failed(Transient)`다.
     * `sync_once_with`를 돌린다. `accept_token`·`deferred`는 `RoundRequest`에서, 취소는 `shutdown`, 전송 허가는 `context.transfers`.
     * 라운드 중에는 `next_action`을 부르지 않는다(폴링·우편함 없음, 라운드가 장부를 읽는다). 로컬 변경과 재개 신호만 스케줄러에 넣는다.
-    * 끝나면 `round_record`가 `Some`이면 `record_round`로 기록하고, 기록이 끝난 뒤 `round_finished(그때 시각, round_outcome)`을 부르고 볼트 잠금을 놓는다. 잠금을 기록까지 쥐는 것은, CLI `sync --accept`의 기록이 데몬의 늦은 기록보다 먼저 들어가 풀린 보류가 다시 열리지 않게 하려는 것이다.
+    * 끝나면 `round_record(결과, 시각, Some(&config.trash_limits))`가 `Some`이면 `record_round`로 기록하고, 기록이 끝난 뒤 `round_finished(그때 시각, round_outcome)`을 부르고 볼트 잠금을 놓는다. 잠금을 기록까지 쥐는 것은, CLI `sync --accept`의 기록이 데몬의 늦은 기록보다 먼저 들어가 풀린 보류가 다시 열리지 않게 하려는 것이다.
   * **밀린 기록:** `record_round`가 실패하면 그 기록과 볼트 잠금을 쥔 채 `mailbox_interval`마다 같은 기록을 다시 쓴다(실패마다 error 로그).
     * 그동안에는 `next_action`도 우편함 읽기도 하지 않는다. 로컬 변경과 재개 신호는 계속 받는다.
     * 새 기록으로 바꾸지 않는다.
@@ -698,6 +718,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 절전 재개 판단 | 벽시계 경과가 단조 시계 경과보다 10초 넘게 길 때 | |
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
 | 종료 유예 | 30초(볼트 루프, HTTP 요청, 복원 작업을 같이 기다림) | |
+| 휴지통 한도 (M5) | 1,000개 또는 1 GiB(넘으면 `trash_threshold` 이슈) | `--trash-limit-entries`, `--trash-limit-size` |
 | HTTP 포트 (M4) | 47700, `127.0.0.1`만 | `--http-port` |
 | 로그인 코드 (M4) | 60초 한 번, 최대 16개 | |
 | 화면 세션 (M4) | 유휴 30분, 최대 12시간, 최대 16개 | |
@@ -950,6 +971,9 @@ impl SyncEngine {
    * 새 장부의 `updated_at_ms`는 `max(1번의 원격 시각, 이전 + 1)`이다(로컬 시계가 아니다: 시계가 앞선 기기가 모든 장부를 미래로 밀어 휴지통 만료를 멈추게 하지 않게). `writer_device`는 이 기기다. `entries`는 그대로다. `IfMatch`로만 커밋한다.
    * 412면 그 장부를 다시 읽어 다시 판정한다. 걷어 낼 것이 없으면 커밋하지 않는다. 다시 읽기가 `NotFound`나 일시적 오류면 그 볼트는 정리하지 않고 일시적 사유로 지우기를 막는다. 시도는 3회까지이고, 넘으면 그 볼트는 이번 판에 정리하지 않는다(장부에 남은 항목은 보호되므로 안전하다).
    * 결과를 모르는 오류는 라운드의 커밋 복구(§5 6번)와 같이 다시 읽어 판단한다.
+     * 다시 읽은 장부가 내가 쓴 장부와 같으면 정리된 것으로 본다.
+     * `ETag`가 커밋 조건으로 쓴 것과 같으면(원격이 움직이지 않음) 경합이 아니다. 다시 시도하지 않고 원래 오류로 판을 끝낸다(engineering-rules §5.2). 임대는 완료 없이 놓는다.
+     * 남이 썼으면 412처럼 다시 판정한다.
 5. 2·3번에서 지우기를 막는 사유가 있었으면 여기서 임대를 끝내고 보고한다.
 6. **다시 나열과 다시 읽기:** `list("vaults/")`를 다시 부르고 모든 장부를 다시 읽는다. 그사이 생긴 새 볼트의 장부도 들어간다. 2·3번과 같은 규칙으로, 막는 사유가 생기면 지우지 않는다.
 7. **블롭 나열:** `list("blobs/")`의 키 중 `parse_blob_object_key`로 역파싱되는 것만 `BlobListing`으로 만든다. 나머지는 건드리지 않는다.
@@ -963,6 +987,43 @@ impl SyncEngine {
 * **남는 위험:** 9-2의 `head`와 9-4의 지우기 사이(밀리초)에 다른 기기가 같은 고아를 다시 올리고 곧바로 커밋하면 그 블롭을 잃는다. 조건부 삭제로도 막을 수 없다(storage §2 8번). 업로드 규칙(§5 5번)이 이 창을 이 밀리초로 줄인다.
 * **취소:** 데몬 종료 토큰을 본다. 커밋·지우기 요청은 끊지 않고 끝난 뒤 멈춘다. 멈춘 판은 완료를 쓰지 않는다. 엔진은 취소를 오류가 아니라 "멈춤"으로 보고한다.
 * **오류:** `Unauthorized`·전송 오류(나열·탐침·임대)는 그 판을 끝낸다(다음 판이 다시 한다). 엔진은 라운드 오류(`EngineError`)와 따로 `GcError`로 돌려준다(데몬의 라운드 오류 분류를 바꾸지 않게, 복원의 `RestoreError`와 같다). 오류로 끝나도 이미 지운 블롭은 보호 집합 밖이었으므로 안전하다.
+
+### 휴지통 비우기 (`approve_gc`의 실행, M5-e)
+```rust
+// meari_engine::gc
+/// GC에 필요한 것만 든 조립 단위. 상태 DB 없이 만든다 (meari gc)
+pub struct Collector { pub store: Arc<dyn ObjectStore>, pub codec: Arc<dyn ManifestCodec>,
+                       pub gc_planner: Arc<dyn GcPlanner> }
+impl Collector {
+    pub async fn run_gc(&self, options: &GcOptions, trigger: GcTrigger, mode: GcMode,
+                        control: &GcControl) -> Result<GcReport, GcError>;   // 위 "한 판의 절차"
+    pub async fn empty_trash(&self, device_name: &str, vault_id: &str, control: &GcControl)
+        -> Result<EmptyTrashOutcome, GcError>;
+}
+pub enum EmptyTrashOutcome { Emptied { removed: usize }, Cancelled }
+impl SyncEngine {
+    pub fn collector(&self) -> Collector;                         // 엔진의 저장소·코덱·판정기를 나눠 쓴다
+    pub async fn run_gc(&self, ...) -> Result<GcReport, GcError>; // collector()로 넘긴다
+}
+```
+* **순서:**
+  1. 기기 이름을 검사한다(`InvalidDeviceName`).
+  2. 취소됐으면 `Cancelled`다.
+  3. 탐침으로 원격 시각을 얻는다(위 "원격 시각").
+  4. 장부를 읽는다. `NotFound`면 비울 것이 없으므로 `Emptied { removed: 0 }`이다. 볼트에 아직 장부가 없을 수 있어서, GC의 "나열된 장부"와 달리 막지 않는다. 그 밖의 읽기·해석 오류는 `GcError`다.
+  5. 휴지통이 비었으면 커밋하지 않고 `Emptied { removed: 0 }`이다.
+  6. 커밋 전에 취소됐으면 `Cancelled`다.
+  7. 휴지통만 비운 장부를 읽은 `ETag`로 `IfMatch` 커밋한다. `updated_at_ms = max(원격 시각, 이전 + 1)`, `writer_device = 기기`, `entries`는 그대로다. 성공하면 `Emptied { removed: 그 시도에서 비운 수 }`다.
+* **412와 결과 모름:**
+  * 412면 다시 읽어 다시 비운다. 시도는 3회까지이고, 넘으면 `GcError::Storage(PreconditionFailed)`다.
+  * 결과를 모르는 오류(`NotFound`, 전송 오류, `Other`)면 다시 읽는다.
+    * 내가 쓴 장부와 같으면 커밋된 것으로 보고, 그 시도의 수로 `Emptied`다.
+    * `ETag`가 그대로면 경합이 아니다. 다시 시도하지 않고 원래 오류(`GcError::Storage`)로 끝낸다.
+    * 남이 썼으면 412처럼 다시 비운다.
+  * `Unauthorized`는 바로 오류다.
+* **취소:** 커밋 요청과 결과를 알기 위한 다시 읽기는 취소로 끊지 않는다. 그 사이 취소가 걸려도 커밋됐으면 `Emptied`다.
+* **임대를 잡지 않는다.** 블롭을 지우지 않는 장부 커밋이기 때문이다. 비워서 고아가 된 블롭은 다음 GC가 유예 규칙대로 지운다.
+* **데몬:** GC 루프가 결재 우편함에서 부른다(아래 "일정", M5-e-03).
 
 ### 미리 보기 (`--dry-run`)
 * 원격 시각을 얻으려고 `gc/probe/<기기 이름>`만 쓴다. 임대·정리 커밋·지우기는 하지 않는다.

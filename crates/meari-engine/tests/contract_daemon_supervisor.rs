@@ -125,7 +125,7 @@ async fn approval_requests_from_before_the_start_are_dropped_unrun() -> TestResu
         ..options("pc-a")
     };
     let judged = device.sync_with(&limited).await;
-    let record = round_record(&judged, 1).ok_or("the judgment records nothing")?;
+    let record = round_record(&judged, 1, None).ok_or("the judgment records nothing")?;
     device.index.record_round(VAULT, &record)?;
     let hold = device.index.list_issues(false)?.pop().ok_or("hold issue")?;
     device.index.request_approval(hold.issue_id)?;

@@ -10,7 +10,7 @@ use crate::round::{self, ApprovalReason, ExclusionInput, Exclusions, SkipReason,
 
 use super::manifest::RemoteManifest;
 use super::report::Skipped;
-use super::{RoundControl, SyncEngine, SyncOptions, SyncOutcome, SyncReport};
+use super::{RoundControl, SyncEngine, SyncOptions, SyncOutcome, SyncReport, TrashUsage};
 
 const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 10_000;
 
@@ -118,6 +118,7 @@ impl SyncEngine {
                     unrepresentable: input.scan.unrepresentable.clone(),
                     conflict_copies: Vec::new(),
                     final_etag: remote.etag.clone(),
+                    trash: TrashUsage::measure(&remote.manifest.trash),
                 });
             }
         }

@@ -236,7 +236,7 @@ async fn a_hold_released_by_the_cli_lets_the_daemon_go_on() -> TestResult {
         ..options("pc-a")
     };
     let result = daemon.device.engine.sync_once(VAULT, &accept).await;
-    let record = round_record(&result, 1).ok_or("the CLI round records nothing")?;
+    let record = round_record(&result, 1, None).ok_or("the CLI round records nothing")?;
     daemon.device.index.record_round(VAULT, &record)?;
     drop(cli);
     assert_eq!(daemon.remote_files().await?, names(&["f5.txt"]));

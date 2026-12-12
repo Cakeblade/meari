@@ -19,6 +19,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::outcome::TrashLimits;
 use super::schedule::SchedulerConfig;
 use super::watch::EventSource;
 use crate::lock::{LOCK_WAIT, LockGuard};
@@ -54,7 +55,7 @@ impl Default for PollRequests {
     }
 }
 
-/// Timings of the runtime around the scheduler (interface §6 defaults table).
+/// Runtime settings (interface §6 defaults table).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Timings used by the per-vault scheduler.
@@ -70,6 +71,7 @@ pub struct RuntimeConfig {
     /// Wall-clock time running ahead of monotonic time by more than this means the machine
     /// slept.
     pub resume_gap: Duration,
+    pub trash_limits: TrashLimits,
 }
 
 impl Default for RuntimeConfig {
@@ -81,6 +83,7 @@ impl Default for RuntimeConfig {
             lock_wait: LOCK_WAIT,
             shutdown_grace: Duration::from_secs(30),
             resume_gap: Duration::from_secs(10),
+            trash_limits: TrashLimits::default(),
         }
     }
 }

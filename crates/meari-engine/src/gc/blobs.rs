@@ -47,7 +47,7 @@ impl GcRun<'_> {
     async fn list_blobs(&self) -> Result<(Vec<BlobListing>, BTreeMap<TaggedHash, u64>), RunError> {
         let listed = self
             .control
-            .wait(self.engine.store.list("blobs/"))
+            .wait(self.collector.store.list("blobs/"))
             .await?
             .map_err(GcError::from)?;
         let mut blobs = Vec::new();
@@ -107,7 +107,7 @@ impl GcRun<'_> {
         }
 
         if !checked.keys.is_empty() {
-            self.engine
+            self.collector
                 .store
                 .delete_batch(&checked.keys)
                 .await
@@ -152,7 +152,7 @@ impl GcRun<'_> {
     }
 
     async fn blob_past_grace(&self, key: &str) -> Result<bool, GcError> {
-        let meta = self.engine.store.head(key).await?;
+        let meta = self.collector.store.head(key).await?;
         Ok(meta
             .and_then(|meta| meta.last_modified_ms)
             .is_some_and(|modified_ms| {

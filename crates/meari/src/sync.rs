@@ -41,7 +41,7 @@ pub(super) async fn once(
             },
         )
         .await;
-    if let Some(record) = round_record(&result, timestamp::now_ms()) {
+    if let Some(record) = round_record(&result, timestamp::now_ms(), None) {
         write_round(index, lock, vault_id.to_owned(), record).await?;
     }
     result.map_err(|error| engine_error(&error))

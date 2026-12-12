@@ -1,17 +1,33 @@
 //! Error classification and the reading and recording of a finished round
 //! (`docs/modules/daemon/interface.md` §6). Shared by the daemon and the CLI `sync` command.
 
-use meari_core::index::{ConflictCopyRecord, IndexError, RoundRecord};
+use meari_core::index::{ConflictCopyRecord, IndexError, RoundRecord, TrashCheck};
 use meari_core::model::EntryKey;
 use meari_core::policy::HoldReason;
 use meari_core::storage::{CodecError, ETag, StorageError};
 
 use crate::round::{ApprovalReason, RoundError, SkipReason};
-use crate::sync::{EngineError, SyncOutcome, SyncReport};
+use crate::sync::{EngineError, SyncOutcome, SyncReport, TrashUsage};
 
 /// Detail recorded with every conflict copy issue.
 pub const CONFLICT_COPY_DETAIL: &str =
     "this device's version was kept as a conflict copy; the original now holds the other version";
+
+/// Trash usage above either limit opens an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrashLimits {
+    pub max_entries: u64,
+    pub max_bytes: u64,
+}
+
+impl Default for TrashLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 1_000,
+            max_bytes: 1_073_741_824,
+        }
+    }
+}
 
 /// How the daemon treats an engine error (interface §6 "오류 분류").
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +147,11 @@ fn may_clear_soon(reason: &SkipReason) -> bool {
 }
 
 /// The index bookkeeping of a round result; `None` when nothing is recorded (cancelled).
-pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Option<RoundRecord> {
+pub fn round_record(
+    result: &Result<SyncReport, EngineError>,
+    at_ms: i64,
+    trash_limits: Option<&TrashLimits>,
+) -> Option<RoundRecord> {
     let report = match result {
         Ok(report) => report,
         Err(EngineError::Cancelled) => return None,
@@ -152,8 +172,7 @@ pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Opt
                     detail: CONFLICT_COPY_DETAIL.to_owned(),
                 })
                 .collect(),
-            // M5-e-02 measures the trash against the daemon's limits.
-            trash: None,
+            trash: trash_limits.map(|limits| check_trash(report.trash, limits)),
         },
         SyncOutcome::NeedsApproval { reasons, token } => RoundRecord::NeedsApproval {
             at_ms,
@@ -166,6 +185,20 @@ pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Opt
                 .join("; "),
         },
     })
+}
+
+fn check_trash(usage: TrashUsage, limits: &TrashLimits) -> TrashCheck {
+    let TrashUsage { entries, bytes } = usage;
+    let TrashLimits {
+        max_entries,
+        max_bytes,
+    } = *limits;
+    TrashCheck {
+        over_limit: entries > max_entries || bytes > max_bytes,
+        detail: format!(
+            "trash holds {entries} entries, {bytes} bytes; the limit is {max_entries} entries or {max_bytes} bytes"
+        ),
+    }
 }
 
 fn approval_target(reasons: &[ApprovalReason]) -> String {

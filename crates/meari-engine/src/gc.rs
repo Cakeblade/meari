@@ -3,6 +3,7 @@
 mod blobs;
 mod lease;
 mod manifests;
+mod trash;
 
 use std::fmt;
 use std::future::Future;
@@ -12,8 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meari_core::model::VaultManifestView;
 use meari_core::names::{NameProblem, NameRules, check_name};
-use meari_core::policy::{BlobListing, GcPlanInput, GcPlanOutput};
-use meari_core::storage::{CodecError, ETag, ObjectStore, StorageError, WriteCondition};
+use meari_core::policy::{BlobListing, GcPlanInput, GcPlanOutput, GcPlanner};
+use meari_core::storage::{
+    CodecError, ETag, ManifestCodec, ObjectStore, StorageError, WriteCondition,
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -80,13 +83,15 @@ impl GcOptions {
                 "retention, cooldown, and clock tolerance must be nonnegative".to_owned(),
             ));
         }
-        check_name(&self.device_name, NameRules::Windows).map_err(|problem| {
-            GcError::InvalidDeviceName {
-                name: self.device_name.clone(),
-                problem,
-            }
-        })
+        validate_device_name(&self.device_name)
     }
+}
+
+fn validate_device_name(device_name: &str) -> Result<(), GcError> {
+    check_name(device_name, NameRules::Windows).map_err(|problem| GcError::InvalidDeviceName {
+        name: device_name.to_owned(),
+        problem,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +165,12 @@ pub enum GcOutcome {
     Skipped(GcSkip),
     DeletionBlocked(Vec<GcBlock>),
     Stopped(GcStop),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyTrashOutcome {
+    Emptied { removed: usize },
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,13 +267,51 @@ impl ClockReading {
 }
 
 struct GcRun<'a> {
-    engine: &'a SyncEngine,
+    collector: &'a Collector,
     options: &'a GcOptions,
     control: &'a GcControl,
     time: RunTime,
 }
 
+/// Remote GC dependencies for a single bucket.
+#[derive(Clone)]
+pub struct Collector {
+    pub store: Arc<dyn ObjectStore>,
+    pub codec: Arc<dyn ManifestCodec>,
+    pub gc_planner: Arc<dyn GcPlanner>,
+}
+
+impl fmt::Debug for Collector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Collector").finish_non_exhaustive()
+    }
+}
+
 impl SyncEngine {
+    /// Shares the engine's remote GC dependencies.
+    pub fn collector(&self) -> Collector {
+        Collector {
+            store: Arc::clone(&self.store),
+            codec: Arc::clone(&self.codec),
+            gc_planner: Arc::clone(&self.gc_planner),
+        }
+    }
+
+    /// Runs remote GC with the supplied trigger, mode, and cancellation token.
+    pub async fn run_gc(
+        &self,
+        options: &GcOptions,
+        trigger: GcTrigger,
+        mode: GcMode,
+        control: &GcControl,
+    ) -> Result<GcReport, GcError> {
+        self.collector()
+            .run_gc(options, trigger, mode, control)
+            .await
+    }
+}
+
+impl Collector {
     /// Runs remote GC with the supplied trigger, mode, and cancellation token.
     pub async fn run_gc(
         &self,
@@ -313,10 +362,14 @@ impl SyncEngine {
         report: &mut GcReport,
     ) -> Result<GcOutcome, RunError> {
         options.validate()?;
-        let time = self.probe_gc_time(options, control).await?;
-        report.remote_now_ms = Some(time.remote_now_ms);
+        let remote_now_ms = self.probe_gc_time(&options.device_name, control).await?;
+        let time = RunTime {
+            remote_now_ms,
+            local: ClockReading::read(control.clock.as_ref()),
+        };
+        report.remote_now_ms = Some(remote_now_ms);
         let run = GcRun {
-            engine: self,
+            collector: self,
             options,
             control,
             time,
@@ -342,13 +395,9 @@ impl SyncEngine {
         result
     }
 
-    async fn probe_gc_time(
-        &self,
-        options: &GcOptions,
-        control: &GcControl,
-    ) -> Result<RunTime, RunError> {
+    async fn probe_gc_time(&self, device_name: &str, control: &GcControl) -> Result<i64, RunError> {
         control.check_cancelled()?;
-        let key = format!("gc/probe/{}", options.device_name);
+        let key = format!("gc/probe/{device_name}");
         let probe = put_bytes(
             self.store.as_ref(),
             &key,
@@ -362,13 +411,9 @@ impl SyncEngine {
             .wait(self.store.head(&key))
             .await?
             .map_err(GcError::from)?;
-        let remote_now_ms = meta
+        Ok(meta
             .and_then(|meta| meta.last_modified_ms)
-            .ok_or(GcError::ProbeUndated)?;
-        Ok(RunTime {
-            remote_now_ms,
-            local: ClockReading::read(control.clock.as_ref()),
-        })
+            .ok_or(GcError::ProbeUndated)?)
     }
 }
 
@@ -415,7 +460,7 @@ impl GcRun<'_> {
     }
 
     fn plan_gc(&self, manifests: &[VaultManifestView], blobs: &[BlobListing]) -> GcPlanOutput {
-        self.engine.gc_planner.plan_gc(GcPlanInput {
+        self.collector.gc_planner.plan_gc(GcPlanInput {
             all_vault_manifests: manifests,
             blobs,
             remote_now_ms: self.time.remote_now_ms,

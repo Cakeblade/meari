@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use meari_core::api::ActiveTransfers;
 use meari_core::daemon::{ContentHasher, PathFilter};
 use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultRecord};
-use meari_core::model::{EntryKey, EntryRecord, manifest_object_key};
+use meari_core::model::{EntryKey, EntryRecord, TrashEntry, manifest_object_key};
 use meari_core::names::{NameProblem, NameRules, check_name};
 use meari_core::policy::{ConflictNamer, GcPlanner, SafetyThresholds, SyncPlan, SyncPlanner};
 use meari_core::storage::{ETag, ManifestCodec, ObjectStore};
@@ -84,6 +84,24 @@ pub enum SyncOutcome {
     },
 }
 
+/// Trash in the manifest the round last reconciled with the remote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrashUsage {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+impl TrashUsage {
+    fn measure(trash: &[TrashEntry]) -> Self {
+        Self {
+            entries: u64::try_from(trash.len()).unwrap_or(u64::MAX),
+            bytes: trash
+                .iter()
+                .fold(0_u64, |bytes, entry| bytes.saturating_add(entry.size)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncReport {
     pub outcome: SyncOutcome,
@@ -98,6 +116,7 @@ pub struct SyncReport {
     /// Conflict copies this device created in this round (rename succeeded), in key order.
     pub conflict_copies: Vec<EntryKey>,
     pub final_etag: Option<ETag>,
+    pub trash: TrashUsage,
 }
 
 /// Execution controls of one round (`docs/modules/daemon/interface.md` §5, M3).
@@ -267,12 +286,16 @@ impl SyncEngine {
             base: &mut base,
             had_remote,
         };
-        let (mut planned, etag) = match self
+        let (mut planned, etag, trash) = match self
             .prepare_round(&mut input, &manifest_key, remote)
             .await?
         {
             PreparedRound::NeedsApproval(report) => return Ok(report),
-            PreparedRound::Ready { planned, etag } => (planned, etag),
+            PreparedRound::Ready {
+                planned,
+                etag,
+                trash,
+            } => (planned, etag, trash),
         };
         // Release the complete snapshots after all commit retries, before local transfers (M3-h).
         drop(base);
@@ -285,6 +308,7 @@ impl SyncEngine {
             &applied,
             scan.unrepresentable,
             etag,
+            trash,
         );
         planned.plan.base_only_updates.extend(
             planned

@@ -157,7 +157,7 @@ async fn a_daemon_under_its_callers_lock_keeps_later_approvals_and_the_lock() ->
         ..options("pc-a")
     };
     let judged = device.sync_with(&limited).await;
-    let record = round_record(&judged, 1).ok_or("the judgment records nothing")?;
+    let record = round_record(&judged, 1, None).ok_or("the judgment records nothing")?;
     device.index.record_round(VAULT, &record)?;
     let hold = device.index.list_issues(false)?.pop().ok_or("hold issue")?;
     // The caller cleared older requests before serving HTTP; this one came through the API.

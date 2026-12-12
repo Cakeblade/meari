@@ -23,7 +23,9 @@ use meari_core::storage::{
     ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectInfo, ObjectStore, StorageError,
     WriteCondition,
 };
-use meari_engine::gc::{GcClock, GcControl, GcError, GcMode, GcOptions, GcReport, GcTrigger};
+use meari_engine::gc::{
+    Collector, GcClock, GcControl, GcError, GcMode, GcOptions, GcReport, GcTrigger,
+};
 use meari_engine::hasher::Blake3Hasher;
 use meari_engine::sync::SyncEngine;
 use meari_index::sqlite::SqliteStateIndex;
@@ -180,7 +182,9 @@ pub struct HookStore {
     partial_delete: Mutex<Option<usize>>,
     reject_commits: Mutex<HashSet<String>>,
     lose_reply_once: Mutex<HashSet<String>>,
+    fail_commit_once: Mutex<HashSet<String>>,
     vault_lists: AtomicUsize,
+    probe_puts: AtomicUsize,
     conditional_puts: Mutex<HashMap<String, usize>>,
     delete_calls: AtomicUsize,
     deleted: Mutex<Vec<String>>,
@@ -202,7 +206,9 @@ impl HookStore {
             partial_delete: Mutex::new(None),
             reject_commits: Mutex::new(HashSet::new()),
             lose_reply_once: Mutex::new(HashSet::new()),
+            fail_commit_once: Mutex::new(HashSet::new()),
             vault_lists: AtomicUsize::new(0),
+            probe_puts: AtomicUsize::new(0),
             conditional_puts: Mutex::new(HashMap::new()),
             delete_calls: AtomicUsize::new(0),
             deleted: Mutex::new(Vec::new()),
@@ -244,6 +250,19 @@ impl HookStore {
     pub fn lose_reply_once(&self, key: &str) -> TestResult {
         guard(&self.lose_reply_once)?.insert(key.to_owned());
         Ok(())
+    }
+
+    /// The next conditional write to `key` is not applied and fails with a server error, as a
+    /// request lost before it reached the bucket (the result is unknown to the writer).
+    pub fn fail_commit_once(&self, key: &str) -> TestResult {
+        guard(&self.fail_commit_once)?.insert(key.to_owned());
+        Ok(())
+    }
+
+    /// Writes of a GC clock probe (`gc/probe/...`) that reached this store: one per GC run or
+    /// trash emptying that got past its checks.
+    pub fn probe_puts(&self) -> usize {
+        self.probe_puts.load(Ordering::SeqCst)
     }
 
     /// Conditional writes to `key` that reached this store, refused or not.
@@ -310,6 +329,9 @@ impl ObjectStore for HookStore {
         condition: WriteCondition,
     ) -> Result<ETag, StorageError> {
         if matches!(condition, WriteCondition::Unconditional) {
+            if key.starts_with("gc/probe/") {
+                self.probe_puts.fetch_add(1, Ordering::SeqCst);
+            }
             return self
                 .inner
                 .put_stream(key, body, content_len, condition)
@@ -321,6 +343,11 @@ impl ObjectStore for HookStore {
         self.fire(&Event::ConditionalPut(key.to_owned())).await?;
         if guard(&self.reject_commits)?.contains(key) {
             return Err(StorageError::PreconditionFailed);
+        }
+        if guard(&self.fail_commit_once)?.remove(key) {
+            return Err(StorageError::Other(
+                "injected server error before the write".to_owned(),
+            ));
         }
         let lose = guard(&self.lose_reply_once)?.remove(key);
         let result = self
@@ -416,6 +443,15 @@ impl Bucket {
             hasher: Arc::new(Blake3Hasher::default()),
             path_filter: Arc::new(DefaultPathFilter),
         })
+    }
+
+    /// A GC assembly over the hooked store, without a state database.
+    pub fn collector(&self) -> Collector {
+        Collector {
+            store: Arc::<HookStore>::clone(&self.store),
+            codec: Arc::new(EnvelopeManifestCodec::default()),
+            gc_planner: Arc::new(DefaultGcPlanner),
+        }
     }
 
     pub fn control(&self) -> GcControl {

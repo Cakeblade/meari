@@ -89,7 +89,7 @@ impl GcRun<'_> {
     async fn read_lease(&self) -> Result<LeaseRead, RunError> {
         let (meta, body) = match self
             .control
-            .wait(self.engine.store.get_stream(LEASE_KEY))
+            .wait(self.collector.store.get_stream(LEASE_KEY))
             .await?
         {
             Ok(object) => object,
@@ -140,7 +140,7 @@ impl GcRun<'_> {
     pub(super) async fn still_holds_lease(&self, held: &HeldLease) -> Result<bool, RunError> {
         let meta = self
             .control
-            .wait(self.engine.store.head(LEASE_KEY))
+            .wait(self.collector.store.head(LEASE_KEY))
             .await?
             .map_err(GcError::from)?;
         Ok(meta.is_some_and(|meta| meta.etag == held.etag))
@@ -174,6 +174,6 @@ impl GcRun<'_> {
 
     async fn write_lease(&self, lease: &Lease, condition: WriteCondition) -> Result<ETag, GcError> {
         let bytes = serde_json::to_vec(lease).map_err(io::Error::other)?;
-        put_bytes(self.engine.store.as_ref(), LEASE_KEY, bytes, condition).await
+        put_bytes(self.collector.store.as_ref(), LEASE_KEY, bytes, condition).await
     }
 }

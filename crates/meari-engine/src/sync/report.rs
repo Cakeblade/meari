@@ -7,7 +7,7 @@ use meari_core::storage::ETag;
 
 use crate::round::{Applied, LocalResult, SkipReason, SkippedEntry};
 
-use super::{SyncOutcome, SyncReport};
+use super::{SyncOutcome, SyncReport, TrashUsage};
 
 pub(super) struct Skipped(BTreeMap<EntryKey, SkipReason>);
 
@@ -48,6 +48,7 @@ pub(super) fn completed_report(
     applied: &Applied,
     unrepresentable: Vec<String>,
     etag: Option<ETag>,
+    trash: TrashUsage,
 ) -> SyncReport {
     for (key, result) in &applied.local_deletes {
         skipped.record(key, result);
@@ -87,6 +88,7 @@ pub(super) fn completed_report(
         unrepresentable,
         conflict_copies: conflict_copy_keys(plan, applied),
         final_etag: etag,
+        trash,
     }
 }
 
