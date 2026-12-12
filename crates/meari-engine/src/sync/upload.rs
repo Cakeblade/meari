@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use meari_core::model::{EntryKey, NodeSnapshot, TaggedHash, blob_object_key, hash_algo};
+use meari_core::model::{
+    EntryKey, NodeSnapshot, TaggedHash, VaultManifest, blob_object_key, hash_algo,
+};
 use meari_core::policy::SyncPlan;
 use meari_core::storage::WriteCondition;
 use tokio::fs::{self, File};
@@ -25,10 +27,11 @@ impl SyncEngine {
         vault_id: &str,
         root: &Path,
         plan: &SyncPlan,
+        remote: &VaultManifest,
         limits: &TransferLimits,
     ) -> Result<(), EngineError> {
         let failed = &AtomicBool::new(false);
-        let jobs = prepare_uploads(plan)?;
+        let jobs = prepare_uploads(plan, remote)?;
         // The error drain only needs results from work already pulled from the queues.
         let queues = transfer::split_transfers(jobs, |(entry, _)| entry.size).map(|jobs| {
             jobs.into_iter()
@@ -62,9 +65,6 @@ impl SyncEngine {
             return Ok(());
         }
         let key = blob_object_key(hash);
-        if self.store.head(&key).await?.is_some() || failed.load(Ordering::Relaxed) {
-            return Ok(());
-        }
         let entry_key = entry.key();
         let file = open_local_file(root, &entry_key).await?;
         if failed.load(Ordering::Relaxed) {
@@ -90,8 +90,17 @@ impl SyncEngine {
     }
 }
 
-fn prepare_uploads(plan: &SyncPlan) -> Result<Vec<(&NodeSnapshot, &TaggedHash)>, RoundError> {
-    let mut seen = BTreeSet::new();
+fn prepare_uploads<'a>(
+    plan: &'a SyncPlan,
+    remote: &VaultManifest,
+) -> Result<Vec<(&'a NodeSnapshot, &'a TaggedHash)>, RoundError> {
+    let mut seen: BTreeSet<_> = remote
+        .entries
+        .iter()
+        .filter(|entry| !entry.is_dir)
+        .filter_map(|entry| entry.blob_hash.as_ref())
+        .chain(remote.trash.iter().map(|entry| &entry.blob_hash))
+        .collect();
     let mut jobs = Vec::new();
     for entry in plan
         .uploads

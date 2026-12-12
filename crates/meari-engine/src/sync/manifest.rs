@@ -100,7 +100,13 @@ impl SyncEngine {
                 .wait_before_commit(
                     vault_id,
                     "uploading blobs",
-                    self.upload_blobs(vault_id, input.root, &planned.plan, &control.transfers),
+                    self.upload_blobs(
+                        vault_id,
+                        input.root,
+                        &planned.plan,
+                        &remote.manifest,
+                        &control.transfers,
+                    ),
                 )
                 .await?;
             let manifest = build_manifest(&remote, &planned.plan, input.options)?;

@@ -215,12 +215,12 @@ async fn transfers_in_flight_make_the_daemon_syncing() -> TestResult {
     let papers = web.vault("papers")?;
     std::fs::write(papers.join("a.txt"), b"first file")?;
     std::fs::write(papers.join("b.txt"), b"second file")?;
-    web.store.hold(Point::BlobHead);
+    web.store.hold(Point::BlobPut);
 
     let (report, checked) = tokio::join!(Box::pin(web.sync("papers")), async {
-        web.store.wait_for(Point::BlobHead, 2).await?;
+        web.store.wait_for(Point::BlobPut, 2).await?;
         let during = status(&web).await;
-        web.store.release(Point::BlobHead);
+        web.store.release(Point::BlobPut);
         during
     });
     report?;

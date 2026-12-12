@@ -1014,7 +1014,7 @@ pub fn row<'a>(html: &'a str, id: &str) -> Option<&'a str> {
 /// A point of the store's traffic that can be held or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
-    /// Blob `HEAD`: the first step of an upload, and the blob check of a restore.
+    /// Blob `HEAD`: the blob check of a restore (uploads stopped checking first in M5).
     BlobHead,
     /// Blob `GET`: a download.
     BlobGet,

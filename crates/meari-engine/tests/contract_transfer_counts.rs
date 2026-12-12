@@ -1,5 +1,5 @@
 //! Contract tests for counting transfers in flight (docs/modules/daemon/interface.md §5 "전송 수
-//! 세기", M4-c): `TransferLimits::active` counts each upload (blob `HEAD` included) and each
+//! 세기", M4-c): `TransferLimits::active` counts each upload (its blob `PUT`, M5) and each
 //! download from the moment it holds its permits until it releases them, never a job still
 //! waiting for a permit, and shares one count across clones. Errors and cancellation leave no
 //! count behind.
@@ -33,8 +33,9 @@ const WAIT: Duration = Duration::from_secs(10);
 /// Which blob requests the gate holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hold {
-    /// Blob `HEAD`: the first step of an upload, taken while it holds its permits.
-    Heads,
+    /// Blob `PUT`: an upload, which holds its permits by then. Uploads stopped checking with a
+    /// blob `HEAD` first in M5 (daemon interface §5 rule 5).
+    Puts,
     /// Blob `GET`: a download.
     Gets,
     /// Blob uploads fail at once instead of being held.
@@ -86,7 +87,6 @@ impl GateStore {
 #[async_trait]
 impl ObjectStore for GateStore {
     async fn head(&self, key: &str) -> Result<Option<HeadMeta>, StorageError> {
-        self.pass(Hold::Heads, key).await?;
         self.inner.head(key).await
     }
 
@@ -105,6 +105,7 @@ impl ObjectStore for GateStore {
         if self.hold == Hold::FailPuts && key.starts_with("blobs/") {
             return Err(StorageError::Other("injected upload failure".to_owned()));
         }
+        self.pass(Hold::Puts, key).await?;
         self.inner
             .put_stream(key, body, content_len, condition)
             .await
@@ -190,7 +191,7 @@ async fn idle_limits_count_nothing() {
 
 #[tokio::test]
 async fn an_upload_counts_from_its_permit_and_waiting_ones_do_not() -> TestResult {
-    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Heads);
+    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Puts);
     let device = Device::new("pc-a", Arc::clone(&gate) as Arc<dyn ObjectStore>)?;
     write_files(&device, 5)?;
     let limits = TransferLimits::new(3, 1);
@@ -219,7 +220,7 @@ async fn an_upload_counts_from_its_permit_and_waiting_ones_do_not() -> TestResul
 
 #[tokio::test]
 async fn a_large_upload_counts_once() -> TestResult {
-    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Heads);
+    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Puts);
     let device = Device::new("pc-a", Arc::clone(&gate) as Arc<dyn ObjectStore>)?;
     device.write("big.bin", &vec![7; 8 * MIB + 1])?;
     write_files(&device, 2)?;
@@ -245,7 +246,7 @@ async fn a_large_upload_counts_once() -> TestResult {
 
 #[tokio::test]
 async fn a_large_upload_waiting_for_the_shared_permit_does_not_count() -> TestResult {
-    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Heads);
+    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Puts);
     let device = Device::new("pc-a", Arc::clone(&gate) as Arc<dyn ObjectStore>)?;
     device.write("big-1.bin", &vec![1; 8 * MIB + 1])?;
     device.write("big-2.bin", &vec![2; 8 * MIB + 1])?;
@@ -290,7 +291,7 @@ async fn a_download_counts_while_it_holds_its_permit() -> TestResult {
 
 #[tokio::test]
 async fn clones_share_one_count_across_rounds() -> TestResult {
-    let sending_gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Heads);
+    let sending_gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Puts);
     let sender = Device::new("pc-a", Arc::clone(&sending_gate) as Arc<dyn ObjectStore>)?;
     write_files(&sender, 2)?;
     let (receiver, receiving_gate) = downloader(2, Hold::Gets).await?;
@@ -335,7 +336,7 @@ async fn clones_share_one_count_across_rounds() -> TestResult {
 
 #[tokio::test]
 async fn a_cancelled_upload_round_leaves_no_count() -> TestResult {
-    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Heads);
+    let gate = GateStore::new(Arc::new(InMemoryObjectStore::new()), Hold::Puts);
     let device = Device::new("pc-a", Arc::clone(&gate) as Arc<dyn ObjectStore>)?;
     write_files(&device, 4)?;
     let limits = TransferLimits::new(2, 1);
