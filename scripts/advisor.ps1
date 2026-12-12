@@ -66,6 +66,10 @@ Add-Content -Encoding utf8 -LiteralPath $logFile "## $(Get-Date -Format 'HH:mm:s
 
 $before = Get-RepoSnapshot
 $watch = [Diagnostics.Stopwatch]::StartNew()
+# agy writes UTF-8, but PowerShell decodes a native command's output with the console code page
+# (CP949 on this PC), which garbles the Korean answer. Decode it as UTF-8 for the call only.
+$consoleEncoding = [Console]::OutputEncoding
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Push-Location $repoRoot
 try {
     # Headless mode cannot ask for tool permissions, and a single refused tool ends the turn with no
@@ -81,6 +85,7 @@ try {
     $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
+    [Console]::OutputEncoding = $consoleEncoding
 }
 $elapsed = [int]$watch.Elapsed.TotalSeconds
 $answer = (@($output) | ForEach-Object { "$_" }) -join "`n"
