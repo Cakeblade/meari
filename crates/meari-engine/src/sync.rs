@@ -159,7 +159,7 @@ impl TransferLimits {
     }
 
     /// Returns a snapshot of active uploads and downloads across all clones.
-    /// Each job counts once while it holds an `all` permit, including an upload's blob `HEAD`.
+    /// Each job counts once while it holds an `all` permit.
     /// Jobs waiting for `all` are excluded, even if they already hold a `large` permit.
     #[must_use]
     pub fn active(&self) -> ActiveTransfers {
