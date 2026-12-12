@@ -2,12 +2,14 @@
 //! (`docs/modules/daemon/interface.md` §6 "런타임 API"). The loops only carry out the
 //! decisions of `schedule` and `outcome`.
 
+mod collect;
 mod record;
 mod supervisor;
 mod vault;
 mod watching;
 
 use std::fmt;
+use std::future::pending;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,8 +19,11 @@ use meari_core::index::{IndexError, IssueInbox, RemoteIdentity, VaultRecord};
 use meari_core::policy::SafetyThresholds;
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
+use tokio::time::{self, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 
+pub use self::collect::run_gc_loop;
+use super::gc_schedule::GcSchedule;
 use super::outcome::TrashLimits;
 use super::schedule::SchedulerConfig;
 use super::watch::EventSource;
@@ -72,6 +77,8 @@ pub struct RuntimeConfig {
     /// slept.
     pub resume_gap: Duration,
     pub trash_limits: TrashLimits,
+    /// Enables bucket GC when set.
+    pub gc: Option<GcSchedule>,
 }
 
 impl Default for RuntimeConfig {
@@ -84,6 +91,7 @@ impl Default for RuntimeConfig {
             shutdown_grace: Duration::from_secs(30),
             resume_gap: Duration::from_secs(10),
             trash_limits: TrashLimits::default(),
+            gc: None,
         }
     }
 }
@@ -143,8 +151,8 @@ pub enum DaemonError {
 }
 
 /// Holds the daemon lock, clears outstanding approval requests, and supervises the
-/// registered vaults on the configured remote until shutdown. Waits up to
-/// `shutdown_grace` for the vault loops to finish (interface §6 "`run_daemon`").
+/// registered vaults and optional bucket GC until shutdown. Waits up to
+/// `shutdown_grace` for the loops to finish (interface §6 "`run_daemon`").
 pub async fn run_daemon(
     context: Arc<DaemonContext>,
     shutdown: CancellationToken,
@@ -178,5 +186,23 @@ pub fn resumed_from_sleep(
 }
 
 fn now() -> Instant {
-    tokio::time::Instant::now().into_std()
+    TokioInstant::now().into_std()
+}
+
+async fn resume_changed(resumed: &mut Option<watch::Receiver<u64>>) {
+    if let Some(receiver) = resumed
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    *resumed = None;
+    pending::<()>().await;
+}
+
+async fn sleep_until(at: Option<TokioInstant>) {
+    if let Some(at) = at {
+        time::sleep_until(at).await;
+    } else {
+        pending::<()>().await;
+    }
 }

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::future::pending;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -11,7 +10,8 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::record::index_task_error;
-use super::{DaemonContext, DaemonError, run_vault};
+use super::{DaemonContext, DaemonError, run_gc_loop, run_vault, sleep_until};
+use crate::gc::SystemGcClock;
 use crate::lock::{LockError, LockGuard, lock_daemon};
 use crate::sync::EngineError;
 
@@ -22,6 +22,7 @@ pub(super) async fn run(context: Arc<DaemonContext>, shutdown: CancellationToken
         shutdown,
         resumed,
         tasks: JoinSet::new(),
+        gc_tasks: JoinSet::new(),
         vaults_by_task: HashMap::new(),
         running: HashSet::new(),
         remote_mismatches: HashSet::new(),
@@ -54,6 +55,7 @@ struct Supervisor {
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
     tasks: JoinSet<()>,
+    gc_tasks: JoinSet<()>,
     vaults_by_task: HashMap<Id, String>,
     running: HashSet<String>,
     remote_mismatches: HashSet<String>,
@@ -62,6 +64,15 @@ struct Supervisor {
 impl Supervisor {
     async fn run(&mut self) {
         let mut previous = ClockSample::now();
+        if let Some(schedule) = self.context.config.gc {
+            self.gc_tasks.spawn(run_gc_loop(
+                Arc::clone(&self.context),
+                schedule,
+                Arc::new(SystemGcClock::new()),
+                self.shutdown.clone(),
+                self.resumed.subscribe(),
+            ));
+        }
         self.refresh().await;
         loop {
             let next = previous
@@ -71,6 +82,7 @@ impl Supervisor {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
                 () = sleep_until(next) => {
                     let current = ClockSample::now();
                     if resumed_from_sleep(
@@ -86,7 +98,7 @@ impl Supervisor {
                 }
             }
         }
-        self.wait_for_vaults().await;
+        self.wait_for_tasks().await;
     }
 
     async fn refresh(&mut self) {
@@ -159,15 +171,36 @@ impl Supervisor {
         }
     }
 
-    async fn wait_for_vaults(&mut self) {
+    fn gc_exited(&self, result: Result<(), JoinError>) {
+        match result {
+            Ok(()) if !self.shutdown.is_cancelled() => {
+                tracing::error!("GC loop exited before shutdown");
+            }
+            Ok(()) => {}
+            Err(error) => {
+                tracing::error!(%error, panicked = error.is_panic(), "GC loop failed");
+            }
+        }
+    }
+
+    async fn wait_for_tasks(&mut self) {
         let grace = self.context.config.shutdown_grace;
         let drain = async {
-            while let Some(result) = self.tasks.join_next_with_id().await {
-                self.vault_exited(result);
+            loop {
+                tokio::select! {
+                    Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                    Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
+                    else => break,
+                }
             }
         };
         if time::timeout(grace, drain).await.is_err() {
-            tracing::warn!(remaining = self.tasks.len(), "vault shutdown grace elapsed");
+            if !self.tasks.is_empty() {
+                tracing::warn!(remaining = self.tasks.len(), "vault shutdown grace elapsed");
+            }
+            if !self.gc_tasks.is_empty() {
+                tracing::warn!("GC shutdown grace elapsed");
+            }
         }
     }
 }
@@ -217,14 +250,6 @@ impl ClockSample {
             wall: SystemTime::now(),
             monotonic: Instant::now(),
         }
-    }
-}
-
-async fn sleep_until(at: Option<Instant>) {
-    if let Some(at) = at {
-        time::sleep_until(at).await;
-    } else {
-        pending::<()>().await;
     }
 }
 

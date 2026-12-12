@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::record::{RoundWrite, read_mailbox, wall_time_ms};
 use super::watching::VaultWatch;
-use super::{DaemonContext, now};
+use super::{DaemonContext, now, resume_changed, sleep_until};
 use crate::daemon::outcome::{ErrorClass, RoundOutcome, round_outcome, round_record};
 use crate::daemon::schedule::{Action, PollResult, RoundRequest, Trigger, VaultScheduler};
 use crate::lock::{LockError, LockGuard, lock_vault};
@@ -249,7 +249,7 @@ impl<'a> VaultLoop<'a> {
                 self.scheduler.poll_now(now());
                 Wake::Signal
             }
-            () = sleep_until(at) => Wake::Deadline,
+            () = sleep_until(at.map(TokioInstant::from_std)) => Wake::Deadline,
         }
     }
 
@@ -303,16 +303,6 @@ async fn take_lock(context: &DaemonContext, vault_id: &str) -> Result<LockGuard,
         .map_err(io::Error::other)?
 }
 
-async fn resume_changed(resumed: &mut Option<watch::Receiver<u64>>) {
-    if let Some(receiver) = resumed
-        && receiver.changed().await.is_ok()
-    {
-        return;
-    }
-    *resumed = None;
-    pending::<()>().await;
-}
-
 async fn poll_requested(requests: &mut Option<broadcast::Receiver<String>>, vault_id: &str) {
     while let Some(receiver) = requests {
         match receiver.recv().await {
@@ -323,12 +313,4 @@ async fn poll_requested(requests: &mut Option<broadcast::Receiver<String>>, vaul
         }
     }
     pending::<()>().await;
-}
-
-async fn sleep_until(at: Option<Instant>) {
-    if let Some(at) = at {
-        time::sleep_until(TokioInstant::from_std(at)).await;
-    } else {
-        pending::<()>().await;
-    }
 }

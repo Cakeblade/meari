@@ -2,6 +2,8 @@
 //! scheduler, error classification, and how a finished round is read and recorded. The runtime
 //! (M3-d) only carries these decisions out.
 
+/// Bucket GC scheduling.
+pub mod gc_schedule;
 /// Error classification and round reporting.
 pub mod outcome;
 /// The vault loops and the supervisor.

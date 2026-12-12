@@ -227,6 +227,12 @@ impl HookStore {
         Ok(())
     }
 
+    /// Reads of `key` work again (undoes `fail_get`).
+    pub fn stop_failing_get(&self, key: &str) -> TestResult {
+        guard(&self.fail_gets)?.remove(key);
+        Ok(())
+    }
+
     /// Every `head` of a blob key fails with `fail` from now on.
     pub fn fail_blob_heads(&self, fail: Fail) -> TestResult {
         *guard(&self.fail_blob_heads)? = Some(fail);
@@ -413,6 +419,26 @@ impl Bucket {
         let reading = Arc::clone(&remote);
         let memory = Arc::new(InMemoryObjectStore::with_clock(Arc::new(move || {
             reading.load(Ordering::SeqCst)
+        })));
+        let store = HookStore::new(Arc::<InMemoryObjectStore>::clone(&memory));
+        Self {
+            remote,
+            memory,
+            store,
+            local: FakeClock::new(T0),
+        }
+    }
+
+    /// Like `new`, but the remote clock also moves with tokio's (paused) time, so GC loop tests
+    /// see cooldowns end and leases expire as time passes. `set_remote` and `advance_remote`
+    /// still move it by hand. Call inside a tokio runtime.
+    pub fn paused() -> Self {
+        let remote = Arc::new(AtomicI64::new(T0));
+        let start = tokio::time::Instant::now();
+        let reading = Arc::clone(&remote);
+        let memory = Arc::new(InMemoryObjectStore::with_clock(Arc::new(move || {
+            let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+            reading.load(Ordering::SeqCst).saturating_add(elapsed)
         })));
         let store = HookStore::new(Arc::<InMemoryObjectStore>::clone(&memory));
         Self {

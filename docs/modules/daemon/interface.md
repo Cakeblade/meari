@@ -595,6 +595,7 @@ pub struct RuntimeConfig {              // Default = 기본값 표
     pub shutdown_grace: Duration,
     pub resume_gap: Duration,           // 절전 재개로 볼 벽시계·단조 시계 차이
     pub trash_limits: TrashLimits,      // M5: 볼트 루프가 round_record에 넘긴다
+    pub gc: Option<GcSchedule>,         // M5: Some이면 감독자가 GC 루프를 띄운다. Default = None (meari daemon이 켠다)
 }
 pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가 나눠 쓴다
     pub engine: Arc<SyncEngine>,
@@ -616,6 +617,21 @@ impl PollRequests {
 }
 pub async fn run_vault(context: Arc<DaemonContext>, vault: VaultRecord,
                        shutdown: CancellationToken, resumed: watch::Receiver<u64>);
+/// M5: 데몬의 GC 루프 (아래 "run_gc_loop"). clock은 판의 GcControl과 절전 재개 계산에 쓴다
+pub async fn run_gc_loop(context: Arc<DaemonContext>, schedule: GcSchedule, clock: Arc<dyn GcClock>,
+                         shutdown: CancellationToken, resumed: watch::Receiver<u64>);
+
+// meari_engine::daemon::gc_schedule — GC 일정 (순수, M5)
+pub struct GcSchedule {                 // Default = §8 "기본값"
+    pub retention: Duration,            // 30일: GcOptions.retention_ms
+    pub grace: Duration,                // 7일 (60초 이상): GcOptions.grace_ms
+    pub interval: Duration,             // 24시간: 정기 판 간격이자 GcOptions.cooldown_ms
+    pub first_delay: Duration,          // 5분: 기동 뒤 첫 시도
+    pub retry_delay: Duration,          // 1시간: 끝나지 않은 판 뒤
+    pub lease_wait: Duration,           // 1시간: 남이 임대를 쥐었을 때
+    pub approval_retry: Duration,       // 1분: 휴지통 비우기가 실패한 뒤 결재를 다시 볼 때까지
+}
+pub fn next_gc_delay(result: &Result<GcReport, GcError>, schedule: &GcSchedule) -> Duration;  // §8 "일정"
 pub async fn run_daemon(context: Arc<DaemonContext>, shutdown: CancellationToken) -> Result<(), DaemonError>;
 /// M4: 호출자가 이미 쥔 데몬 잠금(lock_daemon의 가드)으로 돈다. 잠금은 호출자가 놓는다
 pub async fn run_daemon_with_lock(context: Arc<DaemonContext>, lock: &LockGuard,
@@ -661,6 +677,22 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * **라운드:** 라운드마다 결과 한 줄(info). 건너뛴 키는 debug이고, 볼트의 건너뛴 키 집합이 바뀔 때만 warn.
     * **장부 폴링(M3-g):** 처음 실패할 때 warn 한 줄, 실패가 이어지는 동안은 debug, 회복하면 info 한 줄이다.
     * **CLI 기본 필터:** `<수준>,object_store=warn`이다. 저장소 클라이언트가 재시도마다 남기는 info를 숨긴다. `RUST_LOG`가 있으면 그것을 쓴다.
+* **`run_gc_loop`**(M5, 데몬마다 하나, `shutdown`이 걸릴 때까지):
+  * **판의 옵션:** `GcOptions::new(device_name)`에서 `retention_ms`·`grace_ms`·`cooldown_ms`를 일정의 `retention`·`grace`·`interval`로 덮어쓴다(밀리초로, 넘치면 `i64::MAX`). `cooldown_ms`를 덮지 않으면 짧은 `--gc-interval`을 줘도 24시간 쿨다운이 남는다.
+  * **조립:** `context.engine.collector()`, `GcControl { cancel: shutdown, clock }`.
+  * **정기 판:** 기동 뒤 `first_delay`가 지나면 `Scheduled` 판을 돈다. 판이 끝나면 `next_gc_delay`로 다음 시각을 잡는다. 강제 판 뒤에도 같다. 쿨다운은 원격 임대가 정하므로 재시작해도 하루 한 번이 지켜진다.
+  * **결재 우편함:** 판 사이에 `mailbox_interval`마다 `pending_gc_approvals`를 읽고 오래된 것부터 처리한다.
+    * 그 볼트(`engine.index.get_vault`)가 없거나 원격이 `context.remote`와 다르면 건드리지 않는다. 같은 이름의 볼트가 다른 버킷에 있을 수 있다(V8과 같은 이유). warn 로그는 이슈마다 한 번이고, 요청은 남는다(데몬이 다시 시작할 때 지워진다).
+    * `empty_trash(device_name, vault_id)`가 `Emptied`면 `complete_gc_approval`을 부르고 `poll_requests.request(vault_id)`로 그 볼트의 라운드가 휴지통을 다시 재게 한다.
+    * `Cancelled`면(종료) 우편함 처리를 멈춘다.
+    * 실패(`empty_trash` 오류, `complete_gc_approval` 오류)하면 요청을 남기고 warn 로그 뒤 다음 요청으로 넘어간다. 한 볼트의 실패가 다른 볼트의 결재를 막지 않는다.
+    * 다 돈 뒤 `Emptied`가 하나라도 있으면(`removed == 0` 포함) 곧바로 `Forced` 판을 돈다(쿨다운은 건너뛰고 임대와 유예는 지킨다).
+    * 실패가 하나라도 있으면 다음 우편함 읽기만 `approval_retry` 뒤로 미룬다. 정기 판 시각은 그대로다.
+    * 우편함 읽기 실패는 warn 로그다.
+  * **판 도중의 결재:** 판이 끝난 뒤 처리한다. 판을 취소하면 완료 기록 없이 나열 비용만 버리기 때문이다.
+  * **시각:** 잠들기는 `tokio::time`이다(멈춘 시간 시험). 다음 판의 목표 시각을 `clock.wall_ms()` 기준으로도 기억한다. `resumed`가 바뀌면 남은 대기를 `max(0, 목표 벽시계 − 지금 벽시계)`로 다시 잡는다. 단조 시계는 절전 중 멈출 수 있어, 매일 잠드는 노트북에서 하루 대기가 며칠로 늘어나지 않게 하려는 것이다.
+  * **종료:** 기다리는 중이면 곧바로 돌아온다. 판이나 비우기 도중이면 같은 토큰으로 취소되고(`Stopped(Cancelled)`, `Cancelled`), 임대를 놓기까지 기다려 돌아온다.
+  * **로그:** 판의 결과는 GC 실행기가 한 줄 남긴다. 비우기는 볼트와 비운 수 한 줄(info), 실패는 warn이다.
 * **`run_daemon`**(감독자):
   * 데몬 잠금을 `lock_wait` 동안 얻는다. 막히면 `AlreadyRunning`, 그 밖의 잠금 오류는 `Lock`. 잠금은 돌아올 때까지 쥔다.
   * **`run_daemon_with_lock`(M4):** 잠금 얻기와 결재 요청 지우기(아래)를 빼고 `run_daemon`과 같다. 호출자가 둘 다 먼저 한다. `run_daemon`은 잠금을 얻고 결재 요청을 지운 뒤 이것을 부른다. `meari daemon`은 HTTP 기동 순서(아래 "HTTP 계층과 조립") 때문에 이것을 쓴다. 이 함수는 잠금을 놓지 않는다.
@@ -670,7 +702,8 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
   * **볼트 띄우기:** 등록된 볼트마다 `run_vault`를 띄운다. `mailbox_interval`마다 볼트 목록을 다시 읽어 새 볼트를 띄운다(목록 읽기 실패는 경고 로그).
     * 등록된 원격이 `context.remote`와 다른 볼트(V8)는 루프를 띄우지 않는다. 처음 볼 때 `RemoteMismatch` 오류 문구로 `record_round(Failed)`를 한 번 남긴다. 원격 설정은 데몬이 사는 동안 바뀌지 않으므로, 루프를 띄워 다른 버킷에 폴링하지 않는다.
     * 종료 신호 없이 끝난 루프(패닉 등)는 error 로그를 남기고, 다음 목록 읽기에서 다시 띄운다.
-  * 같은 주기에 벽시계와 단조 시계의 경과를 비교해 `resumed_from_sleep`이면 모든 루프에 재개를 알린다.
+  * 같은 주기에 벽시계와 단조 시계의 경과를 비교해 `resumed_from_sleep`이면 모든 루프에 재개를 알린다(M5: GC 루프 포함).
+  * **GC 루프 (M5):** `config.gc`가 `Some`이면 `run_gc_loop`를 하나 띄운다(`SystemGcClock`). 볼트 루프와 따로 관리한다(볼트 표에 넣지 않으므로 "등록되지 않은 볼트의 태스크" 오류 로그가 나지 않는다). 종료 신호 없이 끝나면 error 로그를 남긴다. 종료 때 볼트 루프와 같이 `shutdown_grace` 안에서 기다린다.
   * `shutdown`이 걸리면 루프들이 끝나기를 `shutdown_grace`까지 기다리고 돌아온다. 쉬고 있는 루프만 있으면 곧바로 돌아온다. 넘으면 경고 로그 뒤 `Ok`이고, 도는 `spawn_blocking`은 기다리지 않는다. 호출자(CLI)는 `run_daemon`이 돌아오면 런타임을 `shutdown_background`로 닫고 끝낸다.
 * **조립(M3-e):** `inbox`와 `engine.index`는 같은 `Arc<SqliteStateIndex>`다. 모든 볼트가 DB 연결 하나를 나눠 쓴다. HTTP 계층은 연결을 따로 연다(아래).
 * **`resumed_from_sleep`:** 벽시계 경과가 단조 시계 경과보다 `gap` 넘게 길면 참이다. 벽시계가 뒤로 갔으면(`None`) 거짓이다.
@@ -719,6 +752,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
 | 종료 유예 | 30초(볼트 루프, HTTP 요청, 복원 작업을 같이 기다림) | |
 | 휴지통 한도 (M5) | 1,000개 또는 1 GiB(넘으면 `trash_threshold` 이슈) | `--trash-limit-entries`, `--trash-limit-size` |
+| GC 일정 (M5) | 기동 뒤 5분에 첫 시도, 그 뒤 판의 결과에 따라(§8 "일정"). 결재 우편함 5초, 비우기 실패 뒤 1분 | `--gc-interval` 등(§8 "기본값") |
 | HTTP 포트 (M4) | 47700, `127.0.0.1`만 | `--http-port` |
 | 로그인 코드 (M4) | 60초 한 번, 최대 16개 | |
 | 화면 세션 (M4) | 유휴 30분, 최대 12시간, 최대 16개 | |
@@ -1030,8 +1064,18 @@ impl SyncEngine {
 * 2·3번과 같이 장부를 나열해 읽고, 걷어 낼 휴지통 항목 수와, 지금 장부 기준으로 지울 수 있는 블롭 수·크기를 보고한다. 정리 뒤에야 지울 수 있는 블롭은 세지 않으므로 실제 판보다 적게 나올 수 있다. 2·3번에 막는 사유가 있으면 미리 보기도 "막힘"으로 보고하고 블롭을 세지 않는다.
 
 ### 일정 (M5-e)
-* 데몬마다(버킷 하나, §6 V8) GC 작업 하나가 돈다. 기동 뒤 첫 시도는 몇 분 늦추고, 그 뒤 하루 간격으로 시도한다. 실제로 도는지는 임대와 쿨다운이 정한다.
-* `approve_gc`가 휴지통을 비운 뒤에는 곧바로 한 판을 깨운다(쿨다운 무시).
+* 데몬마다(버킷 하나, §6 V8) GC 루프 하나가 돈다(§6 `run_gc_loop`). 기동 뒤 `first_delay`(5분)에 첫 시도를 하고, 그 뒤는 판의 결과로 정한다. 실제로 도는지는 임대와 쿨다운이 정한다.
+* **다음 판 시각 (`next_gc_delay`, 순수 함수):**
+
+  | 판의 결과 | 다음 시도 |
+  |---|---|
+  | `Completed`, 영구적 막힘만 있는 `DeletionBlocked` | `interval` 뒤 |
+  | `Skipped(Cooldown { last_completed_at_ms })` | `last_completed_at_ms + interval − remote_now_ms` 뒤. `[min(1분, interval), interval]`로 자른다(미래·이상한 완료 시각에도 무한 대기나 넘침이 없게). 보고에 원격 시각이 없으면 `interval` |
+  | `Skipped(LeaseHeld \| LeaseContended)` | `lease_wait` 뒤 |
+  | `Skipped(UnknownLease)` | `interval` 뒤(warn 로그) |
+  | 일시적 막힘이 하나라도 있는 `DeletionBlocked`, `Stopped`(모든 이유), `Err` | `retry_delay` 뒤 |
+  * 계산은 넘치지 않는다(포화 연산).
+* `approve_gc`가 휴지통을 비운 뒤에는 곧바로 강제 판을 돈다(쿨다운 무시, 임대·유예는 지킴).
 * 수동 `meari gc`는 데몬과 같은 절차를 CLI에서 한 번 돈다(쿨다운 무시). 데몬이 돌고 있어도 임대가 둘을 가른다.
 
 ### 기본값 (M5, 인자로 바꿈, plans/M5.md X3·X5)
@@ -1042,4 +1086,8 @@ impl SyncEngine {
 | 쿨다운(정기 판 간격) | 24시간 | `--gc-interval` |
 | 임대 길이 | 1시간 | — |
 | 묶음 | 100개, 시계 허용치 30초, 묶음 상한 60초 | — |
-* 인자 값은 `30d`·`7d`·`24h`·`90s`처럼 단위를 붙인다. 세부(이름, 기동 뒤 첫 시도 지연)는 M5-e 설계에서 정한다.
+| 기동 뒤 첫 시도 (M5-e) | 5분 | — |
+| 끝나지 않은 판 뒤 다시 시도 (M5-e) | 1시간 | — |
+| 남이 임대를 쥐었을 때 다시 시도 (M5-e) | 1시간 | — |
+| 비우기 실패 뒤 결재 다시 읽기 (M5-e) | 1분 | — |
+* 인자 값은 `30d`·`7d`·`24h`·`90s`처럼 단위를 붙인다(plans/M5.md "M5-e 설계" 8절, M5-e-04).
