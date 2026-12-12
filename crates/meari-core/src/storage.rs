@@ -81,6 +81,17 @@ pub enum WriteCondition {
 pub struct HeadMeta {
     pub etag: ETag,
     pub size: u64,
+    /// Remote last modification time in Unix milliseconds, or `None` if unknown or nonpositive.
+    pub last_modified_ms: Option<i64>,
+}
+
+/// Metadata for an object returned by [`ObjectStore::list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub key: String,
+    pub size: u64,
+    /// Remote last modification time in Unix milliseconds.
+    pub last_modified_ms: i64,
 }
 
 /// Errors produced by [`ObjectStore`] implementations.
@@ -121,6 +132,10 @@ pub trait ObjectStore: Send + Sync {
 
     /// Deletes a batch of orphan blob keys (missing keys are treated as success).
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError>;
+
+    /// Lists objects below a slash-terminated prefix in ascending byte order by key.
+    /// An empty prefix lists every object.
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError>;
 }
 
 /// Errors produced by [`ManifestCodec`] implementations.

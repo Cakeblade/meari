@@ -194,6 +194,39 @@ async fn large_object_streams_both_ways() {
         .expect("contract");
 }
 
+#[tokio::test]
+#[ignore = "needs MEARI_S3_TEST_* and network"]
+async fn writes_record_their_modification_time() {
+    // R2 dates HEAD in whole seconds, so wait past the next one.
+    let store = live_store().expect("store");
+    let prefix = prefix("dated").expect("prefix");
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(2_100));
+    store_contract::writes_record_their_modification_time(store.as_ref(), &prefix, &wait)
+        .await
+        .expect("contract");
+}
+
+#[tokio::test]
+#[ignore = "needs MEARI_S3_TEST_* and network"]
+async fn listing_matches_whole_segments() {
+    let store = live_store().expect("store");
+    let prefix = prefix("segments").expect("prefix");
+    store_contract::listing_matches_whole_segments(store.as_ref(), &prefix)
+        .await
+        .expect("contract");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs MEARI_S3_TEST_* and network"]
+async fn listing_and_deleting_go_past_a_thousand_keys() {
+    // 1,005 keys: two listing pages and two DeleteObjects requests.
+    let store = live_store().expect("store");
+    let prefix = prefix("many").expect("prefix");
+    store_contract::listing_and_deleting_go_past_a_thousand_keys(store, &prefix, 1_005)
+        .await
+        .expect("contract");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs MEARI_S3_TEST_* and network"]
 async fn concurrent_conditional_writes_have_at_most_one_winner() {

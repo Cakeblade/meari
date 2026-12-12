@@ -9,6 +9,7 @@ pub(super) enum Operation {
     UnconditionalWrite,
     ConditionalWrite,
     Delete,
+    List,
 }
 
 impl Operation {
@@ -19,6 +20,7 @@ impl Operation {
             Operation::UnconditionalWrite => "write",
             Operation::ConditionalWrite => "conditional write",
             Operation::Delete => "delete",
+            Operation::List => "list",
         }
     }
 }
@@ -38,7 +40,8 @@ pub(super) fn map_error(error: Error, operation: Operation) -> StorageError {
             Operation::Configure
             | Operation::Read
             | Operation::UnconditionalWrite
-            | Operation::Delete => StorageError::Other(format!(
+            | Operation::Delete
+            | Operation::List => StorageError::Other(format!(
                 "unexpected S3 precondition failure during {action}"
             )),
         },
@@ -78,12 +81,13 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "secret-that-must-not-appear";
-    const OPERATIONS: [Operation; 5] = [
+    const OPERATIONS: [Operation; 6] = [
         Operation::Configure,
         Operation::Read,
         Operation::UnconditionalWrite,
         Operation::ConditionalWrite,
         Operation::Delete,
+        Operation::List,
     ];
 
     fn source() -> Box<dyn std::error::Error + Send + Sync> {
@@ -126,7 +130,8 @@ mod tests {
                     Operation::Configure
                     | Operation::Read
                     | Operation::UnconditionalWrite
-                    | Operation::Delete => {
+                    | Operation::Delete
+                    | Operation::List => {
                         assert!(matches!(mapped, StorageError::Other(_)));
                     }
                 }

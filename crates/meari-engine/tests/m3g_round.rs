@@ -21,7 +21,9 @@ use meari_core::daemon::{FilterContext, FilterDecision, PathFilter};
 use meari_core::index::StateIndex as _;
 use meari_core::model::{ManifestEntry, VaultManifest, manifest_object_key};
 use meari_core::policy::SafetyThresholds;
-use meari_core::storage::{ByteStream, ETag, HeadMeta, ObjectStore, StorageError, WriteCondition};
+use meari_core::storage::{
+    ByteStream, ETag, HeadMeta, ObjectInfo, ObjectStore, StorageError, WriteCondition,
+};
 use meari_engine::round::SkipReason;
 use meari_engine::sync::{
     EngineError, LARGE_TRANSFER_BYTES, RoundControl, SyncOutcome, SyncReport, TransferLimits,
@@ -135,6 +137,10 @@ impl ObjectStore for GateStore {
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
     }
 }
 
@@ -296,6 +302,10 @@ impl ObjectStore for StallStore {
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
     }
 }
 

@@ -18,7 +18,8 @@ use meari_core::model::{
 };
 use meari_core::policy::SafetyThresholds;
 use meari_core::storage::{
-    ByteStream, ETag, HeadMeta, ManifestCodec, ObjectStore, StorageError, WriteCondition,
+    ByteStream, ETag, HeadMeta, ManifestCodec, ObjectInfo, ObjectStore, StorageError,
+    WriteCondition,
 };
 use meari_engine::hasher::Blake3Hasher;
 use meari_engine::sync::{
@@ -432,6 +433,10 @@ impl ObjectStore for FaultStore {
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
     }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -576,6 +581,10 @@ impl ObjectStore for CountingStore {
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
     }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
+    }
 }
 
 /// Object bodies by key.
@@ -596,6 +605,8 @@ fn head_of(bytes: &[u8]) -> Result<HeadMeta, StorageError> {
     Ok(HeadMeta {
         etag: content_etag(bytes),
         size: u64::try_from(bytes.len()).map_err(|error| StorageError::Other(error.to_string()))?,
+        // This store does not date objects; GC never deletes an undated object.
+        last_modified_ms: None,
     })
 }
 
@@ -663,5 +674,29 @@ impl ObjectStore for ContentEtagStore {
             objects.remove(key);
         }
         Ok(())
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        if !(prefix.is_empty() || prefix.ends_with('/')) {
+            return Err(StorageError::Other(format!(
+                "list prefix must end with '/': {prefix}"
+            )));
+        }
+        let objects = self.lock()?;
+        let mut listed = objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, bytes)| {
+                Ok(ObjectInfo {
+                    key: key.clone(),
+                    size: u64::try_from(bytes.len())
+                        .map_err(|error| StorageError::Other(error.to_string()))?,
+                    // Undated, like head above.
+                    last_modified_ms: 0,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        listed.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(listed)
     }
 }

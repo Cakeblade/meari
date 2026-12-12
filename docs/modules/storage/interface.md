@@ -102,7 +102,7 @@ pub trait ObjectStore: Send + Sync {
 7. **수정 시각 (M5):**
    * `head`·`get_stream`의 `HeadMeta.last_modified_ms`와 `list`의 `ObjectInfo.last_modified_ms`는 원격이 기록한 마지막 쓰기 시각이다. 같은 내용을 같은 키에 다시 쓰면 `ETag`는 같아도 수정 시각은 새로워진다(R2 확인).
    * `head`에서 시각을 알 수 없으면(헤더 없음, 0 이하) `None`이다. `object_store` 0.14의 `HEAD`는 헤더가 없으면 1970-01-01을 넣으므로 어댑터가 이를 `None`으로 바꾼다. 호출자(GC)는 `None`인 객체를 지우지 않는다.
-   * `InMemoryObjectStore`는 주입한 시계로 시각을 매긴다(시험용).
+   * `InMemoryObjectStore`는 시각을 매긴다. `new()`는 시스템 시계(Unix ms), `with_clock(Arc<dyn Fn() -> i64 + Send + Sync>)`는 주입한 시계를 쓴다(시험용). 시계 값이 0 이하이면 `head`는 `None`이고 나열은 그 값을 그대로 준다(GC 시험이 날짜 없는 객체를 만들 때 쓴다).
 8. **일괄 삭제 (`delete_batch`):** 키를 1,000개씩 묶어 S3 `DeleteObjects`로 보낸다. 없는 키는 성공이다(R2 확인). 한 키라도 실패하면 오류이고, 이미 지운 키는 그대로다(다시 불러도 안전하다). 조건부 삭제는 하지 않는다: R2는 `If-Match` 삭제를 따르지만 같은 내용을 다시 쓴 객체와 `ETag`가 같아 GC에 쓸모가 없고, `If-Unmodified-Since`는 무시한다(2026-12-12 확인).
 
 ### S3 어댑터 (`S3ObjectStore`, M2)

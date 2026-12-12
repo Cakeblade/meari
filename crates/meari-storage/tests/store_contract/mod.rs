@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use meari_core::storage::{
-    ByteStream, ETag, HeadMeta, MAX_MANIFEST_BYTES, ObjectStore, StorageError, WriteCondition,
+    ByteStream, ETag, HeadMeta, MAX_MANIFEST_BYTES, ObjectInfo, ObjectStore, StorageError,
+    WriteCondition,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 use tokio::sync::Barrier;
+use tokio::task::JoinSet;
 
 pub type CheckResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -112,12 +114,18 @@ pub async fn written_bytes_come_back_with_their_etag(
 ) -> CheckResult {
     let key = format!("{prefix}/object");
     let etag = put(store, &key, b"hello", WriteCondition::Unconditional).await?;
-    let expected = HeadMeta {
-        etag: etag.clone(),
-        size: 5,
-    };
-    assert_eq!(store.head(&key).await?, Some(expected.clone()));
-    assert_eq!(read(store, &key).await?, (expected, b"hello".to_vec()));
+    let head = store.head(&key).await?.ok_or("head after put")?;
+    assert_eq!((&head.etag, head.size), (&etag, 5));
+    assert!(
+        head.last_modified_ms.is_some_and(|ms| ms > 0),
+        "a written object is dated: {head:?}"
+    );
+    let (meta, bytes) = read(store, &key).await?;
+    assert_eq!(
+        (meta, bytes),
+        (head, b"hello".to_vec()),
+        "get agrees with head"
+    );
 
     put(store, &key, b"hello again", WriteCondition::IfMatch(etag)).await?;
     assert_eq!(read(store, &key).await?.1, b"hello again");
@@ -352,7 +360,7 @@ pub async fn large_object_streams_both_ways(
         .put_stream(&key, upload, size, WriteCondition::Unconditional)
         .await?;
     let (meta, mut stream) = store.get_stream(&key).await?;
-    assert_eq!(meta, HeadMeta { etag, size });
+    assert_eq!((meta.etag, meta.size), (etag, size));
 
     let mut offset = 0;
     let mut chunk = vec![0; 1024 * 1024];
@@ -414,4 +422,185 @@ pub async fn concurrent_conditional_writes_have_at_most_one_winner(
     }
     cleanup(store.as_ref(), &[key]).await?;
     Ok(winners)
+}
+
+/// `head` and `list` dates of `key`, which must be listed under `dir`.
+async fn dates(store: &dyn ObjectStore, dir: &str, key: &str) -> CheckResult<(i64, i64)> {
+    let head = store
+        .head(key)
+        .await?
+        .ok_or("head of a written object")?
+        .last_modified_ms
+        .ok_or("a written object is dated")?;
+    let listed = store
+        .list(dir)
+        .await?
+        .into_iter()
+        .find(|object| object.key == key)
+        .ok_or("the written object is listed")?
+        .last_modified_ms;
+    // S3 dates HEAD in whole seconds and listings in milliseconds (storage interface §2.7).
+    assert!(
+        (0..1000).contains(&(listed - head)),
+        "listing ({listed}) and head ({head}) name the same second"
+    );
+    Ok((head, listed))
+}
+
+/// Writes are dated, and writing the same content to the same key again moves the date forward
+/// even though R2 keeps the `ETag` (storage interface §2.7, M5 X1-2). `wait` must let the store's
+/// clock pass more than one second, since S3 dates `head` in whole seconds.
+pub async fn writes_record_their_modification_time(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    wait: &(dyn Fn() + Sync),
+) -> CheckResult {
+    let dir = format!("{prefix}/dated/");
+    let key = format!("{dir}object");
+    put(store, &key, b"same", WriteCondition::Unconditional).await?;
+    let (first_head, first_listed) = dates(store, &dir, &key).await?;
+    assert!(first_head > 0, "dated after 1970");
+
+    wait();
+    put(store, &key, b"same", WriteCondition::Unconditional).await?;
+    let (second_head, second_listed) = dates(store, &dir, &key).await?;
+    assert!(
+        second_head > first_head,
+        "head date moves forward: {first_head} -> {second_head}"
+    );
+    assert!(
+        second_listed > first_listed,
+        "listing date moves forward: {first_listed} -> {second_listed}"
+    );
+    cleanup(store, &[key]).await
+}
+
+/// Relative key and size of every listed object, with `prefix/` taken off the front.
+fn relative(prefix: &str, listed: &[ObjectInfo]) -> CheckResult<Vec<(String, u64)>> {
+    let lead = format!("{prefix}/");
+    listed
+        .iter()
+        .map(|object| {
+            let key = object
+                .key
+                .strip_prefix(&lead)
+                .ok_or_else(|| format!("{} is outside {lead}", object.key))?;
+            Ok((key.to_owned(), object.size))
+        })
+        .collect()
+}
+
+/// `list` matches whole path segments, returns every depth below the prefix in byte order with
+/// sizes, refuses a prefix that is not empty and does not end with `/`, and sees writes and
+/// deletes at once (storage interface §2.6).
+pub async fn listing_matches_whole_segments(store: &dyn ObjectStore, prefix: &str) -> CheckResult {
+    let names = [
+        "vaults/a/manifest",
+        "vaults/b/manifest",
+        "vaults/b/x/deep",
+        "vaultsx/a/manifest",
+        "vaults",
+        "blobs/1/ab/k1",
+        "blobs/1/ab/k10",
+        "blobs/1/abc/k2",
+    ];
+    let mut keys = Vec::new();
+    for name in names {
+        let key = format!("{prefix}/{name}");
+        // Each body is the name itself, so sizes tell the objects apart.
+        put(store, &key, name.as_bytes(), WriteCondition::Unconditional).await?;
+        keys.push(key);
+    }
+    let sized = |name: &str| (name.to_owned(), u64::try_from(name.len()).unwrap_or(0));
+
+    let vaults = store.list(&format!("{prefix}/vaults/")).await?;
+    assert_eq!(
+        relative(prefix, &vaults)?,
+        [
+            sized("vaults/a/manifest"),
+            sized("vaults/b/manifest"),
+            sized("vaults/b/x/deep"),
+        ],
+        "whole segment, every depth, byte order; not `vaults` or `vaultsx/`"
+    );
+    let ab = store.list(&format!("{prefix}/blobs/1/ab/")).await?;
+    assert_eq!(
+        relative(prefix, &ab)?,
+        [sized("blobs/1/ab/k1"), sized("blobs/1/ab/k10")],
+        "not `blobs/1/abc/`"
+    );
+    for empty in ["vault/", "blobs/1/a/", "nothing-here/"] {
+        let listed = store.list(&format!("{prefix}/{empty}")).await?;
+        assert!(listed.is_empty(), "{empty} lists nothing: {listed:?}");
+    }
+    for bad in [format!("{prefix}/vaults"), prefix.to_owned()] {
+        let result = store.list(&bad).await;
+        assert!(
+            matches!(result, Err(StorageError::Other(_))),
+            "a prefix without a trailing slash is refused: {bad} -> {result:?}"
+        );
+    }
+
+    let late = format!("{prefix}/vaults/c/manifest");
+    put(store, &late, b"late", WriteCondition::Unconditional).await?;
+    let listed = store.list(&format!("{prefix}/vaults/")).await?;
+    assert!(
+        listed.iter().any(|object| object.key == late),
+        "a finished write is listed at once"
+    );
+    store.delete_batch(std::slice::from_ref(&late)).await?;
+    let listed = store.list(&format!("{prefix}/vaults/")).await?;
+    assert!(
+        listed.iter().all(|object| object.key != late),
+        "a finished delete is gone from the listing at once"
+    );
+    cleanup(store, &keys).await
+}
+
+/// More than one listing page and one `DeleteObjects` request (1,000 keys each) come back whole
+/// and in order, and one `delete_batch` call removes them all (storage interface §2.6, §2.8).
+pub async fn listing_and_deleting_go_past_a_thousand_keys(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    count: usize,
+) -> CheckResult {
+    let dir = format!("{prefix}/many/");
+    let keys: Vec<String> = (0..count).map(|index| format!("{dir}{index:05}")).collect();
+    // Write 32 at a time so a real bucket finishes in reasonable time.
+    for chunk in keys.chunks(32) {
+        let mut writes = JoinSet::new();
+        for key in chunk {
+            let store = Arc::clone(&store);
+            let key = key.clone();
+            writes.spawn(async move {
+                put(store.as_ref(), &key, b"x", WriteCondition::Unconditional).await
+            });
+        }
+        while let Some(write) = writes.join_next().await {
+            write??;
+        }
+    }
+
+    let listed: Vec<String> = store
+        .list(&dir)
+        .await?
+        .into_iter()
+        .map(|object| object.key)
+        .collect();
+    assert!(
+        listed == keys,
+        "{} keys listed whole and in order",
+        keys.len()
+    );
+
+    let mut doomed = keys.clone();
+    doomed.push(format!("{prefix}/never-existed"));
+    store.delete_batch(&doomed).await?;
+    let left = store.list(&dir).await?;
+    assert!(
+        left.is_empty(),
+        "one call removes them all: {} left",
+        left.len()
+    );
+    Ok(())
 }

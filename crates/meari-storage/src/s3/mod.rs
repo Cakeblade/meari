@@ -9,9 +9,10 @@ pub use config::{S3Config, SecretString};
 use std::fmt;
 
 use async_trait::async_trait;
-use futures_util::TryStreamExt as _;
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use meari_core::storage::{
-    ByteStream, ETag, HeadMeta, MAX_MANIFEST_BYTES, ObjectStore, StorageError, WriteCondition,
+    ByteStream, ETag, HeadMeta, MAX_MANIFEST_BYTES, ObjectInfo, ObjectStore, StorageError,
+    WriteCondition,
 };
 use object_store::aws::AmazonS3;
 use object_store::path::Path;
@@ -135,19 +136,53 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
-        for key in keys {
-            let path = object_path(key)?;
-            if let Err(error) = self.blobs.delete(&path).await {
-                match map_error(error, Operation::Delete) {
-                    StorageError::NotFound => {}
-                    error @ (StorageError::PreconditionFailed
-                    | StorageError::TransientNetwork(_)
-                    | StorageError::Unauthorized(_)
-                    | StorageError::Other(_)) => return Err(error),
+        let paths = keys
+            .iter()
+            .map(|key| object_path(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut results = self
+            .blobs
+            .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
+        let mut first_error = None;
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => {
+                    first_error.get_or_insert_with(|| map_error(error, Operation::Delete));
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        let path = if prefix.is_empty() {
+            None
+        } else {
+            let path = prefix
+                .strip_suffix('/')
+                .ok_or_else(|| StorageError::Other("list prefix must end with '/'".to_owned()))?;
+            Some(object_path(path)?)
+        };
+        let mut stream = self.blobs.list(path.as_ref());
+        let mut objects = Vec::new();
+        while let Some(meta) = stream
+            .try_next()
+            .await
+            .map_err(|error| map_error(error, Operation::List))?
+        {
+            // Path parsing can strip delimiters from a noncanonical prefix.
+            if meta.location.as_ref().starts_with(prefix) {
+                objects.push(ObjectInfo {
+                    key: meta.location.to_string(),
+                    size: meta.size,
+                    last_modified_ms: meta.last_modified.timestamp_millis(),
+                });
+            }
+        }
+        objects.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        objects.dedup_by(|left, right| left.key == right.key);
+        Ok(objects)
     }
 }
 
@@ -156,9 +191,11 @@ fn object_path(key: &str) -> Result<Path, StorageError> {
 }
 
 fn head_meta(meta: object_store::ObjectMeta) -> Result<HeadMeta, StorageError> {
+    let last_modified_ms = meta.last_modified.timestamp_millis();
     Ok(HeadMeta {
         etag: required_etag(meta.e_tag)?,
         size: meta.size,
+        last_modified_ms: (last_modified_ms > 0).then_some(last_modified_ms),
     })
 }
 

@@ -21,7 +21,8 @@ use meari_core::model::{
 };
 use meari_core::policy::SafetyThresholds;
 use meari_core::storage::{
-    ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectStore, StorageError, WriteCondition,
+    ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectInfo, ObjectStore, StorageError,
+    WriteCondition,
 };
 use meari_engine::daemon::runtime::{
     DaemonContext, DaemonError, PollRequests, RuntimeConfig, run_daemon, run_vault,
@@ -335,6 +336,11 @@ impl ObjectStore for StoreProbe {
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.check()?;
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.check()?;
+        self.inner.list(prefix).await
     }
 }
 

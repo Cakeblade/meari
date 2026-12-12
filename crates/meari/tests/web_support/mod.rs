@@ -40,7 +40,8 @@ use meari_core::model::{
 };
 use meari_core::policy::SafetyThresholds;
 use meari_core::storage::{
-    ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectStore, StorageError, WriteCondition,
+    ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectInfo, ObjectStore, StorageError,
+    WriteCondition,
 };
 use meari_engine::daemon::runtime::{DaemonContext, PollRequests, RuntimeConfig};
 use meari_engine::daemon::watch::{ChangeSender, EventSource, WatchError, Watching};
@@ -1216,5 +1217,9 @@ impl ObjectStore for GateStore {
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
     }
 }

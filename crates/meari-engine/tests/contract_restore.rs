@@ -20,7 +20,9 @@ use meari_core::builtin::DefaultConflictNamer;
 use meari_core::index::RemoteIdentity;
 use meari_core::model::{EntryKey, ManifestEntry, TrashEntry, VaultManifest, manifest_object_key};
 use meari_core::policy::SafetyThresholds;
-use meari_core::storage::{ByteStream, ETag, HeadMeta, ObjectStore, StorageError, WriteCondition};
+use meari_core::storage::{
+    ByteStream, ETag, HeadMeta, ObjectInfo, ObjectStore, StorageError, WriteCondition,
+};
 use meari_engine::restore::{
     RestoreError, RestoreOptions, RestoreReport, RestoreStatus, TrashRef, plan_restore,
 };
@@ -202,6 +204,10 @@ impl ObjectStore for ProbeStore {
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
     }
 }
 

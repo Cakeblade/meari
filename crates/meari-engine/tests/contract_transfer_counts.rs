@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use meari_core::api::ActiveTransfers;
-use meari_core::storage::{ByteStream, ETag, HeadMeta, ObjectStore, StorageError, WriteCondition};
+use meari_core::storage::{
+    ByteStream, ETag, HeadMeta, ObjectInfo, ObjectStore, StorageError, WriteCondition,
+};
 use meari_engine::sync::{RoundControl, TransferLimits};
 use meari_storage::memory::InMemoryObjectStore;
 use round_support::{Device, TestResult};
@@ -110,6 +112,10 @@ impl ObjectStore for GateStore {
 
     async fn delete_batch(&self, keys: &[String]) -> Result<(), StorageError> {
         self.inner.delete_batch(keys).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.inner.list(prefix).await
     }
 }
 
