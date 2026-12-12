@@ -117,25 +117,38 @@ pub trait ConflictNamer: Send + Sync {
 
 ## 4. 휴지통 및 가비지 컬렉션 판정기 (`GcPlanner`)
 
-버킷 내 모든 볼트의 장부를 받아 삭제 가능한 고아 블롭과 휴지통 경고 여부를 계산한다.
+버킷 내 모든 볼트의 장부와 버킷의 블롭 목록을 받아, 걷어 낼 휴지통 항목과 지울 수 있는 블롭을 계산한다. 원격 입출력은 하지 않는다(실행 절차는 daemon §8, M5).
 
 ```rust
+/// `blobs/` 나열에서 정규 블롭 키로 역파싱된 객체 하나 (M5)
+pub struct BlobListing {
+    pub hash: TaggedHash,
+    pub last_modified_ms: i64,
+}
+
 pub struct GcPlanInput<'a> {
     pub all_vault_manifests: &'a [VaultManifestView],
-    pub now_ms: i64,
+    pub blobs: &'a [BlobListing],
+    /// 원격 시각(Unix ms). 로컬 시계가 아니다(daemon §8 임대).
+    pub remote_now_ms: i64,
     pub retention_ms: i64,
-    pub trash_warn_bytes: u64,
-    pub trash_warn_count: usize,
+    pub grace_ms: i64,
 }
 
 pub struct GcPlanOutput {
-    pub expired_orphan_blobs: Vec<TaggedHash>, // 어디에서도 참조되지 않아 즉시 DELETE 가능한 블롭
-    pub pruned_trash_entries_per_vault: Vec<(String, Vec<TrashEntry>)>, // 만료 항목을 걷어낸 새 휴지통 목록
-    pub threshold_warning: Option<TrashWarning>, // 용량·개수 초과 시 알림 발송 정보
+    /// 만료 항목을 걷어 낸 새 휴지통 목록. 줄어드는 볼트만, 볼트 id 오름차순.
+    pub pruned_trash_entries_per_vault: Vec<(String, Vec<TrashEntry>)>,
+    /// 어느 장부도 가리키지 않고 유예가 지난 블롭. 오름차순, 중복 없음.
+    pub deletable_blobs: Vec<TaggedHash>,
 }
 
 pub trait GcPlanner: Send + Sync {
     fn plan_gc(&self, input: GcPlanInput<'_>) -> GcPlanOutput;
 }
 ```
-* **참조 안전성 불변식:** 어느 볼트의 활성 목록(`entries`)이나 미만료 휴지통(`trash`) 중 단 한 곳이라도 참조 중인 `TaggedHash`는 절대 `expired_orphan_blobs`에 포함되어서는 안 된다.
+* **만료:** 휴지통 항목은 `deleted_at_ms + retention_ms <= remote_now_ms`(더하기는 포화)이면 만료다. 걷어 낸 목록은 남는 항목을 원래 순서대로 둔다.
+* **보호 집합:** 입력의 모든 장부에서 파일 항목(`entries`)의 `blob_hash`와 휴지통(`trash`)의 **모든** 항목의 `blob_hash`다. **만료 여부를 따지지 않는다.** 아직 장부에서 빠지지 않은 휴지통 항목은 만료됐어도 블롭을 지키게 하려는 것이다(정리 커밋이 실패한 볼트, 복원의 블롭 확인 재사용, daemon §7).
+* **지울 수 있는 블롭:** `blobs`에 있고, 보호 집합에 없고, `last_modified_ms > 0`이며, `remote_now_ms - last_modified_ms >= grace_ms`인 것(빼기는 포화, 미래 시각이면 지우지 않음).
+* **두 번 부르기:** 실행기는 먼저 처음 읽은 장부와 빈 `blobs`로 불러 걷어 낼 휴지통을 얻고, 정리 커밋 뒤 다시 나열해 읽은 장부와 실제 블롭 목록으로 다시 불러 지울 블롭을 얻는다. 정리 목록과 지울 블롭 목록이 한 판정에서 서로 엇갈리지 않게 하려는 것이다.
+* **임계치 경고는 판정기에 없다(M5):** 휴지통 크기·개수는 볼트마다 라운드 기록에서 잰다(daemon, M5-e).
+* **참조 안전성 불변식:** 입력 장부 중 단 한 곳이라도 항목이나 휴지통(만료 포함)에서 가리키는 `TaggedHash`, 유예 안의 블롭, 수정 시각이 0 이하인 블롭은 절대 `deletable_blobs`에 들어가지 않는다.

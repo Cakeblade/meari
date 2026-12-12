@@ -178,6 +178,28 @@ struct TrashEntry {
   * 블롭은 복사하지 않고 같은 해시를 그대로 가리킨다.
   * 원래 수정 시각을 모르므로 `mtime_ns = deleted_at_ms × 1,000,000`(포화 곱)이다.
   * 같은 내용이 이미 그 자리에 있어 복원하지 않은 항목(`already_present`)은 휴지통에 남는다.
+* **휴지통 정리 (M5):** GC는 보관 기한이 지난 휴지통 항목을 걷어 낸 장부를 커밋한다. `entries`는 바꾸지 않는다([daemon/interface.md](./modules/daemon/interface.md) §8).
+
+### ③ 원격 정리 객체 (M5)
+GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에는 나오지 않는다.
+
+* **임대 (`gc/lease`):** UTF-8 JSON. 시각은 모두 원격 시각(Unix ms, [daemon/interface.md](./modules/daemon/interface.md) §8 "원격 시각")이다.
+  ```json
+  {
+    "format": 1,
+    "state": "running",
+    "holder": "pc-a",
+    "acquired_at_ms": 1765500000000,
+    "duration_ms": 3600000,
+    "last_completed_at_ms": 1765413600000,
+    "last_completed_by": "pc-b"
+  }
+  ```
+  * `state`는 `"running"`(판이 도는 중)이나 `"idle"`(끝남)이다. `idle`이면 `acquired_at_ms`·`duration_ms`는 지난 판의 값이고 살아 있는 임대로 보지 않는다.
+  * `last_completed_at_ms`·`last_completed_by`는 아직 완료된 판이 없으면 `null`이다.
+  * **모르는 꼴이면 돌지 않는다:** 해석할 수 없거나 `format`이 1보다 크면 그 판을 하지 않고 보고한다. 새 형식의 임대를 옛 실행 파일이 덮어쓰지 않게 하려는 것이다.
+  * 지우지 않는다. 버킷당 하나뿐이다.
+* **원격 시각 탐침 (`gc/probe/<기기 이름>`):** 본문은 짧은 고정 문자열이다. 쓴 뒤 `HEAD`의 `Last-Modified`를 원격 시각으로 읽는다. 기기마다 하나이고 지우지 않는다. 기기 이름에는 `/`를 쓸 수 없으므로 키가 한 구간이다.
 
 ---
 
