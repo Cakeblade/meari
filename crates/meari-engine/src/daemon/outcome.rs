@@ -152,6 +152,8 @@ pub fn round_record(result: &Result<SyncReport, EngineError>, at_ms: i64) -> Opt
                     detail: CONFLICT_COPY_DETAIL.to_owned(),
                 })
                 .collect(),
+            // M5-e-02 measures the trash against the daemon's limits.
+            trash: None,
         },
         SyncOutcome::NeedsApproval { reasons, token } => RoundRecord::NeedsApproval {
             at_ms,

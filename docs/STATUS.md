@@ -116,7 +116,7 @@
      * [완료] M5-b GC 판정 확장: 새 `GcPlanInput`·`GcPlanOutput`·`BlobListing`(임계치 경고 제거), 보호 집합은 항목 ∪ 휴지통 전체, 원격 시각 기준 유예, 키 역파싱(`parse_blob_object_key`·`parse_manifest_object_key`). 계약 시험 11개(불변식 20가지 조합 포함). 워크스페이스 테스트 561개(Windows)·555개(Linux). 결과는 plans/M5.md "M5-b 진행 결과"
      * [완료] M5-c 업로드 중복 제거 규칙: 커밋 시도의 원격 장부(항목·휴지통)가 가리키는 해시만 건너뛰고, 업로드 전 `head`를 없앰. 3자 경합 재현 시험 포함 계약 시험 4개. 기존 시험 둘의 게이트를 블롭 `PUT`으로 옮김. 워크스페이스 테스트 565개(Windows)·559개(Linux). 결과는 plans/M5.md "M5-c 진행 결과"
      * [완료] M5-d GC 실행기 `meari_engine::gc`: 설계 승인(2026-12-12). 원격 시각 탐침, `gc/lease` 임대, 장부 나열·읽기(나열된 장부의 `NotFound`는 일시적 막힘), 볼트별 `IfMatch` 휴지통 정리, 다시 나열, 블롭 판정, 묶음 지우기(임대 `ETag`·남은 시간·시계 차이·묶음 상한·취소 확인), 미리 보기. 계약 시험 36개(`contract_gc_lease` 17·`contract_gc_run` 19). d-01 커밋 `065467b`. 결과는 plans/M5.md "M5-d-01 진행 결과"·"M5-d-02 진행 결과"
-     * M5-e 스키마 v3, 데몬 GC 루프·임계치 이슈, `approve_gc`·`meari gc` ← 진행 중. 설계 승인(2026-12-13, plans/M5.md "M5-e 설계"): e-01 스키마 v3·라운드 기록의 휴지통 판정·결재 일반화, e-02 휴지통 측정·`Collector`와 휴지통 비우기·데몬 GC 루프, e-03 `approve_gc` 화면·CLI·`meari gc`·인자
+     * M5-e 스키마 v3, 데몬 GC 루프·임계치 이슈, `approve_gc`·`meari gc` ← 진행 중. 설계 승인(2026-12-13, plans/M5.md "M5-e 설계"): e-01 스키마 v3·라운드 기록의 휴지통 판정·결재 일반화, e-02 엔진의 휴지통 측정·임계치·`Collector`와 휴지통 비우기, e-03 데몬 GC 루프, e-04 `approve_gc` 화면·CLI·`meari gc`·인자(2026-12-13 e-02를 둘로 나눔). e-01 완료: `meari-core` 계약(`TrashCheck`·`IssueCounts`·`IssueInbox` 확장), 스키마 v3 이전과 백업, 휴지통 한도 이슈 전이, `approve_gc` 결재. 계약 시험 20개(`contract_index_v3`). 워크스페이스 테스트 622개(Windows), `meari-index` 59개(Linux). 결과는 plans/M5.md "M5-e-01 진행 결과"
      * M5-f 로그 회전, `blocked` 이슈
      * M5-g 실제 환경 확인
 

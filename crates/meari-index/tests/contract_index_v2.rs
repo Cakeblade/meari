@@ -97,6 +97,7 @@ fn completed(at_ms: i64, copies: &[&str]) -> RoundRecord {
                 detail: format!("conflict copy {path}"),
             })
             .collect(),
+        trash: None,
     }
 }
 
@@ -607,7 +608,8 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     assert_eq!(old.approval_token, None);
     assert!(!old.approval_requested);
     drop(index);
-    assert_eq!(raw_user_version(&path)?, 2);
+    // M5-e: a v1 database goes on to the current version 3 (contract_index_v3.rs).
+    assert_eq!(raw_user_version(&path)?, 3);
 
     // The backup is a consistent v1 copy, including rows that were still in the WAL.
     assert_eq!(raw_user_version(&backup)?, 1);
@@ -622,7 +624,7 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     let before = std::fs::read(&backup)?;
     drop(SqliteStateIndex::open(&path)?);
     assert_eq!(std::fs::read(&backup)?, before);
-    assert_eq!(raw_user_version(&path)?, 2);
+    assert_eq!(raw_user_version(&path)?, 3);
     Ok(())
 }
 

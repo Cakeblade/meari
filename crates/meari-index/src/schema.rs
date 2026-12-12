@@ -21,6 +21,23 @@ CREATE UNIQUE INDEX idx_issues_open_target ON inbox_issues (vault_id, kind, targ
 
 pub(crate) const MIGRATE_V1_SQL: &str = v2_schema_sql!();
 
+macro_rules! v3_schema_sql {
+    () => {
+        r"
+ALTER TABLE vaults ADD COLUMN trash_state INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE blocked_paths (
+    vault_id TEXT NOT NULL REFERENCES vaults(vault_id) ON DELETE CASCADE,
+    path     TEXT NOT NULL,
+    reason   INTEGER NOT NULL,
+    PRIMARY KEY (vault_id, path)
+) WITHOUT ROWID;
+"
+    };
+}
+
+pub(crate) const MIGRATE_V2_SQL: &str = v3_schema_sql!();
+
 pub const INITIAL_SCHEMA_SQL: &str = concat!(
     r"
 CREATE TABLE IF NOT EXISTS vaults (
@@ -63,5 +80,6 @@ CREATE TABLE IF NOT EXISTS inbox_issues (
     resolved    INTEGER NOT NULL DEFAULT 0
 );
 ",
-    v2_schema_sql!()
+    v2_schema_sql!(),
+    v3_schema_sql!()
 );

@@ -229,6 +229,7 @@ async fn conflict_copies_are_acknowledged_and_holds_are_approved() -> TestResult
             copy_path: "b (pc-b).txt".to_owned(),
             detail: CONFLICT_COPY_DETAIL.to_owned(),
         }],
+        trash: None,
     };
     device.index()?.record_round(VAULT, &copies)?;
     let conflict = open_issue(&device, IssueKind::Conflict)?;

@@ -59,7 +59,8 @@ pub struct VaultRecord {
 /// 끝난 라운드 하나의 기록 (M3). `record_round`가 한 트랜잭션으로 반영한다
 pub enum RoundRecord {
     /// 라운드가 끝까지 돌았다(`SyncOutcome::Completed`)
-    Completed { at_ms: i64, conflict_copies: Vec<ConflictCopyRecord> },
+    Completed { at_ms: i64, conflict_copies: Vec<ConflictCopyRecord>,
+                trash: Option<TrashCheck> },   // M5: None이면 휴지통을 재지 않았다(CLI sync). 휴지통 상태를 바꾸지 않는다
     /// 승인이 필요해 무변경으로 멈췄다(`SyncOutcome::NeedsApproval`)
     NeedsApproval { at_ms: i64, token: String, target_path: String, detail: String },
     /// 오류로 끝났다
@@ -68,6 +69,12 @@ pub enum RoundRecord {
 
 pub struct ConflictCopyRecord {
     pub copy_path: String,               // 이 기기가 만든 충돌 사본의 볼트 상대 경로
+    pub detail: String,
+}
+
+/// 라운드가 잰 휴지통이 데몬의 한도를 넘는지와 이슈 설명 (M5, 데몬이 만든다. §6 `round_record`)
+pub struct TrashCheck {
+    pub over_limit: bool,
     pub detail: String,
 }
 ```
@@ -156,6 +163,12 @@ pub struct InboxIssue {
     pub resolution: Option<IssueResolution>,  // None이면 열림
 }
 
+/// 상태 API용 이슈 수 (M5). 한 문장으로 읽어 두 값이 같은 순간을 가리킨다
+pub struct IssueCounts {
+    pub unresolved: usize,               // 열린 이슈 수
+    pub latest_issue_id: Option<i64>,    // 열린 것과 닫힌 것을 합쳐 가장 큰 이슈 번호. 이슈가 없으면 None
+}
+
 pub trait IssueInbox: Send + Sync {
     /// 이슈 목록, 최근 것부터. include_resolved가 거짓이면 열린 것만
     fn list_issues(&self, include_resolved: bool) -> Result<Vec<InboxIssue>, IndexError>;
@@ -163,13 +176,24 @@ pub trait IssueInbox: Send + Sync {
     /// 이슈 하나. 없으면 Ok(None)
     fn get_issue(&self, issue_id: i64) -> Result<Option<InboxIssue>, IndexError>;
 
-    /// 열린 보류 이슈에 결재를 요청한다(이미 요청돼 있으면 그대로 성공)
+    /// 열린 보류 이슈(approve_sync)나 열린 휴지통 한도 이슈(approve_gc, M5)에 결재를 요청한다
+    /// (이미 요청돼 있으면 그대로 성공)
     fn request_approval(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 
-    /// 결재가 요청된 열린 보류 이슈들 (데몬 우편함)
+    /// 결재가 요청된 열린 보류 이슈들, 오래된 것부터 (볼트 루프의 우편함)
     fn pending_approvals(&self) -> Result<Vec<InboxIssue>, IndexError>;
 
-    /// 모든 결재 요청을 지우고 지운 개수를 돌려준다 (데몬 시작)
+    /// M5: 결재가 요청된 열린 휴지통 한도 이슈들, 오래된 것부터 (GC 루프의 우편함)
+    fn pending_gc_approvals(&self) -> Result<Vec<InboxIssue>, IndexError>;
+
+    /// M5: 휴지통을 비운 뒤 부른다. 열려 있으면 Completed로 닫는다(결재 요청도 지움).
+    /// 휴지통 상태(`trash_state`)는 건드리지 않는다
+    fn complete_gc_approval(&self, issue_id: i64) -> Result<(), IndexError>;
+
+    /// M5: 열린 이슈 수와 가장 큰 이슈 번호 (상태 API)
+    fn issue_counts(&self) -> Result<IssueCounts, IndexError>;
+
+    /// 두 종류의 결재 요청을 모두 지우고 지운 개수를 돌려준다 (데몬 시작)
     fn clear_approval_requests(&self) -> Result<usize, IndexError>;
 
     /// 보류가 아닌 열린 이슈를 확인 처리한다
@@ -180,7 +204,7 @@ pub trait IssueInbox: Send + Sync {
 새 오류(M3):
 - `IndexError::IssueNotFound(i64)`
 - `IndexError::IssueClosed { issue_id, resolution, replaced_by: Option<i64> }`: `replaced_by`는 대체된 보류 이슈일 때 그 볼트에서 지금 열려 있는 보류 이슈의 id다.
-- `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류가 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하려 할 때.
+- `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류도 휴지통 한도도 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하거나, 휴지통 한도가 아닌 이슈로 `complete_gc_approval`을 부를 때.
 
 ### 성능 및 동작 계약
 1. **직속 리스팅 격리:** `list_dir`은 하위 손자 디렉터리를 순회해서는 안 되며, 결과 건수(`k`)에 비례하는 시간(`O(log N + k)` 이하) 안에 응답해야 한다.
@@ -192,35 +216,55 @@ pub trait IssueInbox: Send + Sync {
    * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 구분자는 모든 OS에서 `/`와 `\`이고 빈 구성 요소는 무시한다. 비교 전에 Windows 확장 경로 접두어를 벗긴다: `\\?\` 다음이 드라이브 문자면(`\\?\C:\…`) 접두어를 떼고, `\\?\UNC\server\…`는 `\\server\…`로 본다. 그 밖의 `\\?\…`는 그대로 둔다. Windows에서는 구성 요소를 유니코드 소문자로 바꿔 대소문자를 무시하고, 다른 OS에서는 구분한다. 저장하는 값은 받은 그대로다.
    * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
 5. **미등록 볼트:** `list_entries`·`apply_batch`는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
-6. **SQLite 파일 DB (M2, M3에서 v2):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
+6. **SQLite 파일 DB (M2, M3에서 v2, M5에서 v3):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
    * **스키마 버전**은 `PRAGMA user_version`으로 관리한다([data-spec.md](../../data-spec.md) §3).
-     * 0(새 DB)이면 v2 스키마를 만들고 2로 설정한다.
-     * 1이면 `VACUUM INTO` 백업 뒤 v2로 옮긴다.
-     * 2면 그대로 연다.
-     * 2보다 크면 "더 새 버전이 만든 DB"로 열기를 거부한다(`IndexError::Backend`).
+     * 0(새 DB)이면 v3 스키마를 만들고 3으로 설정한다.
+     * 1이면 v1 백업 → v2 → v2 백업 → v3로 이어 옮긴다.
+     * 2면 v2 백업 뒤 v3로 옮긴다.
+     * 3이면 그대로 연다.
+     * 3보다 크면 "더 새 버전이 만든 DB"로 열기를 거부한다(`IndexError::Backend`).
+     * 백업은 단계마다 `VACUUM INTO`로 만든다. 한 단계를 커밋하면 돌아가지 않고 다음 단계로 이어 간다.
    * **쓰기 트랜잭션은 모두 `IMMEDIATE`(M3):** WAL에서 읽기로 시작한 트랜잭션을 쓰기로 올릴 때 다른 프로세스가 먼저 썼으면, `busy_timeout`을 거치지 않고 바로 `SQLITE_BUSY`가 난다. 데몬과 CLI가 같은 DB에 쓰기 때문이다.
 7. **라운드 기록 (`record_round`, M3):** 한 트랜잭션 안에서 아래를 반영한다. 미등록 볼트면 `VaultNotFound`.
    * `Completed`:
      * 상태를 `Synced`로, `last_synced_at_ms`를 `at_ms`로 두고 `last_error`를 지운다.
      * 그 볼트의 열린 보류 이슈가 있으면 `Completed`로 닫고 결재 요청을 지운다. CLI `sync --accept`로 풀었거나 원인이 사라진 경우도 이 경로다.
      * 충돌 사본마다 `Conflict` 이슈를 연다. 같은 경로의 열린 충돌 이슈가 이미 있으면 새로 열지 않는다.
+     * **휴지통 (M5):** `trash`가 `Some(check)`이면 볼트의 휴지통 상태(`vaults.trash_state`, 0: 알리지 않음, 1: 한도를 넘어 이슈를 열었음)를 아래 표대로 바꾼다. `None`이면 그대로다.
+
+       | `over_limit` | `trash_state` | 하는 일 |
+       |---|---|---|
+       | 참 | 0 | `TrashThreshold` 이슈를 연다(`target_path = ""`, `detail_msg = check.detail`, `created_at_ms = at_ms`). `trash_state = 1` |
+       | 참 | 1 | 아무것도 하지 않는다. 열린 이슈는 그대로이고, 확인한 이슈는 다시 열지 않는다 |
+       | 거짓 | 1 | 그 볼트의 열린 `TrashThreshold` 이슈가 있으면 `Completed`로 닫는다(결재 요청도 지움). `trash_state = 0` |
+       | 거짓 | 0 | 아무것도 하지 않는다 |
+       * 이슈를 열 때 같은 (볼트, 종류, 대상)의 열린 이슈가 이미 있으면 새로 열지 않고 실패하지도 않는다(충돌 사본과 같다). 기록이 실패하면 볼트 루프가 볼트 잠금을 쥔 채 다시 쓰기 때문이다(§6 "밀린 기록").
    * `NeedsApproval`:
      * 상태를 `Hold`로 두고 `last_error`를 지운다(오류가 아니다).
      * 열린 보류 이슈가 없으면 연다(`approval_token` = 토큰, `created_at_ms` = `at_ms`).
      * 열린 보류 이슈의 토큰이 같으면 그대로 둔다(결재 요청도 유지).
      * 토큰이 다르면 옛 이슈를 `Superseded`로 닫고(결재 요청도 함께 사라진다) 새 이슈를 연다.
    * `Failed`: `last_error`만 바꾼다. 상태와 이슈는 그대로다(결재 요청도 유지되어 다음 시도에서 다시 쓴다).
+   * `NeedsApproval`과 `Failed`는 휴지통 상태를 바꾸지 않는다(M5).
    * `last_etag`와 `entries`는 건드리지 않는다(`apply_batch`의 몫).
 8. **이슈 보관함 (`IssueInbox`, M3):**
    * **불변 행:** 이슈 행은 만든 뒤 내용(종류·대상·내용·토큰)을 바꾸지 않는다. 바뀌는 것은 해결 상태와 결재 요청뿐이다. 그래서 이슈 id로 결재하면 언제나 그 이슈를 본 사람이 본 토큰이 승인된다.
-   * **불변식:** 볼트마다 열린 보류 이슈는 하나이고, 같은 (볼트, 종류, 대상)의 열린 이슈는 하나다(부분 유일 인덱스로 DB가 강제한다).
+   * **불변식:** 볼트마다 열린 보류 이슈는 하나이고, 같은 (볼트, 종류, 대상)의 열린 이슈는 하나다(부분 유일 인덱스로 DB가 강제한다). 휴지통 한도 이슈는 대상이 `""`이므로 볼트마다 열린 것이 하나다.
+   * **결재 요청 값(`requested_action`, M5):** 보류는 1(`approve_sync`), 휴지통 한도는 2(`approve_gc`)다. `InboxIssue.approval_requested`는 어느 값이든 참이다(동작은 종류가 정한다).
    * **`request_approval`:**
-     * 열린 보류 이슈에만 된다. 닫힌 이슈는 `IssueClosed`이고, 대체된 경우 `replaced_by`에 지금 열린 보류 이슈 id를 담는다.
-     * 보류가 아닌 이슈는 `IssueActionNotAllowed`.
-     * 데몬이 켜져 있는지는 호출자(CLI)가 확인한다(데몬이 꺼져 있으면 부르지 않고 `meari sync --accept`를 안내).
-   * **`acknowledge`:** 열린 비보류 이슈를 `Acknowledged`로 닫는다. 보류 이슈는 `IssueActionNotAllowed`(보류는 결재하거나 원인을 없애야 풀린다). 닫힌 이슈는 `IssueClosed`.
+     * 열린 보류 이슈와 열린 휴지통 한도 이슈(M5)에만 된다. 닫힌 이슈는 `IssueClosed`이고, 대체된 경우 `replaced_by`에 지금 열린 보류 이슈 id를 담는다.
+     * 그 밖의 종류는 `IssueActionNotAllowed`.
+     * 데몬이 켜져 있는지는 호출자(CLI)가 확인한다. 데몬이 꺼져 있으면 부르지 않고, 보류는 `meari sync --accept`를, 휴지통 한도는 `meari daemon`을 먼저 띄우라고 안내한다.
+   * **`pending_approvals`(볼트 루프)와 `pending_gc_approvals`(GC 루프, M5):** 각각 결재가 요청된 열린 보류 이슈와 열린 휴지통 한도 이슈만 돌려준다. 순서는 `issue_id` 오름차순이다.
+   * **`complete_gc_approval`(M5):** GC 루프가 그 볼트의 휴지통을 비운 뒤 부른다.
+     * 검사 순서: 없는 이슈는 `IssueNotFound` → 휴지통 한도 이슈가 아니면(닫혔어도) `IssueActionNotAllowed` → 이미 닫혔으면 아무것도 하지 않고 성공한다(비우는 사이 사람이 확인했을 수 있다).
+     * 열려 있으면 `Completed`로 닫고 결재 요청을 지운다.
+     * **`trash_state`는 건드리지 않는다.** 비우기 전에 장부를 읽고 비운 뒤에 기록한 라운드는 옛 휴지통을 "넘음"으로 보고한다. 상태가 0이면 이슈가 다시 열린다. 상태를 1로 두면, 비운 뒤 장부를 읽은 다음 라운드가 "아래"를 재서 0으로 되돌린다(GC 루프가 그 볼트의 폴링을 요청한다).
+   * **`issue_counts`(M5):** 열린 이슈 수와, 열린 것과 닫힌 것을 합쳐 가장 큰 `issue_id`를 한 문장으로 읽는다.
+   * **`clear_approval_requests`:** 두 종류의 결재 요청을 모두 지운다.
+   * **`acknowledge`:** 열린 비보류 이슈를 `Acknowledged`로 닫고 결재 요청을 지운다. 보류 이슈는 `IssueActionNotAllowed`(보류는 결재하거나 원인을 없애야 풀린다). 닫힌 이슈는 `IssueClosed`. 휴지통 한도 이슈는 결재 요청 중이어도 확인할 수 있다(요청을 거둔다). `trash_state`는 1로 남아 같은 넘침으로 다시 열리지 않는다.
    * **목록 순서:** `list_issues`는 `issue_id` 내림차순이다.
-   * **검사 순서:** `request_approval`과 `acknowledge`는 같은 순서로 검사한다: 없음(`IssueNotFound`) → 닫힘(`IssueClosed`) → 허용되지 않는 동작(`IssueActionNotAllowed`). M4에서 HTTP 상태 코드로 옮길 때 같은 상황이 같은 오류가 된다.
+   * **검사 순서:** `request_approval`과 `acknowledge`는 같은 순서로 검사한다: 없음(`IssueNotFound`) → 닫힘(`IssueClosed`) → 허용되지 않는 동작(`IssueActionNotAllowed`). M4에서 HTTP 상태 코드로 옮길 때 같은 상황이 같은 오류가 된다. `complete_gc_approval`은 사람이 부르지 않으므로 위 자체 순서를 따른다.
 
 ---
 

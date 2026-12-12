@@ -26,7 +26,8 @@ pub enum IndexError {
         resolution: IssueResolution,
         replaced_by: Option<i64>,
     },
-    /// Approving an issue that is not a hold, or acknowledging a hold.
+    /// The action does not fit the issue's kind: approving an issue that is neither a hold nor a
+    /// trash threshold, acknowledging a hold, or completing a GC approval of another kind.
     #[error("issue #{issue_id} ({kind:?}) does not allow this action")]
     IssueActionNotAllowed { issue_id: i64, kind: IssueKind },
     #[error("index backend error: {0}")]
@@ -124,6 +125,9 @@ pub enum RoundRecord {
     Completed {
         at_ms: i64,
         conflict_copies: Vec<ConflictCopyRecord>,
+        /// The trash the round measured against the daemon's limits. `None` when the round did
+        /// not measure it (CLI `sync`); the vault's trash state then stays as it is.
+        trash: Option<TrashCheck>,
     },
     /// The round stopped unchanged and needs approval of `token`.
     NeedsApproval {
@@ -134,6 +138,13 @@ pub enum RoundRecord {
     },
     /// The round ended with an error.
     Failed { message: String },
+}
+
+/// Whether a round's trash is over the daemon's limits, and the issue text if it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashCheck {
+    pub over_limit: bool,
+    pub detail: String,
 }
 
 /// A conflict copy this device created, recorded as a `Conflict` issue.
@@ -181,6 +192,15 @@ pub struct InboxIssue {
     pub approval_requested: bool,
     /// `None` while the issue is open.
     pub resolution: Option<IssueResolution>,
+}
+
+/// Issue numbers for the status API, read in one statement so both describe the same moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssueCounts {
+    /// Open issues.
+    pub unresolved: usize,
+    /// Largest issue id, open or closed; `None` when there are no issues.
+    pub latest_issue_id: Option<i64>,
 }
 
 /// Swappable local index contract optimized for `O(log N)` point lookups and
@@ -254,15 +274,30 @@ pub trait IssueInbox: Send + Sync {
     /// Looks up one issue; `Ok(None)` when it does not exist.
     fn get_issue(&self, issue_id: i64) -> Result<Option<InboxIssue>, IndexError>;
 
-    /// Requests approval of an open hold issue. Succeeds unchanged when already requested.
+    /// Requests approval of an open hold issue (`approve_sync`) or an open trash threshold issue
+    /// (`approve_gc`). Succeeds unchanged when already requested.
     fn request_approval(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 
-    /// Open hold issues with an approval request, oldest first.
+    /// Open hold issues with an approval request, oldest first (the vault loops' mailbox).
     fn pending_approvals(&self) -> Result<Vec<InboxIssue>, IndexError>;
 
-    /// Clears every approval request and returns how many there were.
+    /// Open trash threshold issues with an approval request, oldest first (the GC loop's
+    /// mailbox).
+    fn pending_gc_approvals(&self) -> Result<Vec<InboxIssue>, IndexError>;
+
+    /// Called after the trash of the issue's vault was emptied: closes the issue as `Completed`
+    /// if it is still open, together with its approval request, and succeeds unchanged if it is
+    /// already closed. Leaves the vault's trash state as it is. Fails with `IssueNotFound` for a
+    /// missing issue, then `IssueActionNotAllowed` when it is not a trash threshold issue.
+    fn complete_gc_approval(&self, issue_id: i64) -> Result<(), IndexError>;
+
+    /// Open issue count and largest issue id, for the status API.
+    fn issue_counts(&self) -> Result<IssueCounts, IndexError>;
+
+    /// Clears every approval request of both kinds and returns how many there were.
     fn clear_approval_requests(&self) -> Result<usize, IndexError>;
 
-    /// Closes an open issue that is not a hold as acknowledged.
+    /// Closes an open issue that is not a hold as acknowledged. A trash threshold issue can be
+    /// acknowledged while its approval is requested, which withdraws the request.
     fn acknowledge(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 }

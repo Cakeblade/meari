@@ -232,6 +232,7 @@ fn round_results_become_index_records() {
                     detail: CONFLICT_COPY_DETAIL.to_owned(),
                 },
             ],
+            trash: None,
         })
     );
 

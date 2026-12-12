@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use meari_core::index::{
     ConflictCopyRecord, IndexError, IndexMutation, IssueResolution, RemoteIdentity, RoundRecord,
-    SearchQuery, StateIndex, VaultRecord, VaultState,
+    SearchQuery, StateIndex, TrashCheck, VaultRecord, VaultState,
 };
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash};
 use rusqlite::types::Value;
@@ -17,11 +17,11 @@ use rusqlite::{
     Connection, Params, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
 
-use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL};
+use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL};
 
 mod inbox;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const ENTRY_COLUMNS: &str =
     "parent_dir, name, is_dir, base_hash, local_hash, size, mtime_ns, sync_status";
@@ -91,29 +91,29 @@ impl SqliteStateIndex {
 fn initialize_schema(conn: &mut Connection) -> Result<(), IndexError> {
     loop {
         let version = schema_version(conn)?;
-        match version {
-            0 => {}
-            1 => backup_v1(conn)?,
+        let (next_version, sql) = match version {
+            0 => (SCHEMA_VERSION, INITIAL_SCHEMA_SQL),
+            1 => (2, MIGRATE_V1_SQL),
+            2 => (SCHEMA_VERSION, MIGRATE_V2_SQL),
             SCHEMA_VERSION => return Ok(()),
             value => return Err(unsupported_schema_version(value)),
+        };
+        if version != 0 {
+            backup_schema(conn, version)?;
         }
 
         let transaction = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
-        let sql = match schema_version(&transaction)? {
-            0 => INITIAL_SCHEMA_SQL,
-            1 if version == 1 => MIGRATE_V1_SQL,
-            // Another process initialized a v1 database; back it up before migrating it.
-            1 => continue,
-            SCHEMA_VERSION => return Ok(()),
-            value => return Err(unsupported_schema_version(value)),
-        };
+        // If another opener migrated first, restart so the next step gets its own backup.
+        if schema_version(&transaction)? != version {
+            continue;
+        }
         transaction.execute_batch(sql).map_err(backend)?;
         transaction
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .pragma_update(None, "user_version", next_version)
             .map_err(backend)?;
-        return transaction.commit().map_err(backend);
+        transaction.commit().map_err(backend)?;
     }
 }
 
@@ -122,11 +122,11 @@ fn schema_version(conn: &Connection) -> Result<i64, IndexError> {
         .map_err(backend)
 }
 
-fn backup_v1(conn: &Connection) -> Result<(), IndexError> {
+fn backup_schema(conn: &Connection, version: i64) -> Result<(), IndexError> {
     let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
         return Ok(());
     };
-    let backup = with_name_suffix(Path::new(path), ".v1-backup");
+    let backup = with_name_suffix(Path::new(path), &format!(".v{version}-backup"));
 
     // Hold the write lock on another connection so concurrent opens wait for the backup to finish
     // and VACUUM can read the WAL on this connection outside a transaction.
@@ -135,7 +135,7 @@ fn backup_v1(conn: &Connection) -> Result<(), IndexError> {
     let lock = lock_conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(backend)?;
-    if schema_version(&lock)? == 1 {
+    if schema_version(&lock)? == version {
         vacuum_backup(conn, &backup)?;
     }
     lock.commit().map_err(backend)
@@ -284,7 +284,14 @@ impl StateIndex for SqliteStateIndex {
                 RoundRecord::Completed {
                     at_ms,
                     conflict_copies,
-                } => record_completed(transaction, vault_id, *at_ms, conflict_copies),
+                    trash,
+                } => record_completed(
+                    transaction,
+                    vault_id,
+                    *at_ms,
+                    conflict_copies,
+                    trash.as_ref(),
+                ),
                 RoundRecord::NeedsApproval {
                     at_ms,
                     token,
@@ -325,6 +332,7 @@ fn record_completed(
     vault_id: &str,
     at_ms: i64,
     conflict_copies: &[ConflictCopyRecord],
+    trash: Option<&TrashCheck>,
 ) -> Result<(), IndexError> {
     transaction
         .execute(
@@ -338,6 +346,45 @@ fn record_completed(
     for copy in conflict_copies {
         inbox::insert_conflict(transaction, vault_id, at_ms, copy)?;
     }
+    if let Some(check) = trash {
+        record_trash_check(transaction, vault_id, at_ms, check)?;
+    }
+    Ok(())
+}
+
+fn record_trash_check(
+    transaction: &Transaction<'_>,
+    vault_id: &str,
+    at_ms: i64,
+    check: &TrashCheck,
+) -> Result<(), IndexError> {
+    let trash_state: i64 = transaction
+        .query_row(
+            "SELECT trash_state FROM vaults WHERE vault_id = ?1",
+            [vault_id],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    match (check.over_limit, trash_state) {
+        (true, 0) => inbox::insert_trash_threshold(transaction, vault_id, at_ms, &check.detail)?,
+        (false, 1) => {
+            if let Some(issue) = inbox::open_trash_threshold(transaction, vault_id)? {
+                inbox::close_issue(transaction, issue.issue_id, IssueResolution::Completed)?;
+            }
+        }
+        (true, 1) | (false, 0) => return Ok(()),
+        (_, value) => {
+            return Err(IndexError::Backend(format!(
+                "invalid trash_state value: {value}"
+            )));
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE vaults SET trash_state = ?2 WHERE vault_id = ?1",
+            params![vault_id, i64::from(check.over_limit)],
+        )
+        .map_err(backend)?;
     Ok(())
 }
 
@@ -823,7 +870,7 @@ mod tests {
                 .map_err(backend)
             })
             .expect("table count");
-        assert_eq!(tables, 0, "opening version 2 must leave its schema intact");
+        assert_eq!(tables, 0, "opening version 3 must leave its schema intact");
     }
 
     #[test]
@@ -857,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_migrations_keep_a_v1_backup_in_a_quoted_path() {
+    fn concurrent_migrations_keep_both_backups_in_a_quoted_path() {
         let dir = tempfile::Builder::new()
             .prefix("meari's-")
             .tempdir()
@@ -867,9 +914,9 @@ mod tests {
         v1.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE vaults (state INTEGER);
+             CREATE TABLE vaults (vault_id TEXT PRIMARY KEY, state INTEGER);
              CREATE TABLE inbox_issues (vault_id TEXT, kind INTEGER, target_path TEXT, resolved INTEGER);
-             INSERT INTO vaults VALUES (1);
+             INSERT INTO vaults VALUES ('vault', 1);
              PRAGMA user_version = 1;",
         )
         .expect("v1 schema");
@@ -886,13 +933,16 @@ mod tests {
             second.expect("second open");
         });
 
-        assert_eq!(schema_version(&v1).expect("migrated version"), 2);
-        let backup = Connection::open(dir.path().join("state.db.v1-backup")).expect("backup");
-        assert_eq!(schema_version(&backup).expect("backup version"), 1);
-        let state: i64 = backup
-            .query_row("SELECT state FROM vaults", [], |row| row.get(0))
-            .expect("backed up state");
-        assert_eq!(state, 1);
+        assert_eq!(schema_version(&v1).expect("migrated version"), 3);
+        for (version, expected_state) in [(1, 1), (2, 0)] {
+            let backup = Connection::open(dir.path().join(format!("state.db.v{version}-backup")))
+                .expect("backup");
+            assert_eq!(schema_version(&backup).expect("backup version"), version);
+            let state: i64 = backup
+                .query_row("SELECT state FROM vaults", [], |row| row.get(0))
+                .expect("backed up state");
+            assert_eq!(state, expected_state);
+        }
     }
 
     #[test]
@@ -924,5 +974,31 @@ mod tests {
             .query_row("SELECT state FROM vaults", [], |row| row.get(0))
             .expect("state");
         assert_eq!(state, 1);
+    }
+
+    #[test]
+    fn failed_v3_migration_rolls_back_to_the_committed_v2_schema() {
+        let mut conn = Connection::open_in_memory().expect("connection");
+        conn.execute_batch(
+            "CREATE TABLE vaults (vault_id TEXT PRIMARY KEY, state INTEGER);
+             CREATE TABLE inbox_issues (vault_id TEXT, kind INTEGER, target_path TEXT, resolved INTEGER);
+             CREATE TABLE blocked_paths (occupied INTEGER);
+             PRAGMA user_version = 1;",
+        )
+        .expect("v1 schema with a conflicting table");
+
+        assert!(matches!(
+            super::initialize_schema(&mut conn),
+            Err(IndexError::Backend(_))
+        ));
+        assert_eq!(schema_version(&conn).expect("version"), 2);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('vaults') WHERE name = 'trash_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column count");
+        assert_eq!(columns, 0);
     }
 }

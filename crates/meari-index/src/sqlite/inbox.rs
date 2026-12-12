@@ -1,5 +1,5 @@
 use meari_core::index::{
-    ConflictCopyRecord, InboxIssue, IndexError, IssueInbox, IssueKind, IssueResolution,
+    ConflictCopyRecord, InboxIssue, IndexError, IssueCounts, IssueInbox, IssueKind, IssueResolution,
 };
 use rusqlite::{Connection, Params, Row, Transaction, params};
 
@@ -28,16 +28,18 @@ impl IssueInbox for SqliteStateIndex {
         self.with_write_transaction(|transaction| {
             let issue = require_issue(transaction, issue_id)?;
             require_open(transaction, &issue)?;
-            if issue.kind != IssueKind::MassChangeHold {
-                return Err(action_not_allowed(&issue));
-            }
+            let action = match issue.kind {
+                IssueKind::MassChangeHold => 1,
+                IssueKind::TrashThreshold => 2,
+                IssueKind::Conflict | IssueKind::Blocked => return Err(action_not_allowed(&issue)),
+            };
             if issue.approval_requested {
                 return Ok(issue);
             }
             transaction
                 .execute(
-                    "UPDATE inbox_issues SET requested_action = 1 WHERE issue_id = ?1",
-                    [issue_id],
+                    "UPDATE inbox_issues SET requested_action = ?2 WHERE issue_id = ?1",
+                    params![issue_id, action],
                 )
                 .map_err(backend)?;
             require_issue(transaction, issue_id)
@@ -50,6 +52,47 @@ impl IssueInbox for SqliteStateIndex {
              WHERE kind = 3 AND resolved = 0 AND requested_action = 1 ORDER BY issue_id ASC"
         );
         self.with_connection(|conn| query_issues(conn, &sql))
+    }
+
+    fn pending_gc_approvals(&self) -> Result<Vec<InboxIssue>, IndexError> {
+        let sql = format!(
+            "SELECT {ISSUE_COLUMNS} FROM inbox_issues
+             WHERE kind = 4 AND resolved = 0 AND requested_action = 2 ORDER BY issue_id ASC"
+        );
+        self.with_connection(|conn| query_issues(conn, &sql))
+    }
+
+    fn complete_gc_approval(&self, issue_id: i64) -> Result<(), IndexError> {
+        self.with_write_transaction(|transaction| {
+            let issue = require_issue(transaction, issue_id)?;
+            if issue.kind != IssueKind::TrashThreshold {
+                return Err(action_not_allowed(&issue));
+            }
+            if issue.resolution.is_some() {
+                return Ok(());
+            }
+            close_issue(transaction, issue_id, IssueResolution::Completed)
+        })
+    }
+
+    fn issue_counts(&self) -> Result<IssueCounts, IndexError> {
+        self.with_connection(|conn| {
+            let (unresolved, latest_issue_id): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM inbox_issues WHERE resolved = 0),
+                            (SELECT MAX(issue_id) FROM inbox_issues)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(backend)?;
+            let unresolved = usize::try_from(unresolved).map_err(|error| {
+                IndexError::Backend(format!("unresolved issue count out of range: {error}"))
+            })?;
+            Ok(IssueCounts {
+                unresolved,
+                latest_issue_id,
+            })
+        })
     }
 
     fn clear_approval_requests(&self) -> Result<usize, IndexError> {
@@ -129,6 +172,16 @@ pub(super) fn open_hold(
     query_issue(conn, &sql, [vault_id])
 }
 
+pub(super) fn open_trash_threshold(
+    conn: &Connection,
+    vault_id: &str,
+) -> Result<Option<InboxIssue>, IndexError> {
+    let sql = format!(
+        "SELECT {ISSUE_COLUMNS} FROM inbox_issues WHERE vault_id = ?1 AND kind = 4 AND resolved = 0"
+    );
+    query_issue(conn, &sql, [vault_id])
+}
+
 fn query_issue(
     conn: &Connection,
     sql: &str,
@@ -166,7 +219,7 @@ fn kind_from_code(code: i64) -> Result<IssueKind, IndexError> {
 fn approval_from_code(code: Option<i64>) -> Result<bool, IndexError> {
     match code {
         None => Ok(false),
-        Some(1) => Ok(true),
+        Some(1 | 2) => Ok(true),
         Some(value) => Err(IndexError::Backend(format!(
             "invalid requested_action value: {value}"
         ))),
@@ -219,6 +272,23 @@ pub(super) fn insert_conflict(
              VALUES (?1, 1, ?2, ?3, ?4)
              ON CONFLICT(vault_id, kind, target_path) WHERE resolved = 0 DO NOTHING",
             params![vault_id, copy.copy_path, copy.detail, at_ms],
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
+pub(super) fn insert_trash_threshold(
+    transaction: &Transaction<'_>,
+    vault_id: &str,
+    at_ms: i64,
+    detail: &str,
+) -> Result<(), IndexError> {
+    transaction
+        .execute(
+            "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
+             VALUES (?1, 4, '', ?2, ?3)
+             ON CONFLICT(vault_id, kind, target_path) WHERE resolved = 0 DO NOTHING",
+            params![vault_id, detail, at_ms],
         )
         .map_err(backend)?;
     Ok(())

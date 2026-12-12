@@ -307,6 +307,7 @@ impl Web {
                     copy_path: copy_path.to_owned(),
                     detail: format!("conflict copy {copy_path}"),
                 }],
+                trash: None,
             },
         )?;
         self.newest_open(id, IssueKind::Conflict)
