@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use meari_core::storage::{ETag, StorageError, WriteCondition};
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,21 @@ impl GcRun<'_> {
             });
         }
         None
+    }
+
+    pub(super) async fn still_holds_lease(&self, held: &HeldLease) -> Result<bool, RunError> {
+        let meta = self
+            .control
+            .wait(self.engine.store.head(LEASE_KEY))
+            .await?
+            .map_err(GcError::from)?;
+        Ok(meta.is_some_and(|meta| meta.etag == held.etag))
+    }
+
+    pub(super) fn lease_expiring(&self, now: Duration) -> bool {
+        let usable_ms =
+            i128::from(self.options.lease_ms) - i128::from(self.options.lease_margin_ms);
+        self.time.local.elapsed_ms(now) >= usable_ms
     }
 
     pub(super) async fn release_lease(

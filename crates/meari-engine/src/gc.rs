@@ -1,5 +1,6 @@
 //! Remote garbage collection for a single bucket.
 
+mod blobs;
 mod lease;
 mod manifests;
 
@@ -9,14 +10,16 @@ use std::io::{self, Cursor};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use meari_core::model::VaultManifestView;
 use meari_core::names::{NameProblem, NameRules, check_name};
+use meari_core::policy::{BlobListing, GcPlanInput, GcPlanOutput};
 use meari_core::storage::{CodecError, ETag, ObjectStore, StorageError, WriteCondition};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::sync::SyncEngine;
 
-use self::lease::LeaseAcquisition;
+use self::lease::{HeldLease, LeaseAcquisition};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -225,8 +228,31 @@ impl From<GcError> for RunError {
 
 struct RunTime {
     remote_now_ms: i64,
-    _wall_ms: i64,
-    _monotonic: Duration,
+    local: ClockReading,
+}
+
+#[derive(Clone, Copy)]
+struct ClockReading {
+    wall_ms: i64,
+    monotonic: Duration,
+}
+
+impl ClockReading {
+    fn read(clock: &dyn GcClock) -> Self {
+        Self {
+            wall_ms: clock.wall_ms(),
+            monotonic: clock.monotonic(),
+        }
+    }
+
+    fn elapsed_ms(self, now: Duration) -> i128 {
+        i128::try_from(now.saturating_sub(self.monotonic).as_millis()).unwrap_or(i128::MAX)
+    }
+
+    fn drift_ms(self, now: Self) -> i128 {
+        let wall_elapsed_ms = i128::from(now.wall_ms) - i128::from(self.wall_ms);
+        (wall_elapsed_ms - self.elapsed_ms(now.monotonic)).abs()
+    }
 }
 
 struct GcRun<'a> {
@@ -302,7 +328,7 @@ impl SyncEngine {
             },
             GcMode::DryRun => None,
         };
-        let result = run.process_manifests(mode, report).await;
+        let result = run.collect_garbage(lease.as_ref(), report).await;
         if let Some(lease) = lease
             && !matches!(&result, Ok(GcOutcome::Stopped(GcStop::LeaseLost)))
         {
@@ -341,8 +367,60 @@ impl SyncEngine {
             .ok_or(GcError::ProbeUndated)?;
         Ok(RunTime {
             remote_now_ms,
-            _wall_ms: control.clock.wall_ms(),
-            _monotonic: control.clock.monotonic(),
+            local: ClockReading::read(control.clock.as_ref()),
+        })
+    }
+}
+
+impl GcRun<'_> {
+    async fn collect_garbage(
+        &self,
+        lease: Option<&HeldLease>,
+        report: &mut GcReport,
+    ) -> Result<GcOutcome, RunError> {
+        let mut snapshot = self.list_and_read_manifests(report).await?;
+        if lease.is_some() {
+            self.prune_manifests(snapshot.readable, &mut snapshot.blocks, report)
+                .await?;
+            self.control.check_cancelled()?;
+            if !snapshot.blocks.is_empty() {
+                return Ok(GcOutcome::DeletionBlocked(
+                    snapshot.blocks.into_values().collect(),
+                ));
+            }
+            snapshot = self.list_and_read_manifests(report).await?;
+        }
+        self.control.check_cancelled()?;
+        let manifests: Vec<_> = snapshot
+            .readable
+            .into_iter()
+            .map(|(view, _)| view)
+            .collect();
+        if lease.is_none() {
+            report.pruned = self.preview_pruning(&manifests);
+        }
+        if !snapshot.blocks.is_empty() {
+            return Ok(GcOutcome::DeletionBlocked(
+                snapshot.blocks.into_values().collect(),
+            ));
+        }
+
+        let candidates = self.plan_blob_deletion(&manifests, report).await?;
+        self.control.check_cancelled()?;
+        if let Some(lease) = lease {
+            self.delete_blobs(lease, &candidates, report).await
+        } else {
+            Ok(GcOutcome::Completed)
+        }
+    }
+
+    fn plan_gc(&self, manifests: &[VaultManifestView], blobs: &[BlobListing]) -> GcPlanOutput {
+        self.engine.gc_planner.plan_gc(GcPlanInput {
+            all_vault_manifests: manifests,
+            blobs,
+            remote_now_ms: self.time.remote_now_ms,
+            retention_ms: self.options.retention_ms,
+            grace_ms: self.options.grace_ms,
         })
     }
 }
@@ -399,6 +477,10 @@ fn log_run(outcome: &str, report: &GcReport) {
         outcome,
         manifests = report.manifests,
         pruned = report.pruned.len(),
+        blobs_listed = report.blobs_listed,
+        deletable = report.deletable,
+        deleted = report.deleted,
+        deleted_bytes = report.deleted_bytes,
         "GC run finished"
     );
 }

@@ -176,6 +176,8 @@ pub struct HookStore {
     inner: Arc<dyn ObjectStore>,
     hooks: Mutex<Vec<(Event, Hook)>>,
     fail_gets: Mutex<HashMap<String, Fail>>,
+    fail_blob_heads: Mutex<Option<Fail>>,
+    partial_delete: Mutex<Option<usize>>,
     reject_commits: Mutex<HashSet<String>>,
     lose_reply_once: Mutex<HashSet<String>>,
     vault_lists: AtomicUsize,
@@ -196,6 +198,8 @@ impl HookStore {
             inner,
             hooks: Mutex::new(Vec::new()),
             fail_gets: Mutex::new(HashMap::new()),
+            fail_blob_heads: Mutex::new(None),
+            partial_delete: Mutex::new(None),
             reject_commits: Mutex::new(HashSet::new()),
             lose_reply_once: Mutex::new(HashSet::new()),
             vault_lists: AtomicUsize::new(0),
@@ -214,6 +218,19 @@ impl HookStore {
     /// Every `get_stream` of `key` fails with `fail` from now on.
     pub fn fail_get(&self, key: &str, fail: Fail) -> TestResult {
         guard(&self.fail_gets)?.insert(key.to_owned(), fail);
+        Ok(())
+    }
+
+    /// Every `head` of a blob key fails with `fail` from now on.
+    pub fn fail_blob_heads(&self, fail: Fail) -> TestResult {
+        *guard(&self.fail_blob_heads)? = Some(fail);
+        Ok(())
+    }
+
+    /// The next `delete_batch` deletes only its first `applied` keys and then fails, as a
+    /// `DeleteObjects` reply that lists errors for some keys.
+    pub fn fail_next_delete(&self, applied: usize) -> TestResult {
+        *guard(&self.partial_delete)? = Some(applied);
         Ok(())
     }
 
@@ -269,6 +286,10 @@ impl ObjectStore for HookStore {
             self.fire(&Event::HeadLease).await?;
         } else if key.starts_with("blobs/") {
             self.fire(&Event::HeadBlob).await?;
+            let fail = *guard(&self.fail_blob_heads)?;
+            if let Some(fail) = fail {
+                return Err(fail.error());
+            }
         }
         self.inner.head(key).await
     }
@@ -316,6 +337,14 @@ impl ObjectStore for HookStore {
         self.fire(&Event::Delete).await?;
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         guard(&self.deleted)?.extend(keys.iter().cloned());
+        let partial = guard(&self.partial_delete)?.take();
+        if let Some(applied) = partial {
+            let done: Vec<String> = keys.iter().take(applied).cloned().collect();
+            self.inner.delete_batch(&done).await?;
+            return Err(StorageError::Other(
+                "injected partial delete failure".to_owned(),
+            ));
+        }
         self.inner.delete_batch(keys).await
     }
 

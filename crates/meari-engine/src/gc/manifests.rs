@@ -5,19 +5,18 @@ use std::sync::Arc;
 use meari_core::model::{
     TrashEntry, VAULT_INDEX_KEY, VaultManifestView, manifest_object_key, parse_manifest_object_key,
 };
-use meari_core::policy::GcPlanInput;
 use meari_core::storage::{CodecError, ETag, MAX_MANIFEST_BYTES, StorageError, WriteCondition};
 use tokio::io::AsyncReadExt as _;
 
 use crate::sync::manifest::ManifestError;
 
-use super::{GcBlock, GcError, GcMode, GcOutcome, GcReport, GcRun, RunError};
+use super::{GcBlock, GcError, GcReport, GcRun, RunError};
 
 const MAX_PRUNE_ATTEMPTS: usize = 3;
 
-struct ManifestSnapshot {
-    readable: Vec<(VaultManifestView, ETag)>,
-    blocks: BTreeMap<String, GcBlock>,
+pub(super) struct ManifestSnapshot {
+    pub(super) readable: Vec<(VaultManifestView, ETag)>,
+    pub(super) blocks: BTreeMap<String, GcBlock>,
 }
 
 enum ManifestRead {
@@ -33,27 +32,7 @@ enum PruneResult {
 }
 
 impl GcRun<'_> {
-    pub(super) async fn process_manifests(
-        &self,
-        mode: GcMode,
-        report: &mut GcReport,
-    ) -> Result<GcOutcome, RunError> {
-        let ManifestSnapshot {
-            readable,
-            mut blocks,
-        } = self.list_and_read_manifests(report).await?;
-        if mode == GcMode::Run {
-            self.prune_manifests(readable, &mut blocks, report).await?;
-        }
-        self.control.check_cancelled()?;
-        if blocks.is_empty() {
-            Ok(GcOutcome::Completed)
-        } else {
-            Ok(GcOutcome::DeletionBlocked(blocks.into_values().collect()))
-        }
-    }
-
-    async fn list_and_read_manifests(
+    pub(super) async fn list_and_read_manifests(
         &self,
         report: &mut GcReport,
     ) -> Result<ManifestSnapshot, RunError> {
@@ -157,7 +136,7 @@ impl GcRun<'_> {
         ))
     }
 
-    async fn prune_manifests(
+    pub(super) async fn prune_manifests(
         &self,
         mut readable: Vec<(VaultManifestView, ETag)>,
         blocks: &mut BTreeMap<String, GcBlock>,
@@ -186,17 +165,24 @@ impl GcRun<'_> {
         Ok(())
     }
 
-    fn plan_pruning(&self, manifests: &[VaultManifestView]) -> Vec<(String, Vec<TrashEntry>)> {
-        self.engine
-            .gc_planner
-            .plan_gc(GcPlanInput {
-                all_vault_manifests: manifests,
-                blobs: &[],
-                remote_now_ms: self.time.remote_now_ms,
-                retention_ms: self.options.retention_ms,
-                grace_ms: self.options.grace_ms,
+    pub(super) fn preview_pruning(&self, manifests: &[VaultManifestView]) -> Vec<(String, usize)> {
+        let trash_counts: BTreeMap<_, _> = manifests
+            .iter()
+            .map(|view| (view.vault_id.as_str(), view.manifest.trash.len()))
+            .collect();
+        self.plan_pruning(manifests)
+            .into_iter()
+            .filter_map(|(vault_id, remaining)| {
+                let removed = trash_counts
+                    .get(vault_id.as_str())?
+                    .saturating_sub(remaining.len());
+                Some((vault_id, removed))
             })
-            .pruned_trash_entries_per_vault
+            .collect()
+    }
+
+    fn plan_pruning(&self, manifests: &[VaultManifestView]) -> Vec<(String, Vec<TrashEntry>)> {
+        self.plan_gc(manifests, &[]).pruned_trash_entries_per_vault
     }
 
     async fn prune_manifest(
