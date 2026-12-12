@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::names::is_valid_vault_id;
+
 /// Object key for the lightweight remote vault directory index.
 pub const VAULT_INDEX_KEY: &str = "vaults/index.json";
 
@@ -120,10 +122,44 @@ pub fn blob_object_key(hash: &TaggedHash) -> String {
     format!("blobs/{}/{prefix}/{hex}", hash.algo)
 }
 
+/// Parses a canonical remote blob key for a supported hash algorithm.
+///
+/// GC skips keys for which this returns `None`.
+pub fn parse_blob_object_key(key: &str) -> Option<TaggedHash> {
+    let mut components = key.strip_prefix("blobs/")?.split('/');
+    let algo = components.next()?.parse::<u8>().ok()?;
+    let prefix = components.next()?;
+    let hex = components.next()?;
+    if components.next().is_some()
+        || !matches!(algo, hash_algo::BLAKE3 | hash_algo::SHA256)
+        || hex.len() != 64
+        || hex.get(..2)? != prefix
+    {
+        return None;
+    }
+
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let mut digest = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let digits = std::str::from_utf8(pair).ok()?;
+        digest.push(u8::from_str_radix(digits, 16).ok()?);
+    }
+    let parsed = TaggedHash::new(algo, digest);
+    (blob_object_key(&parsed) == key).then_some(parsed)
+}
+
 /// Returns the canonical remote object key for a vault manifest:
 /// `vaults/<vault_id>/manifest`.
 pub fn manifest_object_key(vault_id: &str) -> String {
     format!("vaults/{vault_id}/manifest")
+}
+
+/// Borrows the vault ID from a canonical remote manifest key.
+///
+/// GC does not delete keys for which this returns `None`, including the reserved vault index.
+pub fn parse_manifest_object_key(key: &str) -> Option<&str> {
+    let (vault_id, suffix) = key.strip_prefix("vaults/")?.split_once('/')?;
+    (suffix == "manifest" && is_valid_vault_id(vault_id)).then_some(vault_id)
 }
 
 /// Snapshot of a single file or directory used as input to the 3-way sync planner.

@@ -115,32 +115,38 @@ pub trait ConflictNamer: Send + Sync {
     fn resolve_name(&self, input: ConflictNameInput<'_>) -> String;
 }
 
-/// Warning emitted when remote logical trash exceeds configured size or count thresholds.
+/// A listed object with a canonical blob key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrashWarning {
-    pub total_bytes: u64,
-    pub total_count: usize,
+pub struct BlobListing {
+    pub hash: TaggedHash,
+    pub last_modified_ms: i64,
 }
 
 /// Input for cross-vault trash retention and orphan blob GC planning.
 #[derive(Clone, Debug)]
 pub struct GcPlanInput<'a> {
     pub all_vault_manifests: &'a [VaultManifestView],
-    pub now_ms: i64,
+    pub blobs: &'a [BlobListing],
+    /// Remote time in Unix milliseconds.
+    pub remote_now_ms: i64,
     pub retention_ms: i64,
-    pub trash_warn_bytes: u64,
-    pub trash_warn_count: usize,
+    pub grace_ms: i64,
 }
 
 /// Output of cross-vault GC planning.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcPlanOutput {
-    pub expired_orphan_blobs: Vec<TaggedHash>,
+    /// Remaining trash for vaults with expired entries, sorted by vault ID.
     pub pruned_trash_entries_per_vault: Vec<(String, Vec<TrashEntry>)>,
-    pub threshold_warning: Option<TrashWarning>,
+    /// Listed, unreferenced blobs past the grace period, sorted and deduplicated.
+    pub deletable_blobs: Vec<TaggedHash>,
 }
 
-/// Stateless reference-counting GC planner across all vaults in a bucket.
+/// Plans trash pruning and blob deletion from the supplied bucket snapshot without I/O.
+///
+/// All manifest references, including expired trash, protect blobs from deletion.
+/// Call with an empty listing to plan pruning, then re-read the manifests after
+/// committing the prunes and call with the blob listing to plan deletion.
 pub trait GcPlanner: Send + Sync {
     fn plan_gc(&self, input: GcPlanInput<'_>) -> GcPlanOutput;
 }
