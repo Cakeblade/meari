@@ -115,7 +115,7 @@
      * [완료] M5-a 저장소 나열·수정 시각·묶음 삭제: `ObjectStore::list`(구간 접두어), `HeadMeta.last_modified_ms`, S3 `DeleteObjects`, 메모리 저장소 시계 주입. 계약 시험 6개 + 실제 R2 3개, 시험용 래퍼 9개 위임. 워크스페이스 테스트 555개(Windows)·549개(Linux), 실제 R2 14개 통과. 결과는 plans/M5.md "M5-a 진행 결과"
      * [완료] M5-b GC 판정 확장: 새 `GcPlanInput`·`GcPlanOutput`·`BlobListing`(임계치 경고 제거), 보호 집합은 항목 ∪ 휴지통 전체, 원격 시각 기준 유예, 키 역파싱(`parse_blob_object_key`·`parse_manifest_object_key`). 계약 시험 11개(불변식 20가지 조합 포함). 워크스페이스 테스트 561개(Windows)·555개(Linux). 결과는 plans/M5.md "M5-b 진행 결과"
      * [완료] M5-c 업로드 중복 제거 규칙: 커밋 시도의 원격 장부(항목·휴지통)가 가리키는 해시만 건너뛰고, 업로드 전 `head`를 없앰. 3자 경합 재현 시험 포함 계약 시험 4개. 기존 시험 둘의 게이트를 블롭 `PUT`으로 옮김. 워크스페이스 테스트 565개(Windows)·559개(Linux). 결과는 plans/M5.md "M5-c 진행 결과"
-     * M5-d GC 실행기 ← 다음
+     * M5-d GC 실행기 ← 진행 중. 설계 승인(2026-12-12). d-01(임대·원격 시각·장부 나열과 읽기·휴지통 정리 커밋) 완료(시험 582개 Windows·576개 Linux). 다음은 d-02(블롭 지우기·미리 보기·취소). 결과는 plans/M5.md "M5-d-01 진행 결과"
      * M5-e 스키마 v3, 데몬 GC 루프·임계치 이슈, `approve_gc`·`meari gc`
      * M5-f 로그 회전, `blocked` 이슈
      * M5-g 실제 환경 확인

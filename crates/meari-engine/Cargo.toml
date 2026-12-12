@@ -14,6 +14,9 @@ blake3.workspace = true
 futures-util.workspace = true
 meari-core.workspace = true
 notify.workspace = true
+# The GC lease object is JSON (docs/data-spec.md §4 ③, plans/M5.md "M5-d 설계", user approved).
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }

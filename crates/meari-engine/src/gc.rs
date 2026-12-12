@@ -1,0 +1,404 @@
+//! Remote garbage collection for a single bucket.
+
+mod lease;
+mod manifests;
+
+use std::fmt;
+use std::future::Future;
+use std::io::{self, Cursor};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use meari_core::names::{NameProblem, NameRules, check_name};
+use meari_core::storage::{CodecError, ETag, ObjectStore, StorageError, WriteCondition};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use crate::sync::SyncEngine;
+
+use self::lease::LeaseAcquisition;
+
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+#[derive(Clone, Debug)]
+pub struct GcOptions {
+    pub device_name: String,
+    pub retention_ms: i64,
+    pub grace_ms: i64,
+    pub cooldown_ms: i64,
+    pub lease_ms: i64,
+    pub lease_margin_ms: i64,
+    pub batch_size: usize,
+    pub head_concurrency: usize,
+    pub clock_tolerance_ms: i64,
+    pub batch_limit_ms: i64,
+}
+
+impl GcOptions {
+    pub fn new(device_name: &str) -> Self {
+        Self {
+            device_name: device_name.to_owned(),
+            retention_ms: 30 * DAY_MS,
+            grace_ms: 7 * DAY_MS,
+            cooldown_ms: DAY_MS,
+            lease_ms: HOUR_MS,
+            lease_margin_ms: 5 * MINUTE_MS,
+            batch_size: 100,
+            head_concurrency: 8,
+            clock_tolerance_ms: 30_000,
+            batch_limit_ms: MINUTE_MS,
+        }
+    }
+
+    fn validate(&self) -> Result<(), GcError> {
+        if self.grace_ms < MINUTE_MS {
+            return Err(GcError::InvalidOptions(
+                "grace must be at least 60000 ms".to_owned(),
+            ));
+        }
+        if self.lease_ms <= self.lease_margin_ms
+            || self.lease_margin_ms < self.batch_limit_ms
+            || self.batch_limit_ms <= 0
+        {
+            return Err(GcError::InvalidOptions(
+                "lease duration must exceed the margin, which must cover a positive batch limit"
+                    .to_owned(),
+            ));
+        }
+        if self.batch_size == 0 || self.head_concurrency == 0 {
+            return Err(GcError::InvalidOptions(
+                "batch size and HEAD concurrency must be positive".to_owned(),
+            ));
+        }
+        if self.retention_ms < 0 || self.cooldown_ms < 0 || self.clock_tolerance_ms < 0 {
+            return Err(GcError::InvalidOptions(
+                "retention, cooldown, and clock tolerance must be nonnegative".to_owned(),
+            ));
+        }
+        check_name(&self.device_name, NameRules::Windows).map_err(|problem| {
+            GcError::InvalidDeviceName {
+                name: self.device_name.clone(),
+                problem,
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcTrigger {
+    Scheduled,
+    Forced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcMode {
+    Run,
+    DryRun,
+}
+
+/// Local clocks for measuring elapsed time and detecting wall clock jumps.
+pub trait GcClock: Send + Sync {
+    fn wall_ms(&self) -> i64;
+    fn monotonic(&self) -> Duration;
+}
+
+#[derive(Debug)]
+pub struct SystemGcClock {
+    start: Instant,
+}
+
+impl SystemGcClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemGcClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GcClock for SystemGcClock {
+    fn wall_ms(&self) -> i64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
+            Err(error) => i64::try_from(error.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
+        }
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.start.elapsed()
+    }
+}
+
+#[derive(Clone)]
+pub struct GcControl {
+    pub cancel: CancellationToken,
+    pub clock: Arc<dyn GcClock>,
+}
+
+impl fmt::Debug for GcControl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GcControl")
+            .field("cancel", &self.cancel)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GcOutcome {
+    Completed,
+    Skipped(GcSkip),
+    DeletionBlocked(Vec<GcBlock>),
+    Stopped(GcStop),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GcSkip {
+    LeaseHeld { holder: String },
+    LeaseContended,
+    Cooldown { last_completed_at_ms: i64 },
+    UnknownLease,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcStop {
+    LeaseLost,
+    LeaseExpiring,
+    ClockJump,
+    BatchTooSlow,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GcBlock {
+    UnknownKey(String),
+    UnreadableManifest { vault_id: String, transient: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcReport {
+    pub outcome: GcOutcome,
+    pub remote_now_ms: Option<i64>,
+    pub manifests: usize,
+    pub pruned: Vec<(String, usize)>,
+    pub prune_failed: Vec<String>,
+    pub blobs_listed: usize,
+    pub deletable: usize,
+    pub deletable_bytes: u64,
+    pub deleted: usize,
+    pub deleted_bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum GcError {
+    #[error("invalid GC options: {0}")]
+    InvalidOptions(String),
+    #[error("invalid device name {name:?}: {problem:?}")]
+    InvalidDeviceName { name: String, problem: NameProblem },
+    #[error("remote GC clock probe has no modification time")]
+    ProbeUndated,
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("manifest codec error: {0}")]
+    Codec(#[from] CodecError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+enum RunError {
+    Cancelled,
+    Failed(GcError),
+}
+
+impl From<GcError> for RunError {
+    fn from(error: GcError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+struct RunTime {
+    remote_now_ms: i64,
+    _wall_ms: i64,
+    _monotonic: Duration,
+}
+
+struct GcRun<'a> {
+    engine: &'a SyncEngine,
+    options: &'a GcOptions,
+    control: &'a GcControl,
+    time: RunTime,
+}
+
+impl SyncEngine {
+    /// Runs remote GC with the supplied trigger, mode, and cancellation token.
+    pub async fn run_gc(
+        &self,
+        options: &GcOptions,
+        trigger: GcTrigger,
+        mode: GcMode,
+        control: &GcControl,
+    ) -> Result<GcReport, GcError> {
+        let mut report = GcReport {
+            outcome: GcOutcome::Completed,
+            remote_now_ms: None,
+            manifests: 0,
+            pruned: Vec::new(),
+            prune_failed: Vec::new(),
+            blobs_listed: 0,
+            deletable: 0,
+            deletable_bytes: 0,
+            deleted: 0,
+            deleted_bytes: 0,
+        };
+        report.outcome = match self
+            .gc_run(options, trigger, mode, control, &mut report)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(RunError::Cancelled) => GcOutcome::Stopped(GcStop::Cancelled),
+            Err(RunError::Failed(error)) => {
+                log_run("error", &report);
+                return Err(error);
+            }
+        };
+        let outcome = match &report.outcome {
+            GcOutcome::Completed => "completed",
+            GcOutcome::Skipped(_) => "skipped",
+            GcOutcome::DeletionBlocked(_) => "deletion blocked",
+            GcOutcome::Stopped(_) => "stopped",
+        };
+        log_run(outcome, &report);
+        Ok(report)
+    }
+
+    async fn gc_run(
+        &self,
+        options: &GcOptions,
+        trigger: GcTrigger,
+        mode: GcMode,
+        control: &GcControl,
+        report: &mut GcReport,
+    ) -> Result<GcOutcome, RunError> {
+        options.validate()?;
+        let time = self.probe_gc_time(options, control).await?;
+        report.remote_now_ms = Some(time.remote_now_ms);
+        let run = GcRun {
+            engine: self,
+            options,
+            control,
+            time,
+        };
+        let lease = match mode {
+            GcMode::Run => match run.acquire_lease(trigger).await? {
+                LeaseAcquisition::Acquired(lease) => Some(lease),
+                LeaseAcquisition::Skipped(reason) => return Ok(GcOutcome::Skipped(reason)),
+            },
+            GcMode::DryRun => None,
+        };
+        let result = run.process_manifests(mode, report).await;
+        if let Some(lease) = lease
+            && !matches!(&result, Ok(GcOutcome::Stopped(GcStop::LeaseLost)))
+        {
+            let release = run.release_lease(lease, records_completion(&result)).await;
+            if result.is_ok() {
+                release?;
+            } else if release.is_err() {
+                tracing::warn!("failed to release GC lease");
+            }
+        }
+        result
+    }
+
+    async fn probe_gc_time(
+        &self,
+        options: &GcOptions,
+        control: &GcControl,
+    ) -> Result<RunTime, RunError> {
+        control.check_cancelled()?;
+        let key = format!("gc/probe/{}", options.device_name);
+        let probe = put_bytes(
+            self.store.as_ref(),
+            &key,
+            b"meari-gc\n".to_vec(),
+            WriteCondition::Unconditional,
+        )
+        .await;
+        control.check_cancelled()?;
+        probe?;
+        let meta = control
+            .wait(self.store.head(&key))
+            .await?
+            .map_err(GcError::from)?;
+        let remote_now_ms = meta
+            .and_then(|meta| meta.last_modified_ms)
+            .ok_or(GcError::ProbeUndated)?;
+        Ok(RunTime {
+            remote_now_ms,
+            _wall_ms: control.clock.wall_ms(),
+            _monotonic: control.clock.monotonic(),
+        })
+    }
+}
+
+fn records_completion(result: &Result<GcOutcome, RunError>) -> bool {
+    match result {
+        Ok(GcOutcome::Completed) => true,
+        Ok(GcOutcome::DeletionBlocked(blocks)) => !blocks.iter().any(|block| {
+            matches!(
+                block,
+                GcBlock::UnreadableManifest {
+                    transient: true,
+                    ..
+                }
+            )
+        }),
+        Ok(GcOutcome::Skipped(_) | GcOutcome::Stopped(_)) | Err(_) => false,
+    }
+}
+
+impl GcControl {
+    fn check_cancelled(&self) -> Result<(), RunError> {
+        if self.cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, RunError> {
+        let result = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(RunError::Cancelled),
+            result = work => result,
+        };
+        self.check_cancelled()?;
+        Ok(result)
+    }
+}
+
+async fn put_bytes(
+    store: &dyn ObjectStore,
+    key: &str,
+    bytes: Vec<u8>,
+    condition: WriteCondition,
+) -> Result<ETag, GcError> {
+    let size = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+    Ok(store
+        .put_stream(key, Box::pin(Cursor::new(bytes)), size, condition)
+        .await?)
+}
+
+fn log_run(outcome: &str, report: &GcReport) {
+    tracing::info!(
+        outcome,
+        manifests = report.manifests,
+        pruned = report.pruned.len(),
+        "GC run finished"
+    );
+}
