@@ -1,5 +1,5 @@
 //! Meari command line: vault registration, sync, daemon, dashboard, status, inbox, trash,
-//! and manifest inspection.
+//! garbage collection, and manifest inspection.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -20,6 +20,7 @@ mod config;
 mod daemon;
 mod dashboard;
 pub mod discovery;
+mod gc;
 mod inbox;
 mod inspect;
 mod paths;
@@ -60,12 +61,12 @@ pub trait Host {
     /// Looks up an environment variable (`std::env::var_os` in the real binary).
     fn var_os(&self, name: &str) -> Option<OsString>;
 
-    /// Builds the remote store for `sync`, `daemon`, `trash`, and `inspect-manifest --vault`.
+    /// Builds the remote store for `sync`, `daemon`, `gc`, `trash`, and `inspect-manifest --vault`.
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
 
-    /// Resolves when `meari daemon` should stop: Ctrl+C or Ctrl+Break on Windows (also closing
-    /// the console, logging off, or shutting down), SIGINT or SIGTERM on Linux. The default
-    /// never resolves.
+    /// Resolves when `meari daemon` or `meari gc` should stop: Ctrl+C or Ctrl+Break on Windows
+    /// (also closing the console, logging off, or shutting down), SIGINT or SIGTERM on Linux.
+    /// The default never resolves.
     fn shutdown_signal(&self) -> ShutdownSignal {
         Box::pin(std::future::pending())
     }
@@ -205,6 +206,7 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
             inspect::run(host, state_dir, input, stdout).await?;
         }
         Command::Daemon(input) => daemon::run(host, state_dir, &input).await?,
+        Command::Gc(input) => return gc::run(host, &input, stdout).await,
         Command::Dashboard { no_open } => dashboard::run(host, state_dir, no_open, stdout).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,
         Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,

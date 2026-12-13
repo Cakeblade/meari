@@ -1,20 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use meari_core::builtin::{
-    DefaultConflictNamer, DefaultGcPlanner, DefaultPathFilter, DefaultSyncPlanner,
-};
+use meari_core::builtin::{DefaultConflictNamer, DefaultPathFilter, DefaultSyncPlanner};
 use meari_core::index::{RemoteIdentity, RoundRecord, StateIndex as _};
 use meari_core::policy::SafetyThresholds;
 use meari_core::storage::ObjectStore;
 use meari_engine::daemon::outcome::round_record;
+use meari_engine::gc::Collector;
 use meari_engine::hasher::Blake3Hasher;
 use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_vault};
 use meari_engine::sync::{EngineError, SyncEngine, SyncOptions, SyncReport};
 use meari_index::sqlite::SqliteStateIndex;
-use meari_storage::codec::EnvelopeManifestCodec;
 
-use crate::{CommandResult, Host, config, paths, state, timestamp};
+use crate::{CommandResult, Host, config, gc, paths, state, timestamp};
 
 pub(super) async fn once(
     host: &dyn Host,
@@ -69,13 +67,18 @@ async fn prepare(
 }
 
 pub(super) fn engine(index: Arc<SqliteStateIndex>, store: Arc<dyn ObjectStore>) -> SyncEngine {
+    let Collector {
+        store,
+        codec,
+        gc_planner,
+    } = gc::collector(store);
     SyncEngine {
         store,
-        codec: Arc::new(EnvelopeManifestCodec::default()),
+        codec,
         index,
         planner: Arc::new(DefaultSyncPlanner::new(Arc::new(DefaultConflictNamer))),
         conflict_namer: Arc::new(DefaultConflictNamer),
-        gc_planner: Arc::new(DefaultGcPlanner),
+        gc_planner,
         hasher: Arc::new(Blake3Hasher::default()),
         path_filter: Arc::new(DefaultPathFilter),
     }

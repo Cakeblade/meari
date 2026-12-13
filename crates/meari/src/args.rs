@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, Error, Parser, Subcommand};
@@ -68,6 +69,8 @@ pub(super) enum Command {
     InspectManifest(Inspect),
     /// Start the background sync daemon.
     Daemon(Daemon),
+    /// Run one remote garbage collection now (ignores the daily cooldown).
+    Gc(Gc),
     /// Open the running daemon's dashboard.
     Dashboard {
         /// Print the login URL without opening a browser (for SSH tunnels).
@@ -125,6 +128,17 @@ pub(super) struct Daemon {
     /// HTTP port on 127.0.0.1 (1024 to 65535, or 0 to let the OS choose).
     #[arg(long, value_name = "PORT", default_value_t = DEFAULT_HTTP_PORT, value_parser = http_port)]
     pub(super) http_port: u16,
+    #[command(flatten)]
+    pub(super) gc_timing: GcTiming,
+    /// Interval between scheduled GC runs (at least 1m).
+    #[arg(long, value_name = "DURATION", default_value = "24h", value_parser = parse_gc_minute_duration)]
+    pub(super) gc_interval: Duration,
+    /// Raise a trash issue above this entry count.
+    #[arg(long, value_name = "N", default_value_t = 1_000, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(super) trash_limit_entries: u64,
+    /// Raise a trash issue above this total size (B, KiB, MiB, or GiB).
+    #[arg(long, value_name = "SIZE", default_value = "1GiB", value_parser = parse_size)]
+    pub(super) trash_limit_size: u64,
 }
 
 fn http_port(value: &str) -> Result<u16, String> {
@@ -132,6 +146,72 @@ fn http_port(value: &str) -> Result<u16, String> {
         Ok(port @ (0 | 1024..=u16::MAX)) => Ok(port),
         Ok(_) | Err(_) => Err("use 0 or a port between 1024 and 65535".to_owned()),
     }
+}
+
+#[derive(Args)]
+pub(super) struct Gc {
+    /// Preview trash removal and blob deletion.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+    #[command(flatten)]
+    pub(super) gc_timing: GcTiming,
+}
+
+#[derive(Args)]
+pub(super) struct GcTiming {
+    /// Keep trash entries for this duration (s, m, h, or d).
+    #[arg(long, value_name = "DURATION", default_value = "30d", value_parser = parse_duration)]
+    pub(super) trash_retention: Duration,
+    /// Minimum age of a blob before GC may delete it (at least 60s).
+    #[arg(long, value_name = "DURATION", default_value = "7d", value_parser = parse_gc_minute_duration)]
+    pub(super) gc_grace: Duration,
+}
+
+fn parse_gc_minute_duration(value: &str) -> Result<Duration, String> {
+    let duration = parse_duration(value)?;
+    if duration < Duration::from_secs(60) {
+        return Err("use a duration of at least 60s".to_owned());
+    }
+    Ok(duration)
+}
+
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let invalid = || "use a positive integer followed by s, m, h, or d".to_owned();
+    let (amount, unit) = amount_and_unit(value).ok_or_else(invalid)?;
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(invalid()),
+    };
+    amount
+        .checked_mul(seconds_per_unit)
+        .map(Duration::from_secs)
+        .filter(|duration| i64::try_from(duration.as_millis()).is_ok())
+        .ok_or_else(|| "duration must fit in i64 milliseconds".to_owned())
+}
+
+fn parse_size(value: &str) -> Result<u64, String> {
+    let invalid = || "use a positive integer followed by B, KiB, MiB, or GiB".to_owned();
+    let (amount, unit) = amount_and_unit(value).ok_or_else(invalid)?;
+    let bytes_per_unit = match unit {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return Err(invalid()),
+    };
+    amount
+        .checked_mul(bytes_per_unit)
+        .ok_or_else(|| "size must fit in u64 bytes".to_owned())
+}
+
+fn amount_and_unit(value: &str) -> Option<(u64, &str)> {
+    let unit_start = value.find(|character: char| !character.is_ascii_digit())?;
+    let (amount, unit) = value.split_at(unit_start);
+    let amount = amount.parse().ok()?;
+    (amount > 0).then_some((amount, unit))
 }
 
 #[derive(Args)]

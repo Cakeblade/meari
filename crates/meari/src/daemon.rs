@@ -9,6 +9,8 @@ use meari_core::api::{DISCOVERY_FILE, HttpDiscovery};
 use meari_core::builtin::DefaultPathFilter;
 use meari_core::index::RemoteIdentity;
 use meari_core::policy::SafetyThresholds;
+use meari_engine::daemon::gc_schedule::GcSchedule;
+use meari_engine::daemon::outcome::TrashLimits;
 use meari_engine::daemon::runtime::{
     DaemonContext, PollRequests, RuntimeConfig, run_daemon_with_lock,
 };
@@ -74,7 +76,19 @@ fn open_state_database(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
 }
 
 fn runtime_config(input: &Daemon) -> RuntimeConfig {
-    let mut config = RuntimeConfig::default();
+    let mut config = RuntimeConfig {
+        trash_limits: TrashLimits {
+            max_entries: input.trash_limit_entries,
+            max_bytes: input.trash_limit_size,
+        },
+        gc: Some(GcSchedule {
+            retention: input.gc_timing.trash_retention,
+            grace: input.gc_timing.gc_grace,
+            interval: input.gc_interval,
+            ..GcSchedule::default()
+        }),
+        ..RuntimeConfig::default()
+    };
     if let Some(seconds) = input.poll_interval {
         let interval = Duration::from_secs(seconds);
         config.schedule.poll_interval = interval;
@@ -213,13 +227,23 @@ async fn remove_discovery(state_dir: PathBuf, lock: LockGuard) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::GcTiming;
 
     fn options(poll_interval: Option<u64>, debounce: Option<u64>) -> Daemon {
+        let gc = GcSchedule::default();
+        let trash = TrashLimits::default();
         Daemon {
             poll_interval,
             debounce,
             log_file: None,
             http_port: meari_core::api::DEFAULT_HTTP_PORT,
+            gc_timing: GcTiming {
+                trash_retention: gc.retention,
+                gc_grace: gc.grace,
+            },
+            gc_interval: gc.interval,
+            trash_limit_entries: trash.max_entries,
+            trash_limit_size: trash.max_bytes,
         }
     }
 

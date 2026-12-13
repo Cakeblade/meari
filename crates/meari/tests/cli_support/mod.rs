@@ -40,6 +40,8 @@ pub struct OpenedStore {
 pub struct FakeHost {
     pub vars: HashMap<String, OsString>,
     pub store: Arc<InMemoryObjectStore>,
+    /// The store commands get instead of `store` when set (a wrapper over it).
+    pub serve: Option<Arc<dyn ObjectStore>>,
     pub opened: Mutex<Vec<OpenedStore>>,
     /// Cancelling it is the stop signal; `None` never signals.
     pub stop: Option<CancellationToken>,
@@ -73,6 +75,9 @@ impl Host for FakeHost {
             .lock()
             .map_err(|_| StorageError::Other("poisoned".to_owned()))?
             .push(opened);
+        if let Some(serve) = &self.serve {
+            return Ok(Arc::clone(serve));
+        }
         Ok(Arc::<InMemoryObjectStore>::clone(&self.store))
     }
 
@@ -153,9 +158,31 @@ pub async fn run_meari_until(
     argv: Vec<OsString>,
     stop: Option<CancellationToken>,
 ) -> TestResult<Output> {
+    run_host(store, None, vars, argv, stop).await
+}
+
+/// `run_meari_until`, but commands get `serve` (a wrapper over `store`) as their store.
+pub async fn run_meari_serving(
+    store: &Arc<InMemoryObjectStore>,
+    serve: Arc<dyn ObjectStore>,
+    vars: HashMap<String, OsString>,
+    argv: Vec<OsString>,
+    stop: Option<CancellationToken>,
+) -> TestResult<Output> {
+    run_host(store, Some(serve), vars, argv, stop).await
+}
+
+async fn run_host(
+    store: &Arc<InMemoryObjectStore>,
+    serve: Option<Arc<dyn ObjectStore>>,
+    vars: HashMap<String, OsString>,
+    argv: Vec<OsString>,
+    stop: Option<CancellationToken>,
+) -> TestResult<Output> {
     let host = FakeHost {
         vars,
         store: Arc::clone(store),
+        serve,
         opened: Mutex::new(Vec::new()),
         stop,
         browsed: Mutex::new(Vec::new()),
