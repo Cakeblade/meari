@@ -39,18 +39,19 @@ pub(super) async fn load_status(
 fn read_status(
     context: &WebContext,
 ) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
-    let issues = read_issues(context, true)?;
+    let counts = context.inbox.issue_counts().map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::Internal,
+            "The issue counts could not be read.",
+        )
+    })?;
+    let issues = read_issues(context, false)?;
     let vaults = read_vaults(context, &issues)?;
-    let unresolved_issue_count = issues
-        .iter()
-        .filter(|issue| issue.resolution.is_none())
-        .count();
-    let latest_issue_id = issues.iter().map(|issue| issue.issue_id).max();
     let active_transfers = context.daemon.transfers.active();
     let status = DaemonStatusResponse {
-        daemon_state: daemon_state(&vaults, unresolved_issue_count, active_transfers),
-        unresolved_issue_count,
-        latest_issue_id,
+        daemon_state: daemon_state(&vaults, counts.unresolved, active_transfers),
+        unresolved_issue_count: counts.unresolved,
+        latest_issue_id: counts.latest_issue_id,
         active_transfers,
         vaults,
     };

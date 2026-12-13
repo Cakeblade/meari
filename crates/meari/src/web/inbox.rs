@@ -68,7 +68,7 @@ pub(super) async fn resolve_issue(
 ) -> Result<ResolveIssueResponse, ApiFailure> {
     tokio::task::spawn_blocking(move || {
         let inbox = state.context.inbox.as_ref();
-        let checked = rules::check_resolution(inbox, issue_id, action)?;
+        let checked = rules::check_resolution(inbox, issue_id, |_| action)?;
         checked.apply(inbox)
     })
     .await

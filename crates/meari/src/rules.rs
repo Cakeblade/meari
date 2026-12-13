@@ -28,7 +28,8 @@ pub(crate) struct CheckedResolution {
 
 #[derive(Clone, Copy, Debug)]
 enum ResolutionAction {
-    Approve,
+    ApproveSync,
+    ApproveGc,
     Acknowledge,
 }
 
@@ -48,19 +49,26 @@ pub(crate) fn issue_dto(issue: InboxIssue) -> InboxIssueDto {
 }
 
 pub(crate) fn available_actions(issue: &InboxIssue) -> Vec<InboxAction> {
-    let action = ResolutionAction::for_kind(issue.kind).inbox_action();
     if issue.resolution.is_some()
-        || (action == InboxAction::ApproveSync && issue.approval_requested)
+        || (issue.approval_requested
+            && matches!(
+                issue.kind,
+                IssueKind::MassChangeHold | IssueKind::TrashThreshold
+            ))
     {
         return Vec::new();
     }
-    vec![action]
+    ResolutionAction::for_kind(issue.kind)
+        .iter()
+        .copied()
+        .map(ResolutionAction::inbox_action)
+        .collect()
 }
 
 pub(crate) fn check_resolution(
     inbox: &dyn IssueInbox,
     issue_id: i64,
-    action: InboxAction,
+    select_action: impl FnOnce(IssueKind) -> InboxAction,
 ) -> Result<CheckedResolution, ResolveError> {
     let issue = inbox
         .get_issue(issue_id)?
@@ -73,17 +81,16 @@ pub(crate) fn check_resolution(
             replaced_by,
         });
     }
-    let allowed = ResolutionAction::for_kind(issue.kind);
-    if action != allowed.inbox_action() {
-        return Err(ResolveError::NotAllowed {
+    let action = select_action(issue.kind);
+    let action = ResolutionAction::for_kind(issue.kind)
+        .iter()
+        .copied()
+        .find(|allowed| allowed.inbox_action() == action)
+        .ok_or(ResolveError::NotAllowed {
             issue_id,
             kind: issue.kind,
-        });
-    }
-    Ok(CheckedResolution {
-        issue,
-        action: allowed,
-    })
+        })?;
+    Ok(CheckedResolution { issue, action })
 }
 
 fn find_replacement(
@@ -108,7 +115,7 @@ impl CheckedResolution {
     ) -> Result<ResolveIssueResponse, ResolveError> {
         let issue_id = self.issue.issue_id;
         match self.action {
-            ResolutionAction::Approve => {
+            ResolutionAction::ApproveSync | ResolutionAction::ApproveGc => {
                 inbox.request_approval(issue_id)?;
                 Ok(ResolveIssueResponse {
                     issue_id,
@@ -129,18 +136,18 @@ impl CheckedResolution {
 }
 
 impl ResolutionAction {
-    fn for_kind(kind: IssueKind) -> Self {
+    fn for_kind(kind: IssueKind) -> &'static [Self] {
         match kind {
-            IssueKind::MassChangeHold => Self::Approve,
-            IssueKind::Conflict | IssueKind::Blocked | IssueKind::TrashThreshold => {
-                Self::Acknowledge
-            }
+            IssueKind::MassChangeHold => &[Self::ApproveSync],
+            IssueKind::TrashThreshold => &[Self::ApproveGc, Self::Acknowledge],
+            IssueKind::Conflict | IssueKind::Blocked => &[Self::Acknowledge],
         }
     }
 
     fn inbox_action(self) -> InboxAction {
         match self {
-            Self::Approve => InboxAction::ApproveSync,
+            Self::ApproveSync => InboxAction::ApproveSync,
+            Self::ApproveGc => InboxAction::ApproveGc,
             Self::Acknowledge => InboxAction::Acknowledge,
         }
     }

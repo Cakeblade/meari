@@ -75,11 +75,7 @@ pub(super) async fn home(State(state): State<Arc<WebState>>, headers: HeaderMap)
                 .into_iter()
                 .map(VaultStatusRow::from)
                 .collect(),
-            issues: issues
-                .into_iter()
-                .filter(|issue| issue.resolution.is_none())
-                .map(IssueRow::from)
-                .collect(),
+            issues: issues.into_iter().map(IssueRow::from).collect(),
         });
     render_page(page, &headers)
 }
@@ -309,8 +305,9 @@ impl IssueForm {
     fn for_action(action: InboxAction) -> Option<Self> {
         let (value, label) = match action {
             InboxAction::ApproveSync => ("approve_sync", "Approve sync"),
+            InboxAction::ApproveGc => ("approve_gc", "Empty trash"),
             InboxAction::Acknowledge => ("acknowledge", "Acknowledge"),
-            InboxAction::ExcludePath | InboxAction::ApproveGc => return None,
+            InboxAction::ExcludePath => return None,
         };
         Some(Self { value, label })
     }

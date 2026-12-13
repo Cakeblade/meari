@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meari::{EXIT_ERROR, EXIT_NEEDS_APPROVAL, EXIT_OK, EXIT_USAGE};
-use meari_core::index::{ConflictCopyRecord, IssueInbox, IssueKind, RoundRecord, StateIndex};
+use meari_core::index::{
+    ConflictCopyRecord, IssueInbox, IssueKind, IssueResolution, RoundRecord, StateIndex, TrashCheck,
+};
 use meari_engine::daemon::outcome::CONFLICT_COPY_DETAIL;
 use meari_engine::lock::{lock_daemon, lock_vault};
 use meari_storage::memory::InMemoryObjectStore;
@@ -352,5 +354,99 @@ async fn status_and_inbox_need_no_vault_and_create_nothing() -> TestResult {
         std::fs::read_dir(state.path())?.next().is_none(),
         "reading status or the inbox creates nothing"
     );
+    Ok(())
+}
+
+/// A registered vault whose last daemon round found its trash over the limit.
+async fn trash_over_limit() -> TestResult<(Device, i64)> {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let device = Device::new("pc-a", &store)?;
+    device.add().await?;
+    device.index()?.record_round(
+        VAULT,
+        &RoundRecord::Completed {
+            at_ms: 1,
+            conflict_copies: Vec::new(),
+            trash: Some(TrashCheck {
+                over_limit: true,
+                detail: "trash holds 1001 entries, 5 bytes; the limit is 1000 entries or 1073741824 bytes"
+                    .to_owned(),
+            }),
+        },
+    )?;
+    let issue = open_issue(&device, IssueKind::TrashThreshold)?;
+    Ok((device, issue))
+}
+
+#[tokio::test]
+async fn a_trash_issue_is_emptied_through_a_running_daemon() -> TestResult {
+    let (device, issue) = trash_over_limit().await?;
+    let id = issue.to_string();
+
+    let inbox = device.run(&["inbox"]).await?;
+    expect(
+        &inbox,
+        EXIT_OK,
+        &[&format!(
+            "empty the trash: meari inbox approve {issue}; or acknowledge: meari inbox ack {issue}"
+        )],
+    )?;
+    assert!(
+        has_line(
+            &inbox,
+            &format!("#{issue} papers trash_threshold (vault root)")
+        ),
+        "{inbox:?}"
+    );
+
+    // Without a daemon nothing is recorded, and the answer says to start one.
+    let stopped = device.run(&["inbox", "approve", &id]).await?;
+    expect(&stopped, EXIT_ERROR, &["meari daemon"])?;
+    assert!(
+        !stopped.all_text().contains("approval token"),
+        "a trash issue has no approval token: {stopped:?}"
+    );
+    assert!(
+        !device
+            .index()?
+            .get_issue(issue)?
+            .ok_or("issue")?
+            .approval_requested
+    );
+
+    let daemon = lock_daemon(device.state_dir(), Duration::ZERO)?;
+    let first = device.run(&["inbox", "approve", &id]).await?;
+    expect(
+        &first,
+        EXIT_OK,
+        &[&format!("approval of #{issue} recorded")],
+    )?;
+    assert_eq!(
+        device
+            .index()?
+            .pending_gc_approvals()?
+            .iter()
+            .map(|issue| issue.issue_id)
+            .collect::<Vec<_>>(),
+        vec![issue]
+    );
+    let again = device.run(&["inbox", "approve", &id]).await?;
+    expect(&again, EXIT_OK, &["already requested"])?;
+    expect(
+        &device.run(&["inbox"]).await?,
+        EXIT_OK,
+        &["approval requested"],
+    )?;
+
+    // Acknowledging withdraws the request and closes the issue.
+    let ack = device.run(&["inbox", "ack", &id]).await?;
+    expect(&ack, EXIT_OK, &[&format!("acknowledged #{issue}")])?;
+    let closed = device.index()?.get_issue(issue)?.ok_or("issue")?;
+    assert_eq!(closed.resolution, Some(IssueResolution::Acknowledged));
+    assert!(
+        device.index()?.pending_gc_approvals()?.is_empty(),
+        "withdrawn"
+    );
+    drop(daemon);
     Ok(())
 }

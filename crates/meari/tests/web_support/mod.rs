@@ -32,7 +32,7 @@ use meari_core::builtin::{
 use meari_core::daemon::ContentHasher as _;
 use meari_core::index::{
     ConflictCopyRecord, IndexMutation, IssueInbox, IssueKind, RemoteIdentity, RoundRecord,
-    StateIndex,
+    StateIndex, TrashCheck,
 };
 use meari_core::model::{
     EntryRecord, SyncStatus, TaggedHash, TrashEntry, VaultManifest, blob_object_key, hash_algo,
@@ -311,6 +311,24 @@ impl Web {
             },
         )?;
         self.newest_open(id, IssueKind::Conflict)
+    }
+
+    /// Records a daemon round of vault `id` whose trash is over the limit; returns the vault's
+    /// open trash threshold issue.
+    pub fn trash_issue(&self, id: &str) -> TestResult<i64> {
+        self.index.record_round(
+            id,
+            &RoundRecord::Completed {
+                at_ms: now_ms()?,
+                conflict_copies: Vec::new(),
+                trash: Some(TrashCheck {
+                    over_limit: true,
+                    detail: "trash holds 1001 entries, 5 bytes; the limit is 1000 entries or 1073741824 bytes"
+                        .to_owned(),
+                }),
+            },
+        )?;
+        self.newest_open(id, IssueKind::TrashThreshold)
     }
 
     fn newest_open(&self, id: &str, kind: IssueKind) -> TestResult<i64> {

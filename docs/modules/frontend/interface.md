@@ -202,7 +202,8 @@
 * **이슈 수와 번호:**
   * `unresolved_issue_count`: 열린 이슈 수.
   * `latest_issue_id`: 열린 것과 닫힌 것을 모두 합쳐 가장 큰 이슈 번호다. 이슈가 하나도 없으면 `null`이다. 이슈 번호는 재사용되지 않으므로(`AUTOINCREMENT`) 트레이는 이전 값과의 차이로 새 이슈 수를 센다.
-  * 두 값은 `list_issues(true)` 한 번으로 구한다. 이슈가 많아져 느려지면 전용 질의를 더한다(M5).
+  * 두 값은 `IssueInbox::issue_counts`로 구한다(M5). 한 문장으로 읽으므로 같은 순간의 값이다. 닫힌 이슈를 모두 읽지 않는다.
+  * 볼트의 `hold_issue_id`는 열린 이슈(`list_issues(false)`)에서 찾는다(M5).
 * **`active_transfers`:** 모든 볼트를 합친, 지금 전송 허가를 쥔 올리기·받기 수다(daemon §5 `TransferLimits::active`).
 * **`daemon_state`:** 위에서부터 처음 맞는 것이다.
   1. `attention_required`: 열린 이슈가 있거나 `hold`인 볼트가 있다. 사람이 결재하거나 확인할 일이 있다는 뜻이다.
@@ -352,31 +353,36 @@
   }
   ```
   * `resolution`은 열린 이슈면 `null`, 닫혔으면 `completed | acknowledged | superseded`다.
-* **동작표 (`available_actions`, 공용 함수):** M4가 만드는 이슈는 `conflict`와 `mass_change_hold`뿐이다(`blocked`·`trash_threshold`는 M5).
+* **동작표 (`available_actions`, 공용 함수):** `trash_threshold`는 M5(데몬 라운드가 휴지통 한도를 넘으면 연다), `blocked`는 M5-f다.
 
   | 이슈 | 상태 | `available_actions` |
   |---|---|---|
   | `mass_change_hold` | 열림, 결재 요청 없음 | `["approve_sync"]` |
   | `mass_change_hold` | 열림, 결재 요청됨 | `[]` (라운드가 실행하기를 기다림) |
-  | `conflict`·`blocked`·`trash_threshold` | 열림 | `["acknowledge"]` |
+  | `trash_threshold` | 열림, 결재 요청 없음 | `["approve_gc", "acknowledge"]` (M5) |
+  | `trash_threshold` | 열림, 결재 요청됨 | `[]` (데몬이 휴지통을 비우기를 기다림, M5) |
+  | `conflict`·`blocked` | 열림 | `["acknowledge"]` |
   | 모든 종류 | 닫힘 | `[]` |
 
-  * `exclude_path`·`approve_gc`는 M4에서 어떤 이슈에도 나오지 않는다.
+  * `exclude_path`는 어떤 이슈에도 나오지 않는다(M6 이후).
 
 ### ② 결재·확인
 * **입력:** `POST /api/v1/inbox/{issue_id}/resolve`, 본문 `{ "action": "approve_sync | exclude_path | acknowledge | approve_gc" }`
 * **처리와 결과 (공용 함수, CLI `inbox approve`·`ack`와 같음):** 검사 순서는 없음 → 닫힘 → 허용되지 않음이다(daemon §2 8번).
+  * **허용 검사는 동작표가 아니라 종류로 한다(M5):** 보류는 `approve_sync`, 휴지통 한도는 `approve_gc`·`acknowledge`, 그 밖은 `acknowledge`다. 그래서 결재가 요청된 휴지통 이슈에도 `approve_gc`(멱등)와 `acknowledge`(요청을 거둠)가 된다. 화면은 요청 중에 버튼을 숨기므로, 거두기는 API와 CLI `ack`로만 한다.
 
   | 상황 | 결과 |
   |---|---|
   | 이슈 없음 | `404 not_found` |
   | 닫힌 이슈 | `409 issue_closed`(대체됐으면 `replaced_by`) |
   | 열린 보류 + `approve_sync` | `request_approval` → `200 { "issue_id": 14, "resolved": false, "follow_up_triggered": true }`. 이미 요청돼 있어도 같다 |
-  | 열린 비보류 + `acknowledge` | `acknowledge` → `200 { "issue_id": 15, "resolved": true, "follow_up_triggered": false }` |
-  | 보류 + `acknowledge`, 비보류 + `approve_sync` | `409 action_not_allowed` |
-  | 열린 이슈 + `exclude_path`·`approve_gc` | `409 action_not_allowed` |
+  | 열린 휴지통 한도 + `approve_gc` (M5) | `request_approval` → `200 { "issue_id": 16, "resolved": false, "follow_up_triggered": true }`. 이미 요청돼 있어도 같다 |
+  | 열린 비보류 + `acknowledge` | `acknowledge` → `200 { "issue_id": 15, "resolved": true, "follow_up_triggered": false }`. 휴지통 한도 이슈는 결재 요청 중이어도 되고 요청을 거둔다 |
+  | 보류 + `acknowledge`·`approve_gc`, 비보류 + `approve_sync` | `409 action_not_allowed` |
+  | 휴지통 한도가 아닌 열린 이슈 + `approve_gc`, 열린 이슈 + `exclude_path` | `409 action_not_allowed` |
 
   * `approve_sync`는 결재 요청만 기록한다. 이슈는 데몬의 결재 라운드가 끝까지 돌 때 닫힌다(daemon §6 "보류와 결재"). 우편함이 5초 안에 읽는다.
+  * `approve_gc`(M5)도 결재 요청만 기록한다. 데몬의 GC 루프가 5초 안에 그 볼트의 휴지통을 비우고 이슈를 `completed`로 닫은 뒤 GC 한 판을 돈다(daemon §6 "`run_gc_loop`"). 데몬이 그 볼트와 다른 원격에 있으면 실행하지 않고 요청이 남는다.
   * 보류 중에 휴지통 복원 등으로 그 기기의 계획이 바뀌면 토큰이 달라져 이슈가 대체되고, 걸려 있던 결재는 실행되지 않는다. 계획이 그대로면 토큰도 그대로다. 어느 쪽이든 사람이 본 계획만 실행된다(daemon §7).
 
 ---
@@ -413,7 +419,7 @@
 |---|---|---|
 | `/` | GET | 볼트 상태 요약과 열린 이슈(결재 버튼) |
 | `/inbox` | GET | 닫힌 것까지 모든 이슈(`?include_resolved=true`와 같음) |
-| `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync|acknowledge` → 바뀐 이슈 행 조각 |
+| `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync|approve_gc|acknowledge` → 바뀐 이슈 행 조각. 휴지통 한도 이슈의 `approve_gc` 버튼 이름은 "Empty trash"다(M5) |
 | `/vaults` | GET | 볼트 목록과 연결 폼 |
 | `/vaults` | POST | 폼 `vault_id`, `local_path` → 결과 조각(§5② 검증, 기본 필터 고정) |
 | `/vaults/{vault_id}/browse?dir=` | GET | `Index of /<dir>` 목록 |

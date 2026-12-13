@@ -69,23 +69,30 @@ fn next_action(issue: &InboxIssue) -> String {
     let id = issue.issue_id;
     match rules::available_actions(issue).as_slice() {
         [InboxAction::ApproveSync] => format!("approve: meari inbox approve {id}"),
+        [InboxAction::ApproveGc, InboxAction::Acknowledge] => format!(
+            "empty the trash: meari inbox approve {id}; or acknowledge: meari inbox ack {id}"
+        ),
         [InboxAction::Acknowledge] => format!("acknowledge: meari inbox ack {id}"),
         _ => "approval requested".to_owned(),
     }
 }
 
 fn act(state_dir: &Path, command: &InboxCommand) -> CommandResult<String> {
-    let (id, action) = match *command {
-        InboxCommand::Approve { id } => (id, InboxAction::ApproveSync),
-        InboxCommand::Ack { id } => (id, InboxAction::Acknowledge),
+    let id = match *command {
+        InboxCommand::Approve { id } | InboxCommand::Ack { id } => id,
     };
     let index = state::open_existing(state_dir)?.ok_or_else(|| not_found(id))?;
-    let checked = rules::check_resolution(&index, id, action)
-        .map_err(|error| action_error(&error, command))?;
+    let checked = rules::check_resolution(&index, id, |kind| match command {
+        InboxCommand::Approve { .. } if kind == IssueKind::TrashThreshold => InboxAction::ApproveGc,
+        InboxCommand::Approve { .. } => InboxAction::ApproveSync,
+        InboxCommand::Ack { .. } => InboxAction::Acknowledge,
+    })
+    .map_err(|error| action_error(&error, command))?;
     if matches!(command, InboxCommand::Approve { .. }) {
         require_running_daemon(state_dir, &checked.issue)?;
     }
     let already_requested = checked.issue.approval_requested;
+    let kind = checked.issue.kind;
     let response = checked
         .apply(&index)
         .map_err(|error| action_error(&error, command))?;
@@ -93,6 +100,9 @@ fn act(state_dir: &Path, command: &InboxCommand) -> CommandResult<String> {
         InboxCommand::Approve { .. } if already_requested => {
             Ok(format!("approval of #{id} was already requested"))
         }
+        InboxCommand::Approve { .. } if kind == IssueKind::TrashThreshold => Ok(format!(
+            "approval of #{id} recorded; the daemon will empty the trash shortly"
+        )),
         InboxCommand::Approve { .. } => Ok(format!(
             "approval of #{id} recorded; the daemon will run it shortly"
         )),
@@ -105,6 +115,12 @@ fn require_running_daemon(state_dir: &Path, issue: &InboxIssue) -> CommandResult
         .map_err(|error| format!("could not check daemon status: {error}"))?;
     if running {
         return Ok(());
+    }
+    if issue.kind == IssueKind::TrashThreshold {
+        return Err(
+            "the daemon is not running, so the request was not recorded; to empty the trash, start it with: meari daemon"
+                .to_owned(),
+        );
     }
     let token = issue
         .approval_token
