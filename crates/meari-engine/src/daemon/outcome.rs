@@ -1,8 +1,13 @@
 //! Error classification and the reading and recording of a finished round
 //! (`docs/modules/daemon/interface.md` §6). Shared by the daemon and the CLI `sync` command.
 
-use meari_core::index::{ConflictCopyRecord, IndexError, RoundRecord, TrashCheck};
+use std::collections::BTreeMap;
+
+use meari_core::index::{
+    BlockedPath, BlockedReason, ConflictCopyRecord, IndexError, RoundRecord, TrashCheck,
+};
 use meari_core::model::EntryKey;
+use meari_core::names::NameProblem;
 use meari_core::policy::HoldReason;
 use meari_core::storage::{CodecError, ETag, StorageError};
 
@@ -173,8 +178,7 @@ pub fn round_record(
                 })
                 .collect(),
             trash: trash_limits.map(|limits| check_trash(report.trash, limits)),
-            // M5-f-03 lists the blocked paths of the report.
-            blocked: None,
+            blocked: blocked_paths(report),
         },
         SyncOutcome::NeedsApproval { reasons, token } => RoundRecord::NeedsApproval {
             at_ms,
@@ -200,6 +204,83 @@ fn check_trash(usage: TrashUsage, limits: &TrashLimits) -> TrashCheck {
         detail: format!(
             "trash holds {entries} entries, {bytes} bytes; the limit is {max_entries} entries or {max_bytes} bytes"
         ),
+    }
+}
+
+fn blocked_paths(report: &SyncReport) -> Option<Vec<BlockedPath>> {
+    if report
+        .skipped
+        .iter()
+        .any(|skip| matches!(skip.reason, SkipReason::Deferred | SkipReason::Unreadable))
+    {
+        return None;
+    }
+
+    let mut paths = BTreeMap::new();
+    for skip in &report.skipped {
+        if let Some(blocked) = describe_blocked_skip(&skip.reason) {
+            paths.entry(skip.key.to_rel_path()).or_insert(blocked);
+        }
+    }
+    for path in &report.unrepresentable {
+        paths.entry(path.clone()).or_insert_with(|| {
+            (
+                BlockedReason::InvalidName,
+                "this name is not valid UTF-8 and cannot be synced; rename it".to_owned(),
+            )
+        });
+    }
+
+    Some(
+        paths
+            .into_iter()
+            .map(|(path, (reason, detail))| BlockedPath {
+                path,
+                reason,
+                detail,
+            })
+            .collect(),
+    )
+}
+
+fn describe_blocked_skip(reason: &SkipReason) -> Option<(BlockedReason, String)> {
+    match reason {
+        SkipReason::InvalidName(problem) => Some((
+            BlockedReason::InvalidName,
+            format!(
+                "this name cannot be used on this device ({}); rename it on the device that created it",
+                describe_name_problem(*problem)
+            ),
+        )),
+        SkipReason::CaseCollision => Some((
+            BlockedReason::CaseCollision,
+            "another entry in this folder differs only in letter case; rename one of them"
+                .to_owned(),
+        )),
+        SkipReason::FileTooLarge { size, limit } => Some((
+            BlockedReason::FileTooLarge,
+            format!("this file is larger than the sync limit ({size} bytes, limit {limit} bytes)"),
+        )),
+        SkipReason::Undecidable
+        | SkipReason::Unreadable
+        | SkipReason::Symlink
+        | SkipReason::ChangedBeforeApply
+        | SkipReason::Io(..)
+        | SkipReason::Cancelled
+        | SkipReason::Deferred => None,
+    }
+}
+
+fn describe_name_problem(problem: NameProblem) -> String {
+    match problem {
+        NameProblem::Empty => "is empty".to_owned(),
+        NameProblem::DotOrDotDot => "is . or ..".to_owned(),
+        NameProblem::Separator => "contains a path separator".to_owned(),
+        NameProblem::Nul => "contains a NUL character".to_owned(),
+        NameProblem::ReservedCharacter(character) => format!("contains '{character}'"),
+        NameProblem::ControlCharacter => "contains a control character".to_owned(),
+        NameProblem::ReservedDeviceName => "is a reserved device name".to_owned(),
+        NameProblem::TrailingDotOrSpace => "ends with a dot or space".to_owned(),
     }
 }
 

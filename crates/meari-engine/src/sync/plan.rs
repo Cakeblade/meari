@@ -96,9 +96,11 @@ impl SyncEngine {
                 !input.control.deferred.contains(&copy)
             });
         }
-        let mut skipped = Skipped::from_entries(excluded.skipped);
+        let mut skipped = Skipped::from_entries(std::mem::take(&mut excluded.skipped));
         for entry in input.local_limits {
-            skipped.insert(entry.key.clone(), entry.reason.clone());
+            if !excluded.excludes(&entry.key) {
+                skipped.insert(entry.key.clone(), entry.reason.clone());
+            }
         }
         for key in deferred {
             skipped.insert(key, SkipReason::Deferred);

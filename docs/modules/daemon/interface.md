@@ -574,6 +574,17 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
     * `detail`은 `trash holds N entries, B bytes; the limit is M entries or L bytes`다(N·B는 보고의 값, M·L은 한도).
     * `None`이면 `trash: None`이다. **CLI `meari sync`는 `None`을 넘긴다.** 한도는 데몬 인자라서, CLI와 데몬이 서로 다른 한도로 판정하면 이슈가 열렸다 닫혔다 한다. 데몬의 볼트 루프만 `Some(&config.trash_limits)`를 넘긴다.
     * `NeedsApproval`·`Failed`·`None`(취소)은 한도와 상관없이 같다.
+  * **막힌 경로 (M5):** `Completed`의 `blocked`는 보고에서 만든다. CLI `sync`와 데몬이 똑같다(설정에 기대지 않는다).
+    * **`None`:** `report.skipped`에 `Deferred`나 `Unreadable`이 하나라도 있으면 `None`이다. 그 라운드는 볼트를 다 보지 못했다(미룬 키는 세 쪽에서 빠지고, 읽지 못한 폴더의 하위는 스캔되지 않는다).
+    * **그 밖에는 `Some(목록)`:** 아래 대상을 경로 순으로 넣는다. `skipped`를 먼저, `unrepresentable`을 뒤에 넣고, 같은 경로는 처음 것만 남긴다. 막힌 것이 없으면 빈 목록이다.
+      * `skipped`의 `InvalidName(문제)` → `InvalidName`, `CaseCollision` → `CaseCollision`, `FileTooLarge { size, limit }` → `FileTooLarge`. 경로는 키의 상대 경로다.
+      * `unrepresentable`의 손실 변환한 경로 → `InvalidName`.
+      * 그 밖의 건너뛰기(`Symlink`, `Deferred`, 곧 풀리는 이유)는 넣지 않는다.
+    * **설명 (`detail`, 고정 문구):**
+      * `InvalidName`: `this name cannot be used on this device (<문제>); rename it on the device that created it`. `<문제>`는 `NameProblem`마다 다음과 같다: `Empty` → `is empty`, `DotOrDotDot` → `is . or ..`, `Separator` → `contains a path separator`, `Nul` → `contains a NUL character`, `ReservedCharacter(c)` → `contains '<c>'`, `ControlCharacter` → `contains a control character`, `ReservedDeviceName` → `is a reserved device name`, `TrailingDotOrSpace` → `ends with a dot or space`.
+      * 표현할 수 없는 이름: `this name is not valid UTF-8 and cannot be synced; rename it`
+      * `CaseCollision`: `another entry in this folder differs only in letter case; rename one of them`
+      * `FileTooLarge`: `this file is larger than the sync limit (<size> bytes, limit <limit> bytes)`
   * `NeedsApproval`은 `RoundRecord::NeedsApproval`이다. 대상은 첫 `Hold` 사유의 `summary_path`이고, 없으면 `""`(볼트 루트)다. 설명은 사유마다 `describe_approval_reason`을 `"; "`로 잇는다.
   * `Cancelled` 오류는 `None`이다(기록하지 않음).
   * 그 밖의 오류는 `Failed { message: 오류의 Display }`다.

@@ -6,6 +6,7 @@
 mod cli_support;
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,8 +14,11 @@ use meari::{EXIT_ERROR, EXIT_NEEDS_APPROVAL, EXIT_OK, EXIT_USAGE};
 use meari_core::index::{
     ConflictCopyRecord, IssueInbox, IssueKind, IssueResolution, RoundRecord, StateIndex, TrashCheck,
 };
+use meari_core::model::{ManifestEntry, TaggedHash, VaultManifest, hash_algo, manifest_object_key};
+use meari_core::storage::{ManifestCodec as _, ObjectStore as _, WriteCondition};
 use meari_engine::daemon::outcome::CONFLICT_COPY_DETAIL;
 use meari_engine::lock::{lock_daemon, lock_vault};
+use meari_storage::codec::EnvelopeManifestCodec;
 use meari_storage::memory::InMemoryObjectStore;
 
 use cli_support::{
@@ -450,5 +454,68 @@ async fn a_trash_issue_is_emptied_through_a_running_daemon() -> TestResult {
         "withdrawn"
     );
     drop(daemon);
+    Ok(())
+}
+
+/// Writes the test vault's remote manifest with one file per name, as another device would.
+async fn remote_names(store: &InMemoryObjectStore, names: &[&str]) -> TestResult {
+    let manifest = VaultManifest {
+        updated_at_ms: 1_000,
+        writer_device: "pc-b".to_owned(),
+        entries: names
+            .iter()
+            .map(|name| ManifestEntry {
+                parent_dir: String::new(),
+                name: (*name).to_owned(),
+                is_dir: false,
+                blob_hash: Some(TaggedHash::new(hash_algo::BLAKE3, vec![7; 32])),
+                size: 1,
+                mtime_ns: 0,
+            })
+            .collect(),
+        trash: Vec::new(),
+    };
+    let bytes = EnvelopeManifestCodec::default().encode(&manifest)?;
+    store
+        .put_stream(
+            &manifest_object_key(VAULT),
+            Box::pin(Cursor::new(bytes.clone())),
+            u64::try_from(bytes.len())?,
+            WriteCondition::Unconditional,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blocked_path_shows_in_the_inbox_until_meari_sync_sees_it_fixed() -> TestResult {
+    const BAD: &str = "bad\u{0}name.txt";
+    let store = Arc::new(InMemoryObjectStore::new());
+    let device = Device::new("pc-a", &store)?;
+    device.add().await?;
+    remote_names(&store, &[BAD]).await?;
+
+    expect(&device.sync().await?, EXIT_OK, &[])?;
+    let issue = open_issue(&device, IssueKind::Blocked)?;
+    let inbox = device.run(&["inbox"]).await?;
+    expect(
+        &inbox,
+        EXIT_OK,
+        &[
+            "contains a NUL character",
+            &format!("acknowledge: meari inbox ack {issue}"),
+        ],
+    )?;
+    assert!(
+        has_line(&inbox, &format!("#{issue} papers blocked {BAD}")),
+        "{inbox:?}"
+    );
+
+    // Another device renames the file away; the next `meari sync` closes the issue.
+    remote_names(&store, &[]).await?;
+    expect(&device.sync().await?, EXIT_OK, &[])?;
+    let closed = device.index()?.get_issue(issue)?.ok_or("issue")?;
+    assert_eq!(closed.resolution, Some(IssueResolution::Completed));
+    assert_eq!(device.run(&["inbox"]).await?.stdout, "no open issues\n");
     Ok(())
 }
