@@ -4,13 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use meari_core::index::{IndexError, RoundRecord, VaultRecord};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet, spawn_blocking};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::record::index_task_error;
-use super::{DaemonContext, DaemonError, VaultExit, run_gc_loop, run_vault, sleep_until};
+use super::{
+    DaemonContext, DaemonError, RemovalReply, RemovalRequest, RemoveVaultError, VaultExit,
+    disconnect_vault, run_gc_loop, run_vault, sleep_until,
+};
 use crate::gc::SystemGcClock;
 use crate::lock::{LockError, LockGuard, lock_daemon};
 use crate::sync::EngineError;
@@ -22,9 +25,10 @@ pub(super) async fn run(context: Arc<DaemonContext>, shutdown: CancellationToken
         shutdown,
         resumed,
         tasks: JoinSet::new(),
+        removal_tasks: JoinSet::new(),
         gc_tasks: JoinSet::new(),
         vaults_by_task: HashMap::new(),
-        running: HashSet::new(),
+        vaults: HashMap::new(),
         remote_mismatches: HashSet::new(),
     };
     supervisor.run().await;
@@ -55,14 +59,33 @@ struct Supervisor {
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
     tasks: JoinSet<VaultExit>,
+    removal_tasks: JoinSet<Result<(), RemoveVaultError>>,
     gc_tasks: JoinSet<()>,
     vaults_by_task: HashMap<Id, String>,
-    running: HashSet<String>,
+    vaults: HashMap<String, VaultState>,
     remote_mismatches: HashSet<String>,
+}
+
+enum VaultState {
+    Running {
+        cancel: CancellationToken,
+    },
+    Stopping {
+        cancel: CancellationToken,
+        deadline: Option<Instant>,
+        reply: RemovalReply,
+    },
+    WindingDown {
+        cancel: CancellationToken,
+    },
+    Finalizing {
+        reply: RemovalReply,
+    },
 }
 
 impl Supervisor {
     async fn run(&mut self) {
+        let mut requests = self.context.removals.attach();
         let mut previous = ClockSample::now();
         if let Some(schedule) = self.context.config.gc {
             self.gc_tasks.spawn(run_gc_loop(
@@ -78,11 +101,19 @@ impl Supervisor {
             let next = previous
                 .monotonic
                 .checked_add(self.context.config.mailbox_interval);
+            let removal_deadline = Self::next_removal_deadline(&self.vaults);
             tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                Some(result) = self.removal_tasks.join_next_with_id() => self.finalization_exited(result),
                 Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
+                Some(request) = requests.recv() => self.request_removal(request),
+                () = sleep_until(removal_deadline.map(|(_, at)| at)) => {
+                    if let Some((vault_id, _)) = removal_deadline {
+                        self.removal_timed_out(vault_id.to_owned());
+                    }
+                }
                 () = sleep_until(next) => {
                     let current = ClockSample::now();
                     if resumed_from_sleep(
@@ -98,7 +129,150 @@ impl Supervisor {
                 }
             }
         }
+        self.stop_removals(requests);
         self.wait_for_tasks().await;
+    }
+
+    fn next_removal_deadline(vaults: &HashMap<String, VaultState>) -> Option<(&str, Instant)> {
+        vaults
+            .iter()
+            .filter_map(|(vault_id, state)| match state {
+                VaultState::Stopping { deadline, .. } => deadline.map(|at| (vault_id.as_str(), at)),
+                VaultState::Running { .. }
+                | VaultState::WindingDown { .. }
+                | VaultState::Finalizing { .. } => None,
+            })
+            .min_by_key(|&(_, at)| at)
+    }
+
+    fn vault_exited(&mut self, result: Result<(Id, VaultExit), JoinError>) {
+        let Some(vault_id) = self.take_task_vault(&result) else {
+            return;
+        };
+        match self.vaults.remove(&vault_id) {
+            Some(VaultState::Running { .. }) => self.log_vault_exit(&vault_id, result),
+            Some(VaultState::Stopping { reply, .. }) => {
+                if let Err(error) = result {
+                    tracing::error!(vault_id, panicked = error.is_panic(), "vault loop failed");
+                }
+                if self.shutdown.is_cancelled() {
+                    let _sent = reply.send(Err(RemoveVaultError::ShuttingDown));
+                } else {
+                    self.start_finalization(vault_id, reply);
+                }
+            }
+            // Shutdown has already removed the Stopping entries.
+            Some(VaultState::WindingDown { .. }) | None => {}
+            Some(VaultState::Finalizing { .. }) => {
+                tracing::error!(vault_id, "vault loop exited during finalization");
+            }
+        }
+    }
+
+    fn take_task_vault<T>(&mut self, result: &Result<(Id, T), JoinError>) -> Option<String> {
+        let task_id = result.as_ref().map_or_else(JoinError::id, |(id, _)| *id);
+        let vault_id = self.vaults_by_task.remove(&task_id);
+        if vault_id.is_none() {
+            tracing::error!(%task_id, "finished task has no registered vault");
+        }
+        vault_id
+    }
+
+    fn log_vault_exit(&self, vault_id: &str, result: Result<(Id, VaultExit), JoinError>) {
+        match result {
+            Ok((.., VaultExit::Removed)) => {
+                tracing::info!(
+                    vault_id,
+                    "vault loop stopped after registration was removed"
+                );
+            }
+            Ok((.., VaultExit::Shutdown)) if !self.shutdown.is_cancelled() => {
+                tracing::error!(vault_id, "vault loop exited before shutdown");
+            }
+            Ok((.., VaultExit::Shutdown)) => {}
+            Err(error) => {
+                tracing::error!(vault_id, panicked = error.is_panic(), "vault loop failed");
+            }
+        }
+    }
+
+    fn start_finalization(&mut self, vault_id: String, reply: RemovalReply) {
+        self.vaults
+            .insert(vault_id.clone(), VaultState::Finalizing { reply });
+        let context = Arc::clone(&self.context);
+        let shutdown = self.shutdown.clone();
+        let id = vault_id.clone();
+        let task = self.removal_tasks.spawn(async move {
+            disconnect_vault(
+                Arc::clone(&context.engine.index),
+                Arc::clone(&context.engine.path_filter),
+                &context.state_dir,
+                &id,
+                context.config.lock_wait,
+                &shutdown,
+            )
+            .await
+        });
+        self.vaults_by_task.insert(task.id(), vault_id);
+    }
+
+    fn finalization_exited(
+        &mut self,
+        result: Result<(Id, Result<(), RemoveVaultError>), JoinError>,
+    ) {
+        let Some(vault_id) = self.take_task_vault(&result) else {
+            return;
+        };
+        let Some(VaultState::Finalizing { reply }) = self.vaults.remove(&vault_id) else {
+            tracing::error!(vault_id, "finished removal has no finalizing vault");
+            return;
+        };
+        self.remote_mismatches.remove(&vault_id);
+        let result = match result {
+            Ok((_, result)) => result,
+            Err(error) => Err(RemoveVaultError::Index(index_task_error(&error))),
+        };
+        let _sent = reply.send(result);
+    }
+
+    fn gc_exited(&self, result: Result<(), JoinError>) {
+        match result {
+            Ok(()) if !self.shutdown.is_cancelled() => {
+                tracing::error!("GC loop exited before shutdown");
+            }
+            Ok(()) => {}
+            Err(error) => {
+                tracing::error!(%error, panicked = error.is_panic(), "GC loop failed");
+            }
+        }
+    }
+
+    fn request_removal(&mut self, RemovalRequest { vault_id, reply }: RemovalRequest) {
+        let Some(state) = self.vaults.get_mut(&vault_id) else {
+            self.start_finalization(vault_id, reply);
+            return;
+        };
+        match state {
+            VaultState::Running { cancel } | VaultState::WindingDown { cancel } => {
+                cancel.cancel();
+                *state = VaultState::Stopping {
+                    cancel: cancel.clone(),
+                    deadline: Instant::now().checked_add(self.context.config.removal_wait),
+                    reply,
+                };
+            }
+            VaultState::Stopping { .. } | VaultState::Finalizing { .. } => {
+                let _sent = reply.send(Err(RemoveVaultError::InProgress(vault_id)));
+            }
+        }
+    }
+
+    fn removal_timed_out(&mut self, vault_id: String) {
+        if let Some(VaultState::Stopping { cancel, reply, .. }) = self.vaults.remove(&vault_id) {
+            self.vaults
+                .insert(vault_id.clone(), VaultState::WindingDown { cancel });
+            let _sent = reply.send(Err(RemoveVaultError::LoopDidNotStop(vault_id)));
+        }
     }
 
     async fn refresh(&mut self) {
@@ -122,6 +296,16 @@ impl Supervisor {
             if self.shutdown.is_cancelled() {
                 return;
             }
+            if matches!(
+                self.vaults.get(&vault.vault_id),
+                Some(
+                    VaultState::Stopping { .. }
+                        | VaultState::WindingDown { .. }
+                        | VaultState::Finalizing { .. }
+                )
+            ) {
+                continue;
+            }
             if vault.remote != self.context.remote {
                 // Remember the vault only once its record is written, so a failed write is
                 // tried again on the next pass.
@@ -131,7 +315,7 @@ impl Supervisor {
                         self.remote_mismatches.insert(vault_id);
                     }
                 }
-            } else if !self.running.contains(&vault.vault_id) {
+            } else if !self.vaults.contains_key(&vault.vault_id) {
                 self.start_vault(vault);
             }
         }
@@ -139,52 +323,31 @@ impl Supervisor {
 
     fn start_vault(&mut self, vault: VaultRecord) {
         let vault_id = vault.vault_id.clone();
+        let cancel = self.shutdown.child_token();
         let task = self.tasks.spawn(run_vault(
             Arc::clone(&self.context),
             vault,
-            self.shutdown.clone(),
+            cancel.clone(),
             self.resumed.subscribe(),
         ));
         tracing::info!(vault_id, "started vault loop");
-        self.running.insert(vault_id.clone());
+        self.vaults
+            .insert(vault_id.clone(), VaultState::Running { cancel });
         self.vaults_by_task.insert(task.id(), vault_id);
     }
 
-    fn vault_exited(&mut self, result: Result<(Id, VaultExit), JoinError>) {
-        let task_id = match &result {
-            Ok((id, ..)) => *id,
-            Err(error) => error.id(),
-        };
-        let Some(vault_id) = self.vaults_by_task.remove(&task_id) else {
-            tracing::error!(%task_id, "finished task has no registered vault");
-            return;
-        };
-        self.running.remove(&vault_id);
-        match result {
-            Ok((.., VaultExit::Removed)) => {
-                tracing::info!(
-                    vault_id,
-                    "vault loop stopped after registration was removed"
-                );
-            }
-            Ok((.., VaultExit::Shutdown)) if !self.shutdown.is_cancelled() => {
-                tracing::error!(vault_id, "vault loop exited before shutdown");
-            }
-            Ok((.., VaultExit::Shutdown)) => {}
-            Err(error) => {
-                tracing::error!(vault_id, panicked = error.is_panic(), "vault loop failed");
-            }
+    fn stop_removals(&mut self, mut requests: mpsc::Receiver<RemovalRequest>) {
+        self.context.removals.detach();
+        requests.close();
+        while let Ok(request) = requests.try_recv() {
+            let _sent = request.reply.send(Err(RemoveVaultError::ShuttingDown));
         }
-    }
-
-    fn gc_exited(&self, result: Result<(), JoinError>) {
-        match result {
-            Ok(()) if !self.shutdown.is_cancelled() => {
-                tracing::error!("GC loop exited before shutdown");
-            }
-            Ok(()) => {}
-            Err(error) => {
-                tracing::error!(%error, panicked = error.is_panic(), "GC loop failed");
+        for (_, state) in self
+            .vaults
+            .extract_if(|_, state| matches!(state, VaultState::Stopping { .. }))
+        {
+            if let VaultState::Stopping { reply, .. } = state {
+                let _sent = reply.send(Err(RemoveVaultError::ShuttingDown));
             }
         }
     }
@@ -195,6 +358,7 @@ impl Supervisor {
             loop {
                 tokio::select! {
                     Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                    Some(result) = self.removal_tasks.join_next_with_id() => self.finalization_exited(result),
                     Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
                     else => break,
                 }
@@ -203,6 +367,12 @@ impl Supervisor {
         if time::timeout(grace, drain).await.is_err() {
             if !self.tasks.is_empty() {
                 tracing::warn!(remaining = self.tasks.len(), "vault shutdown grace elapsed");
+            }
+            if !self.removal_tasks.is_empty() {
+                tracing::warn!(
+                    remaining = self.removal_tasks.len(),
+                    "removal shutdown grace elapsed"
+                );
             }
             if !self.gc_tasks.is_empty() {
                 tracing::warn!("GC shutdown grace elapsed");

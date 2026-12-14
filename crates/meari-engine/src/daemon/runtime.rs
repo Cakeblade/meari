@@ -13,13 +13,13 @@ use std::fmt;
 use std::future::pending;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use meari_core::index::{IndexError, IssueInbox, RemoteIdentity, VaultRecord};
 use meari_core::policy::SafetyThresholds;
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 
@@ -62,6 +62,59 @@ impl Default for PollRequests {
     }
 }
 
+const REMOVAL_REQUEST_CAPACITY: usize = 64;
+
+type RemovalReply = oneshot::Sender<Result<(), RemoveVaultError>>;
+
+struct RemovalRequest {
+    vault_id: String,
+    reply: RemovalReply,
+}
+
+/// Removal requests to the daemon's supervisor. Clones share one sender slot, which the
+/// supervisor attaches at startup and detaches when shutdown begins.
+#[derive(Clone, Debug, Default)]
+pub struct VaultRemovals(Arc<Mutex<Option<mpsc::Sender<RemovalRequest>>>>);
+
+impl VaultRemovals {
+    /// Creates a request handle with no supervisor attached.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the supervisor to disconnect `vault_id` and waits for its answer. Returns
+    /// `ShuttingDown` when no supervisor is attached or it stops before answering.
+    pub async fn remove(&self, vault_id: &str) -> Result<(), RemoveVaultError> {
+        let sender = self
+            .sender()
+            .clone()
+            .ok_or(RemoveVaultError::ShuttingDown)?;
+        let (reply, result) = oneshot::channel();
+        sender
+            .send(RemovalRequest {
+                vault_id: vault_id.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| RemoveVaultError::ShuttingDown)?;
+        result.await.map_err(|_| RemoveVaultError::ShuttingDown)?
+    }
+
+    fn attach(&self) -> mpsc::Receiver<RemovalRequest> {
+        let (sender, receiver) = mpsc::channel(REMOVAL_REQUEST_CAPACITY);
+        *self.sender() = Some(sender);
+        receiver
+    }
+
+    fn detach(&self) {
+        *self.sender() = None;
+    }
+
+    fn sender(&self) -> MutexGuard<'_, Option<mpsc::Sender<RemovalRequest>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Runtime settings (interface §6 defaults table).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
@@ -81,6 +134,8 @@ pub struct RuntimeConfig {
     pub trash_limits: TrashLimits,
     /// Enables bucket GC when set.
     pub gc: Option<GcSchedule>,
+    /// How long a removal waits for its vault loop to stop.
+    pub removal_wait: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -94,6 +149,7 @@ impl Default for RuntimeConfig {
             resume_gap: Duration::from_secs(10),
             trash_limits: TrashLimits::default(),
             gc: None,
+            removal_wait: Duration::from_secs(30),
         }
     }
 }
@@ -113,6 +169,8 @@ pub struct DaemonContext {
     pub transfers: TransferLimits,
     /// Requests from outside the vault loops to poll a changed manifest.
     pub poll_requests: PollRequests,
+    /// Requests from outside the supervisor to disconnect a vault.
+    pub removals: VaultRemovals,
     pub config: RuntimeConfig,
 }
 

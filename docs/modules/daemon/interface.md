@@ -637,6 +637,7 @@ pub struct RuntimeConfig {              // Default = 기본값 표
     pub resume_gap: Duration,           // 절전 재개로 볼 벽시계·단조 시계 차이
     pub trash_limits: TrashLimits,      // M5: 볼트 루프가 round_record에 넘긴다
     pub gc: Option<GcSchedule>,         // M5: Some이면 감독자가 GC 루프를 띄운다. Default = None (meari daemon이 켠다)
+    pub removal_wait: Duration,         // M6: 해제가 그 볼트 루프가 멈추기를 기다리는 시간. Default = 30초
 }
 pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가 나눠 쓴다
     pub engine: Arc<SyncEngine>,
@@ -648,6 +649,7 @@ pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가
     pub safety_limits: SafetyThresholds,
     pub transfers: TransferLimits,      // 모든 볼트가 나눠 쓰는 전송 허가
     pub poll_requests: PollRequests,    // M4: 밖에서 볼트 루프의 장부 폴링을 깨운다
+    pub removals: VaultRemovals,        // M6: 밖에서 감독자에게 볼트 해제를 맡긴다
     pub config: RuntimeConfig,
 }
 /// M4: 볼트 루프에 "지금 장부를 폴링하라"를 보낸다. 복제본끼리 같은 통로다
@@ -655,6 +657,14 @@ pub struct PollRequests { /* tokio broadcast 송신자 (볼트 id) */ }
 impl PollRequests {
     pub fn new() -> Self;                       // Default도 같다
     pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
+}
+/// M6: 감독자에게 보내는 해제 요청. 복제본끼리 같은 자리다. 감독자가 시작할 때 보내는 쪽을 붙이고,
+/// 종료가 시작되면 뗀다. 붙은 감독자가 없으면 요청은 곧바로 ShuttingDown이다
+#[derive(Clone, Debug, Default)]
+pub struct VaultRemovals { /* Arc<Mutex<Option<mpsc 송신자>>> */ }
+impl VaultRemovals {
+    pub fn new() -> Self;
+    pub async fn remove(&self, vault_id: &str) -> Result<(), RemoveVaultError>;  // 아래 "볼트 해제"
 }
 pub async fn run_vault(context: Arc<DaemonContext>, vault: VaultRecord,
                        shutdown: CancellationToken, resumed: watch::Receiver<u64>) -> VaultExit;  // M6: VaultExit

@@ -43,7 +43,7 @@ use meari_core::storage::{
     ByteStream, ETag, HeadMeta, ManifestCodec as _, ObjectInfo, ObjectStore, StorageError,
     WriteCondition,
 };
-use meari_engine::daemon::runtime::{DaemonContext, PollRequests, RuntimeConfig};
+use meari_engine::daemon::runtime::{DaemonContext, PollRequests, RuntimeConfig, VaultRemovals};
 use meari_engine::daemon::watch::{ChangeSender, EventSource, WatchError, Watching};
 use meari_engine::hasher::Blake3Hasher;
 use meari_engine::sync::{
@@ -128,6 +128,7 @@ impl Web {
             safety_limits: SafetyThresholds::default(),
             transfers: TransferLimits::new(8, 2),
             poll_requests: PollRequests::new(),
+            removals: VaultRemovals::new(),
             config,
         });
         let shutdown = CancellationToken::new();

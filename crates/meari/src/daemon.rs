@@ -12,7 +12,7 @@ use meari_core::policy::SafetyThresholds;
 use meari_engine::daemon::gc_schedule::GcSchedule;
 use meari_engine::daemon::outcome::TrashLimits;
 use meari_engine::daemon::runtime::{
-    DaemonContext, PollRequests, RuntimeConfig, run_daemon_with_lock,
+    DaemonContext, PollRequests, RuntimeConfig, VaultRemovals, run_daemon_with_lock,
 };
 use meari_engine::daemon::watch::NotifySource;
 use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_daemon};
@@ -51,6 +51,7 @@ pub(super) async fn run(
         safety_limits: SafetyThresholds::default(),
         transfers: TransferLimits::new(8, 2),
         poll_requests: PollRequests::new(),
+        removals: VaultRemovals::new(),
         config: runtime_config(input),
     });
     serve(context, input.http_port, host.shutdown_signal()).await

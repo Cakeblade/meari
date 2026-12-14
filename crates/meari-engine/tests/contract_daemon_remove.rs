@@ -1,8 +1,9 @@
 //! Contract tests for disconnecting a vault (docs/modules/daemon/interface.md §6 "볼트 해제",
 //! "오류 분류"; docs/plans/M6.md "M6-a 설계" a-02a and a-02b): the vault loop's safety net, the
-//! removal of leftover engine temporary files by name, `disconnect_vault`, and GC approvals whose
-//! issue went with its vault. Loop and daemon tests run on paused time; `disconnect_vault` tests
-//! run on real time because taking a lock sleeps for real.
+//! removal of leftover engine temporary files by name, `disconnect_vault`, GC approvals whose
+//! issue went with its vault, and the supervisor's removal through `VaultRemovals`. Loop and
+//! daemon tests run on paused time; `disconnect_vault` tests run on real time because taking a
+//! lock sleeps for real.
 //! Written by the lead before the implementation; workers must not edit this file.
 
 #[expect(
@@ -31,23 +32,29 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use meari_core::builtin::DefaultPathFilter;
 use meari_core::daemon::PathFilter;
-use meari_core::index::{IssueInbox as _, IssueKind, RoundRecord, StateIndex, TrashCheck};
+use meari_core::index::{
+    ConflictCopyRecord, IssueInbox as _, IssueKind, RemoteIdentity, RoundRecord, StateIndex,
+    TrashCheck,
+};
 use meari_core::model::manifest_object_key;
 use meari_core::storage::ObjectStore;
 use meari_engine::daemon::gc_schedule::GcSchedule;
 use meari_engine::daemon::outcome::TrashLimits;
-use meari_engine::daemon::runtime::{RemoveVaultError, VaultExit, disconnect_vault};
+use meari_engine::daemon::runtime::{
+    RemoveVaultError, RuntimeConfig, VaultExit, VaultRemovals, disconnect_vault,
+};
 use meari_engine::lock::lock_vault;
 use meari_index::sqlite::SqliteStateIndex;
 use tempfile::TempDir;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use daemon_support::{
-    DaemonRun, FlakyIndex, LoopOptions, StoreProbe, VaultLoop, eventually, memory, quiet_polls,
-    secs,
+    DaemonRun, FlakyIndex, LoopOptions, StoreProbe, VaultLoop, eventually, memory, names,
+    quiet_polls, remote_files, remote_files_in, secs,
 };
 use gc_support::{Bucket, DAY_MS, Event, HOUR_MS, T0, file, lease, manifest, trashed};
-use round_support::{Device, TestResult, VAULT, remote_identity};
+use round_support::{Device, TestResult, VAULT, blob_key, remote_identity, remote_manifest};
 
 const OTHER: &str = "notes";
 /// An engine temporary file name of the generated shape (`.meari-` + six letters or digits).
@@ -506,4 +513,414 @@ async fn a_gc_approval_whose_issue_went_with_its_vault_counts_as_done() -> TestR
     let (result, _) = run.stop().await?;
     result?;
     Ok(())
+}
+
+// ---- The supervisor's removal (interface §6 "볼트 해제", a-02b) ----
+
+/// A daemon of "pc-a" over a store probe, after its startup round put `files` on the remote.
+struct Running {
+    device: Device,
+    remote: Arc<dyn ObjectStore>,
+    probe: Arc<StoreProbe>,
+    run: DaemonRun,
+    state: TempDir,
+}
+
+async fn daemon_with(files: &[&str], config: RuntimeConfig) -> TestResult<Running> {
+    let remote = memory();
+    let device = Device::new("pc-a", Arc::clone(&remote))?;
+    for file in files {
+        device.write(file, file.as_bytes())?;
+    }
+    let probe = Arc::new(StoreProbe::new(Arc::clone(&remote)));
+    let state = tempfile::tempdir()?;
+    let run = DaemonRun::start(
+        state.path(),
+        &device.index,
+        &probe,
+        LoopOptions {
+            config,
+            ..LoopOptions::default()
+        },
+    );
+    let expected = names(files);
+    eventually("the startup round", secs(10), async || {
+        Ok(remote_files(remote.as_ref()).await? == expected)
+    })
+    .await?;
+    Ok(Running {
+        device,
+        remote,
+        probe,
+        run,
+        state,
+    })
+}
+
+impl Running {
+    fn removals(&self) -> VaultRemovals {
+        self.run.context.removals.clone()
+    }
+
+    fn registered(&self, vault_id: &str) -> TestResult<bool> {
+        Ok(self.device.index.get_vault(vault_id)?.is_some())
+    }
+
+    /// Edits a file with the commit gate closed and waits until the round's commit waits there.
+    async fn stuck_in_commit(&self) -> TestResult {
+        self.probe.set_commit_gate(true);
+        self.device.write("b.txt", b"b")?;
+        self.run.events.changed("b.txt")?;
+        tokio::time::timeout(secs(10), self.probe.commit_waiting())
+            .await
+            .map_err(|_| "no commit reached the gate")?;
+        Ok(())
+    }
+
+    async fn stop(self) -> TestResult {
+        let (result, _) = self.run.stop().await?;
+        Ok(result?)
+    }
+}
+
+fn has_temporary(root: &Path) -> TestResult<bool> {
+    for entry in std::fs::read_dir(root)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if name
+            .strip_prefix(".meari-")
+            .is_some_and(|rest| rest.strip_suffix(".tmp").is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_an_idle_vault_stops_its_loop_and_deletes_its_registration() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    daemon.device.index.record_round(
+        VAULT,
+        &RoundRecord::Completed {
+            at_ms: T0,
+            conflict_copies: vec![ConflictCopyRecord {
+                copy_path: "a (pc-b).txt".to_owned(),
+                detail: "conflict copy".to_owned(),
+            }],
+            trash: None,
+            blocked: None,
+        },
+    )?;
+    let (etag, _) = remote_manifest(daemon.remote.as_ref())
+        .await?
+        .ok_or("no remote manifest")?;
+    let watches = daemon.run.events.calls();
+
+    daemon.removals().remove(VAULT).await?;
+
+    assert!(!daemon.registered(VAULT)?);
+    assert!(
+        daemon.device.index.list_issues(true)?.is_empty(),
+        "its issues went with it"
+    );
+    for _ in 0..6 {
+        assert!(lock_is_free(daemon.state.path()), "no loop holds the vault");
+        tokio::time::sleep(secs(10)).await;
+    }
+    assert_eq!(
+        daemon.run.events.calls(),
+        watches,
+        "no loop was started again"
+    );
+    assert_eq!(daemon.device.read("a.txt")?, b"a.txt", "local files stay");
+    let (after, _) = remote_manifest(daemon.remote.as_ref())
+        .await?
+        .ok_or("no remote manifest")?;
+    assert_eq!(after, etag, "the remote stays");
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_during_a_stalled_download_leaves_no_temporary_file() -> TestResult {
+    let remote = memory();
+    let other = Device::new("pc-b", Arc::clone(&remote))?;
+    let big = vec![7_u8; 64 * 1024];
+    other.write("big.bin", &big)?;
+    other.sync().await?;
+    let (etag, _) = remote_manifest(remote.as_ref())
+        .await?
+        .ok_or("no remote manifest")?;
+
+    let device = Device::new("pc-a", Arc::clone(&remote))?;
+    let probe = Arc::new(StoreProbe::new(Arc::clone(&remote)));
+    probe.stall_next_download(&blob_key(&big), 1024)?;
+    let state = tempfile::tempdir()?;
+    let run = DaemonRun::start(
+        state.path(),
+        &device.index,
+        &probe,
+        LoopOptions {
+            config: quiet_polls(),
+            ..LoopOptions::default()
+        },
+    );
+    tokio::time::timeout(secs(10), probe.download_stalled())
+        .await
+        .map_err(|_| "the download did not stall")?;
+    assert!(
+        has_temporary(device.root())?,
+        "the download wrote part of the file"
+    );
+
+    let started = Instant::now();
+    run.context.removals.remove(VAULT).await?;
+    assert!(started.elapsed() < secs(30), "{:?}", started.elapsed());
+    assert_eq!(device.index.get_vault(VAULT)?, None);
+    assert!(!has_temporary(device.root())?, "no temporary file is left");
+    assert!(!device.path("big.bin").exists(), "the file never arrived");
+    let (after, _) = remote_manifest(remote.as_ref())
+        .await?
+        .ok_or("no remote manifest")?;
+    assert_eq!(after, etag, "the remote stays");
+    let (result, _) = run.stop().await?;
+    result?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_stuck_in_its_commit_fails_the_removal_and_comes_back() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    daemon.stuck_in_commit().await?;
+    let watches = daemon.run.events.calls();
+
+    let started = Instant::now();
+    let result = daemon.removals().remove(VAULT).await;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::LoopDidNotStop(id)) if id == VAULT),
+        "{result:?}"
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited >= secs(30) && waited < secs(35),
+        "the removal waits 30 s: {waited:?}"
+    );
+    assert!(daemon.registered(VAULT)?, "the registration stays");
+
+    // The commit is never cancelled; once it goes through, the cancelled loop ends and comes back.
+    daemon.probe.set_commit_gate(false);
+    eventually("the commit goes through", secs(10), async || {
+        Ok(remote_files(daemon.remote.as_ref()).await? == names(&["a.txt", "b.txt"]))
+    })
+    .await?;
+    eventually("a new loop is started", secs(30), async || {
+        Ok(daemon.run.events.calls() > watches)
+    })
+    .await?;
+
+    daemon.removals().remove(VAULT).await?;
+    assert!(!daemon.registered(VAULT)?);
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn asking_again_after_a_timeout_waits_for_the_same_loop() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    daemon.stuck_in_commit().await?;
+    let result = daemon.removals().remove(VAULT).await;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::LoopDidNotStop(..))),
+        "{result:?}"
+    );
+
+    // The loop is still stuck; a second request waits for it instead of failing at once.
+    let removals = daemon.removals();
+    let again = tokio::spawn(async move { removals.remove(VAULT).await });
+    tokio::time::sleep(secs(5)).await;
+    assert!(!again.is_finished(), "the second request is waiting");
+    daemon.probe.set_commit_gate(false);
+    tokio::time::timeout(secs(40), again)
+        .await
+        .map_err(|_| "the second request did not finish")???;
+    assert!(!daemon.registered(VAULT)?);
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_on_another_remote_is_removed_at_once_and_forgotten() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    let elsewhere = tempfile::tempdir()?;
+    let other_remote = RemoteIdentity::new("https://other.r2.example.com", "other-bucket");
+    let last_error = || -> TestResult<Option<String>> {
+        Ok(daemon
+            .device
+            .index
+            .get_vault(OTHER)?
+            .and_then(|vault| vault.last_error))
+    };
+    daemon
+        .device
+        .index
+        .register_vault(OTHER, utf8(elsewhere.path())?, &other_remote)?;
+    eventually("the mismatch is recorded", secs(10), async || {
+        Ok(last_error()?.is_some())
+    })
+    .await?;
+
+    let started = Instant::now();
+    daemon.removals().remove(OTHER).await?;
+    assert!(started.elapsed() < secs(1), "no loop to wait for");
+    assert!(!daemon.registered(OTHER)?);
+
+    // Registered on the other remote again, it is recorded again: the supervisor forgot it.
+    daemon
+        .device
+        .index
+        .register_vault(OTHER, utf8(elsewhere.path())?, &other_remote)?;
+    eventually("the mismatch is recorded again", secs(10), async || {
+        Ok(last_error()?.is_some())
+    })
+    .await?;
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_registered_a_moment_ago_is_removed_before_its_loop_starts() -> TestResult {
+    let mut config = quiet_polls();
+    // The supervisor reads the vault list at start and then only every hour.
+    config.mailbox_interval = secs(3600);
+    let daemon = daemon_with(&["a.txt"], config).await?;
+    let second = tempfile::tempdir()?;
+    std::fs::write(second.path().join("n.txt"), b"n")?;
+    let watches = daemon.run.events.calls();
+    daemon
+        .device
+        .index
+        .register_vault(OTHER, utf8(second.path())?, &remote_identity())?;
+
+    let started = Instant::now();
+    daemon.removals().remove(OTHER).await?;
+    assert!(started.elapsed() < secs(1), "no loop to wait for");
+    assert!(!daemon.registered(OTHER)?);
+    assert_eq!(
+        daemon.run.events.calls(),
+        watches,
+        "no loop was started for it"
+    );
+    assert!(
+        remote_files_in(daemon.remote.as_ref(), OTHER)
+            .await?
+            .is_empty(),
+        "nothing was uploaded"
+    );
+    assert!(daemon.registered(VAULT)?, "the other vault stays");
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_an_unregistered_vault_is_not_found() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    let result = daemon.removals().remove("ghost").await;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::NotFound(id)) if id == "ghost"),
+        "{result:?}"
+    );
+    assert!(daemon.registered(VAULT)?);
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_removal_of_the_same_vault_is_in_progress() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    daemon.stuck_in_commit().await?;
+    let removals = daemon.removals();
+    let first = tokio::spawn(async move { removals.remove(VAULT).await });
+    tokio::time::sleep(secs(1)).await;
+
+    let second = daemon.removals().remove(VAULT).await;
+    assert!(
+        matches!(&second, Err(RemoveVaultError::InProgress(id)) if id == VAULT),
+        "{second:?}"
+    );
+    daemon.probe.set_commit_gate(false);
+    tokio::time::timeout(secs(40), first)
+        .await
+        .map_err(|_| "the first request did not finish")???;
+    assert!(!daemon.registered(VAULT)?);
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_lock_held_elsewhere_fails_the_removal_and_the_loop_comes_back() -> TestResult {
+    let mut config = quiet_polls();
+    // Taking a lock sleeps for real while it waits; paused time must not race it.
+    config.lock_wait = Duration::ZERO;
+    let daemon = daemon_with(&["a.txt"], config).await?;
+    let held = lock_vault(daemon.state.path(), VAULT, Duration::ZERO)?;
+    let watches = daemon.run.events.calls();
+
+    let result = daemon.removals().remove(VAULT).await;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::LockBusy(id)) if id == VAULT),
+        "{result:?}"
+    );
+    assert!(daemon.registered(VAULT)?, "the registration stays");
+
+    drop(held);
+    eventually("the loop is started again", secs(30), async || {
+        Ok(daemon.run.events.calls() > watches)
+    })
+    .await?;
+    daemon.stop().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_with_no_supervisor_is_shutting_down() -> TestResult {
+    let result = tokio::time::timeout(secs(1), VaultRemovals::new().remove(VAULT))
+        .await
+        .map_err(|_| "the request waited for an answer")?;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::ShuttingDown)),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_after_the_daemon_stopped_is_shutting_down() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    let removals = daemon.removals();
+    let (result, _) = daemon.run.stop().await?;
+    result?;
+
+    let result = tokio::time::timeout(secs(1), removals.remove(VAULT))
+        .await
+        .map_err(|_| "the request waited for an answer")?;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::ShuttingDown)),
+        "{result:?}"
+    );
+    assert!(daemon.device.index.get_vault(VAULT)?.is_some());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_answers_a_waiting_removal_at_once() -> TestResult {
+    let daemon = daemon_with(&["a.txt"], quiet_polls()).await?;
+    daemon.stuck_in_commit().await?;
+    let removals = daemon.removals();
+    let waiting = tokio::spawn(async move { removals.remove(VAULT).await });
+    tokio::time::sleep(secs(1)).await;
+
+    daemon.run.begin_shutdown();
+    let result = tokio::time::timeout(secs(1), waiting)
+        .await
+        .map_err(|_| "shutdown did not answer the request")??;
+    assert!(
+        matches!(&result, Err(RemoveVaultError::ShuttingDown)),
+        "{result:?}"
+    );
+    assert!(daemon.registered(VAULT)?, "the registration stays");
+    daemon.probe.set_commit_gate(false);
+    daemon.stop().await
 }
