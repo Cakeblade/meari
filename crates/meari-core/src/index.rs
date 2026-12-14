@@ -280,6 +280,12 @@ pub trait StateIndex: Send + Sync {
     /// Lists registered vaults ordered by `vault_id`.
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 
+    /// Deletes the vault's registration in one write transaction; its entries, issues, and
+    /// blocked paths go with it through the foreign keys. `VaultNotFound` when it is not
+    /// registered. The daemon's supervisor or the CLI calls it under the vault lock
+    /// (`docs/modules/daemon/interface.md` §6 "볼트 해제").
+    fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError>;
+
     /// Lists every entry of a vault (the Base) in binary `(parent_dir, name)` order.
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
 

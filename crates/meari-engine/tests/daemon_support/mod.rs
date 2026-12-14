@@ -420,6 +420,10 @@ impl StateIndex for FlakyIndex {
         self.inner.list_vaults()
     }
 
+    fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError> {
+        self.inner.remove_vault(vault_id)
+    }
+
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError> {
         self.inner.list_entries(vault_id)
     }

@@ -268,6 +268,18 @@ impl StateIndex for SqliteStateIndex {
         self.with_connection(|conn| query_vaults(conn, &sql, []))
     }
 
+    fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError> {
+        self.with_write_transaction(|transaction| {
+            let deleted = transaction
+                .execute("DELETE FROM vaults WHERE vault_id = ?1", [vault_id])
+                .map_err(backend)?;
+            if deleted == 0 {
+                return Err(IndexError::VaultNotFound(vault_id.to_owned()));
+            }
+            Ok(())
+        })
+    }
+
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError> {
         let sql = format!(
             "SELECT {ENTRY_COLUMNS} FROM entries WHERE vault_id = ?1 ORDER BY parent_dir, name"

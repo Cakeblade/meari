@@ -7,6 +7,9 @@ use super::{SqliteStateIndex, backend};
 
 const ISSUE_COLUMNS: &str = "issue_id, vault_id, kind, target_path, detail_msg, created_at,
                             resolved, approval_token, requested_action";
+// Even an INSERT ignored by ON CONFLICT advances the issue sequence.
+pub(super) const OPEN_ISSUE_SQL: &str = "SELECT 1 FROM inbox_issues
+    WHERE vault_id = ?1 AND kind = ?2 AND target_path = ?3 AND resolved = 0";
 
 impl IssueInbox for SqliteStateIndex {
     fn list_issues(&self, include_resolved: bool) -> Result<Vec<InboxIssue>, IndexError> {
@@ -77,12 +80,13 @@ impl IssueInbox for SqliteStateIndex {
 
     fn issue_counts(&self) -> Result<IssueCounts, IndexError> {
         self.with_connection(|conn| {
-            let (unresolved, latest_issue_id): (i64, Option<i64>) = conn
+            let (unresolved, sequence, max_issue_id): (i64, Option<i64>, Option<i64>) = conn
                 .query_row(
                     "SELECT (SELECT COUNT(*) FROM inbox_issues WHERE resolved = 0),
+                            (SELECT seq FROM sqlite_sequence WHERE name = 'inbox_issues'),
                             (SELECT MAX(issue_id) FROM inbox_issues)",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(backend)?;
             let unresolved = usize::try_from(unresolved).map_err(|error| {
@@ -90,7 +94,7 @@ impl IssueInbox for SqliteStateIndex {
             })?;
             Ok(IssueCounts {
                 unresolved,
-                latest_issue_id,
+                latest_issue_id: sequence.max(max_issue_id),
             })
         })
     }
@@ -266,6 +270,9 @@ pub(super) fn insert_conflict(
     at_ms: i64,
     copy: &ConflictCopyRecord,
 ) -> Result<(), IndexError> {
+    if open_issue_exists(transaction, vault_id, 1, &copy.copy_path)? {
+        return Ok(());
+    }
     transaction
         .execute(
             "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
@@ -283,6 +290,9 @@ pub(super) fn insert_trash_threshold(
     at_ms: i64,
     detail: &str,
 ) -> Result<(), IndexError> {
+    if open_issue_exists(transaction, vault_id, 4, "")? {
+        return Ok(());
+    }
     transaction
         .execute(
             "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
@@ -292,6 +302,19 @@ pub(super) fn insert_trash_threshold(
         )
         .map_err(backend)?;
     Ok(())
+}
+
+fn open_issue_exists(
+    transaction: &Transaction<'_>,
+    vault_id: &str,
+    kind: i64,
+    target_path: &str,
+) -> Result<bool, IndexError> {
+    transaction
+        .prepare(OPEN_ISSUE_SQL)
+        .map_err(backend)?
+        .exists(params![vault_id, kind, target_path])
+        .map_err(backend)
 }
 
 pub(super) fn insert_hold(

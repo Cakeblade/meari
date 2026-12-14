@@ -26,6 +26,9 @@ pub(super) fn replace_paths(
     let mut delete_path = transaction
         .prepare("DELETE FROM blocked_paths WHERE vault_id = ?1 AND path = ?2")
         .map_err(backend)?;
+    let mut find_open_issue = transaction
+        .prepare(inbox::OPEN_ISSUE_SQL)
+        .map_err(backend)?;
     let mut open_issue = transaction
         .prepare(
             "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at)
@@ -53,6 +56,12 @@ pub(super) fn replace_paths(
             close_issue
                 .execute(params![vault_id, path, completed])
                 .map_err(backend)?;
+        }
+        if find_open_issue
+            .exists(params![vault_id, 2, path])
+            .map_err(backend)?
+        {
+            continue;
         }
         open_issue
             .execute(params![vault_id, path, blocked.detail, at_ms])

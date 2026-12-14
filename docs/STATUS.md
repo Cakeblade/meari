@@ -133,6 +133,8 @@
        * 의존성: `toml` 1.2.3·`rpassword` 7.5.5·`windows-registry` 0.6.1(MSRV 1.91에 맞음)을 받아 두었다. 쓰지 않는 의존성 경고 때문에 `Cargo.toml`에는 쓰는 단계(M6-c·M6-d) 직전에 넣는다.
        * 계약 고정: `meari-core` 원격 볼트 DTO, frontend §1·§4①·§5①②·§9①, daemon §2·§6 "볼트 해제", data-spec §3·§4①·§5 `config.toml`·`credentials`.
        * 워크스페이스 시험 705개(Windows). 결과는 plans/M6.md "M6-0 진행 결과".
+     * [진행] M6-a 볼트 해제: 설계 v2 승인(2026-12-15, plans/M6.md "M6-a 설계"). a-01 인덱스, a-02a 루프 안전망·이름으로 정리·`disconnect_vault`, a-02b 감독자의 해제.
+       * a-01 완료: `StateIndex::remove_vault`, 열린 이슈가 있으면 번호를 쓰지 않는 삽입, 줄지 않는 `latest_issue_id`. 계약 시험 11개. 워크스페이스 시험 716개(Windows). 결과는 plans/M6.md "M6-a-01 진행 결과".
 
 ---
 
