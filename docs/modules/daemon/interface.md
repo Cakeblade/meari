@@ -752,6 +752,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
 | 종료 유예 | 30초(볼트 루프, HTTP 요청, 복원 작업을 같이 기다림) | |
 | 휴지통 한도 (M5) | 1,000개 또는 1 GiB(넘으면 `trash_threshold` 이슈) | `--trash-limit-entries`, `--trash-limit-size` |
+| 로그 파일 (M5) | `--log-file`이 있으면 10 MiB를 넘을 때 회전, 옛 파일 셋(`.1`~`.3`) | `--log-max-size`(1 KiB 이상, `--log-file`과 함께만) |
 | GC 일정 (M5) | 기동 뒤 5분에 첫 시도, 그 뒤 판의 결과에 따라(§8 "일정"). 결재 우편함 5초, 비우기 실패 뒤 1분 | `--gc-interval` 등(§8 "기본값") |
 | HTTP 포트 (M4) | 47700, `127.0.0.1`만 | `--http-port` |
 | 로그인 코드 (M4) | 60초 한 번, 최대 16개 | |
@@ -841,6 +842,31 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **잠들기:** 스케줄러가 낸 깨어날 시각으로 `sleep_until`한다. 몰아서 깨우는 `interval`은 쓰지 않는다.
 * **절전 재개:** 벽시계와 단조 시계의 차이가 갑자기 벌어지면 재개로 보고, 재시도 간격을 초기화한 뒤 바로 폴링한다.
 * **로그:** 건너뛴 키는 디버그 수준으로만 남기고, 볼트의 건너뛴 키 집합이 바뀔 때만 경고한다.
+
+### 로그 파일 (M5)
+`meari daemon --log-file <경로>`의 파일은 크기로 회전한다. 쓰는 쪽은 데몬 하나뿐이다(트레이는 `<상태 폴더>/daemon.log`를 넘긴다). 결정 근거는 plans/M5.md X6과 "M5-f 설계" 1.
+```rust
+// meari::log_file (crates/meari)
+pub struct RotatingLog { /* Mutex 안의 경로, 열린 파일, 지금 크기, 다음 회전 시도 크기 */ }
+impl RotatingLog {
+    pub const KEEP: usize = 3;                                       // <경로>.1 ~ .3
+    pub fn open(path: &Path, max_bytes: u64) -> io::Result<Self>;   // 0이면 InvalidInput. 덧붙여 연다
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLog;   // 사건 하나 = make_writer 한 번
+```
+* **회전 시점:** 사건을 쓰기 전에 지금 크기가 다음 회전 시도 크기 이상이면 회전한다. 열 때 다음 시도 크기는 `max_bytes`다(기동 때 이미 넘은 파일은 첫 사건에서 회전). 사건은 회전 뒤 새 파일에 쓰고 나누지 않는다(마지막 사건만큼 한도를 넘을 수 있다).
+* **이름:** 회전 파일은 파일 이름 끝에 붙인다: `daemon.log.1`(가장 최근)~`.3`, 옮기는 중의 `daemon.log.rotating`.
+* **순서:**
+  1. 열린 파일을 닫는다.
+  2. `.rotating`이 남아 있으면(회전 도중 강제 종료) 그것을 먼저 민다(4번과 같다).
+  3. 원본을 `.rotating`으로 옮긴다. 실패하면 아무것도 지우거나 밀지 않는다.
+  4. `.3`을 지우고 `.2 → .3`, `.1 → .2`, `.rotating → .1`로 민다(없는 파일은 건너뜀). 중간에 실패하면 `.rotating`을 원본 이름으로 되돌린다.
+  5. 새 원본을 만든다.
+* **실패:** 회전이 실패하면 원본을 다시 덧붙여 열고 계속 쓴다(사건을 잃지 않음).
+  * 다시 연 파일의 실제 크기가 `max_bytes` 이상이면 다음 시도는 `크기 + min(1 MiB, max_bytes)`, 아래면 `max_bytes`다. 줄마다 다시 시도하지 않는다.
+  * 다시 열기까지 실패하면 그 사건만 버리고(`io::Error`) 다음 사건에서 다시 연다.
+  * 실패는 stderr에 한 줄 남긴다(로그 자신에게 쓰지 않는다).
+* 독이 든 `Mutex`는 `PoisonError::into_inner`로 계속 쓴다.
 
 ---
 

@@ -125,6 +125,9 @@ pub(super) struct Daemon {
     /// Append daemon logs to this file.
     #[arg(long, value_name = "PATH")]
     pub(super) log_file: Option<PathBuf>,
+    /// Rotate the log at this size (B, KiB, MiB, or GiB, at least 1 KiB).
+    #[arg(long, value_name = "SIZE", default_value = "10MiB", value_parser = parse_log_max_size, requires = "log_file")]
+    pub(super) log_max_size: u64,
     /// HTTP port on 127.0.0.1 (1024 to 65535, or 0 to let the OS choose).
     #[arg(long, value_name = "PORT", default_value_t = DEFAULT_HTTP_PORT, value_parser = http_port)]
     pub(super) http_port: u16,
@@ -146,6 +149,14 @@ fn http_port(value: &str) -> Result<u16, String> {
         Ok(port @ (0 | 1024..=u16::MAX)) => Ok(port),
         Ok(_) | Err(_) => Err("use 0 or a port between 1024 and 65535".to_owned()),
     }
+}
+
+fn parse_log_max_size(value: &str) -> Result<u64, String> {
+    let size = parse_size(value)?;
+    if size < 1_024 {
+        return Err("use a size of at least 1KiB".to_owned());
+    }
+    Ok(size)
 }
 
 #[derive(Args)]

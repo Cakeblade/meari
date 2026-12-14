@@ -236,6 +236,7 @@ mod tests {
             poll_interval,
             debounce,
             log_file: None,
+            log_max_size: 10 << 20,
             http_port: meari_core::api::DEFAULT_HTTP_PORT,
             gc_timing: GcTiming {
                 trash_retention: gc.retention,

@@ -372,7 +372,9 @@ async fn deferred_keys_are_left_alone_on_every_side() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+// Paused time: the 50 ms below pass only once nothing else can run, that is, when the round
+// waits for the permit (blocking work such as scanning holds the clock still).
+#[tokio::test(start_paused = true)]
 async fn a_download_waiting_for_a_shared_permit_stops_on_cancel() -> TestResult {
     let store = memory();
     let a = Device::new("win-desktop", Arc::clone(&store))?;

@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::Path;
@@ -23,6 +22,7 @@ pub mod discovery;
 mod gc;
 mod inbox;
 mod inspect;
+pub mod log_file;
 mod paths;
 mod report;
 mod rules;
@@ -37,6 +37,7 @@ mod vault;
 pub mod web;
 
 use args::{Cli, Command, TrashCommand, VaultCommand};
+use log_file::RotatingLog;
 
 type CommandResult<T> = Result<T, String>;
 
@@ -72,9 +73,9 @@ pub trait Host {
     }
 
     /// Starts this process's logging at `level`, with the storage client's own request logs at
-    /// `warn`. `RUST_LOG` overrides both; with `file`, the log is
-    /// appended to that file instead of stderr. The default does nothing.
-    fn start_logging(&self, _level: &str, _file: Option<&Path>) -> Result<(), String> {
+    /// `warn`. `RUST_LOG` overrides both. With `file`, logging appends to the given path and
+    /// rotates at the given size in bytes. The default does nothing.
+    fn start_logging(&self, _level: &str, _file: Option<(&Path, u64)>) -> Result<(), String> {
         Ok(())
     }
 
@@ -108,7 +109,7 @@ impl Host for SystemHost {
         signal::shutdown_signal()
     }
 
-    fn start_logging(&self, level: &str, file: Option<&Path>) -> Result<(), String> {
+    fn start_logging(&self, level: &str, file: Option<(&Path, u64)>) -> Result<(), String> {
         // object_store logs each retried request at info; the vault loop reports poll failures
         // itself, so its retries stay out of the default log (`RUST_LOG` can bring them back).
         let filter = self.var_os("RUST_LOG").map_or_else(
@@ -116,11 +117,8 @@ impl Host for SystemHost {
             |value| EnvFilter::new(value.to_string_lossy()),
         );
         let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
-        let result = if let Some(path) = file {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+        let result = if let Some((path, max_bytes)) = file {
+            let file = RotatingLog::open(path, max_bytes)
                 .map_err(|error| format!("could not open log file {}: {error}", path.display()))?;
             subscriber.with_ansi(false).with_writer(file).try_init()
         } else {
@@ -164,7 +162,11 @@ where
     };
 
     let (level, log_file) = if let Command::Daemon(options) = &cli.command {
-        ("info", options.log_file.as_deref())
+        let file = options
+            .log_file
+            .as_deref()
+            .map(|path| (path, options.log_max_size));
+        ("info", file)
     } else {
         ("warn", None)
     };
