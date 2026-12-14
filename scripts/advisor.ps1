@@ -101,8 +101,15 @@ $note = switch ($status) {
 }
 Add-Content -Encoding utf8 -LiteralPath $logFile "## $(Get-Date -Format 'HH:mm:ss') 답변 $note`n`n$answer`n"
 
-"[어드바이저] $Model $note"
-"[기록] $logFile"
-''
-$answer
+# Print in UTF-8 too: callers that read this output as UTF-8 would otherwise see the answer
+# garbled, although the log file above is fine.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    "[어드바이저] $Model $note"
+    "[기록] $logFile"
+    ''
+    $answer
+} finally {
+    [Console]::OutputEncoding = $consoleEncoding
+}
 exit $status
