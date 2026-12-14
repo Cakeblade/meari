@@ -64,8 +64,9 @@ pub struct VaultStatusDto {
 pub struct DaemonStatusResponse {
     pub daemon_state: DaemonState,
     pub unresolved_issue_count: usize,
-    /// Largest issue id ever created, open or closed; `None` before the first issue. Issue ids
-    /// are never reused, so a client counts new issues against an earlier value.
+    /// Largest issue id ever issued, even if that issue was later deleted with its vault (M6);
+    /// `None` before the first issue. It never decreases and ids are never reused, so a client
+    /// counts new issues against an earlier value.
     pub latest_issue_id: Option<i64>,
     pub active_transfers: ActiveTransfers,
     pub vaults: Vec<VaultStatusDto>,
@@ -77,12 +78,23 @@ pub struct VaultListResponse {
     pub vaults: Vec<VaultStatusDto>,
 }
 
-/// Remote vault listing; its path answers `501 not_implemented` until `vaults/index.json`
-/// exists (M5).
+/// One vault found in the bucket by listing its manifest objects under `vaults/` (M6, Y1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteVaultSummaryDto {
+pub struct RemoteVaultDto {
     pub vault_id: String,
-    pub connected: bool,
+    /// Size of the vault's manifest object in bytes, from the listing.
+    pub manifest_size: u64,
+    /// When the manifest object was last written, in remote Unix milliseconds, from the listing.
+    pub last_modified_ms: i64,
+    /// This device's folder when a vault with this id is registered here on the daemon's
+    /// remote; `None` when it is not registered or is registered on another remote.
+    pub local_path: Option<String>,
+}
+
+/// `GET /api/v1/remote-vaults`, ordered by `vault_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVaultListResponse {
+    pub vaults: Vec<RemoteVaultDto>,
 }
 
 /// `POST /api/v1/vaults`. Only `use_default_filter: true` is accepted until user exclusion

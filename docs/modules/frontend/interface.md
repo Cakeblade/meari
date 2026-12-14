@@ -12,11 +12,13 @@
   * **화면 (`/`, `/vaults/...`, `/inbox/...`, `/login`, `/logout`, `/assets/...`):** 브라우저가 쓴다. 세션 쿠키로 인증한다(§3③). HTML 페이지와 HTMX 조각을 준다.
 * **CLI와의 관계 (W4):**
   * CLI 명령(`status`, `inbox`, `vault`, `trash`)은 지금처럼 `state.db`와 엔진을 직접 쓴다. 데몬이 꺼져 있어도 동작해야 하기 때문이다.
-  * HTTP를 부르는 CLI 명령은 `meari dashboard` 하나다(§8①).
-  * **규칙은 한 벌만 둔다:** 아래 세 규칙은 `meari` 크레이트 안의 공용 함수로 두고 CLI와 HTTP 처리기가 같이 부른다.
+    * 예외는 `vault remove`다(M6). 데몬이 켜져 있으면 해제를 감독자가 맡아야 하므로 API를 부른다(§5②).
+  * HTTP를 부르는 CLI 명령은 `meari dashboard`(§8①)와, 데몬이 켜져 있을 때의 `meari vault remove`(§5②)다.
+  * **규칙은 한 벌만 둔다:** 아래 규칙은 `meari` 크레이트 안의 공용 함수로 두고 CLI와 HTTP 처리기가 같이 부른다.
     * `available_actions` 도출(§7①의 표)
     * 결재·확인의 오류 매핑(§7②의 표)
     * 볼트 등록 검증(§5②)
+    * 원격 볼트 목록 만들기(§5②, M6). CLI `meari vault remote`는 데몬을 거치지 않고 같은 함수로 직접 나열한다.
 * **목록이 보여 주는 것:** 디렉터리 목록과 검색은 이 기기의 Base(마지막으로 원격과 합의한 항목, daemon §2 3번)만 보여 준다. 아직 올리지 않은 로컬 새 파일은 나오지 않는다. 엔진은 `Conflict`·`Blocked` 상태를 기록하지 않으므로 `status`는 사실상 늘 `synced`다.
 * **화면 언어:** 영어로 시작한다(CLI와 같음). 다국어는 나중이다.
 
@@ -159,8 +161,8 @@
 | 409 | `vault_conflict` | 같은 볼트 id가 있거나 경로가 다른 볼트와 겹침 |
 | 409 | `remote_mismatch` | 볼트에 등록된 원격이 데몬의 원격 설정과 다름 |
 | 500 | `internal` | 상태 DB 오류, 장부 해석 오류, 원격 저장소 인증 실패(`Unauthorized`, 다시 해도 안 됨), 그 밖의 내부 오류 |
-| 501 | `not_implemented` | 미룬 경로(§5③) |
-| 503 | `unavailable` | 그 밖의 원격 저장소 오류·커밋 경합·종료로 인한 복원 취소(다시 시도), 종료 신호 뒤의 쓰기 요청 |
+| 501 | `not_implemented` | 미룬 경로. M6에서 미룬 경로를 모두 구현해 지금은 쓰는 곳이 없다 |
+| 503 | `unavailable` | 그 밖의 원격 저장소 오류·커밋 경합·종료로 인한 복원 취소(다시 시도), 종료 신호 뒤의 쓰기 요청, 끝내지 못한 볼트 해제(M6: 루프가 30초 안에 멈추지 않음, 볼트 잠금 바쁨, 같은 볼트의 해제가 진행 중) |
 
 * `replaced_by`는 `issue_closed`에서만 값이 있고, 그 밖에는 `null`이다.
 * 상태 코드는 `ApiErrorCode::http_status`가 정한다.
@@ -201,7 +203,7 @@
   * 나머지는 `vaults` 행 그대로다. 순서는 `vault_id` 오름차순이다.
 * **이슈 수와 번호:**
   * `unresolved_issue_count`: 열린 이슈 수.
-  * `latest_issue_id`: 열린 것과 닫힌 것을 모두 합쳐 가장 큰 이슈 번호다. 이슈가 하나도 없으면 `null`이다. 이슈 번호는 재사용되지 않으므로(`AUTOINCREMENT`) 트레이는 이전 값과의 차이로 새 이슈 수를 센다.
+  * `latest_issue_id`: 지금까지 발급된 가장 큰 이슈 번호다. 볼트 해제로 그 이슈가 지워져도 내려가지 않는다(M6, daemon §2 "이슈 번호"). 이슈가 한 번도 없었으면 `null`이다. 이슈 번호는 재사용되지 않고, 이미 열린 같은 이슈를 다시 감지해도 번호를 쓰지 않는다. 그래서 트레이는 이전 값과의 차이로 새 이슈 수를 센다.
   * 두 값은 `IssueInbox::issue_counts`로 구한다(M5). 한 문장으로 읽으므로 같은 순간의 값이다. 닫힌 이슈를 모두 읽지 않는다.
   * 볼트의 `hold_issue_id`는 열린 이슈(`list_issues(false)`)에서 찾는다(M5).
 * **`active_transfers`:** 모든 볼트를 합친, 지금 전송 허가를 쥔 올리기·받기 수다(daemon §5 `TransferLimits::active`).
@@ -211,7 +213,7 @@
   3. `idle`: 그 밖.
   * `last_error`·`watch_error`는 `daemon_state`를 바꾸지 않는다. 오류는 데몬이 스스로 다시 시도하고, 일시 오류까지 "주의"로 치면 오프라인 노트북이 내내 주의 아이콘이 된다. 두 값은 볼트 항목에 있으므로 화면과 트레이 툴팁이 따로 보여 준다.
 
-### ② 볼트 목록과 연결
+### ② 볼트 목록, 연결, 해제
 * **목록:** `GET /api/v1/vaults` → `VaultListResponse { vaults }`. 항목은 ①과 같은 `VaultStatusDto`다.
 * **연결:** `POST /api/v1/vaults`
   * **입력 (`ConnectVaultRequest`):** `{ "vault_id": "papers", "local_path": "D:\\Workspace\\Papers", "use_default_filter": true }`
@@ -224,11 +226,21 @@
     * 1~4의 실패는 `400 bad_request`다.
   * **출력:** `201`과 새 볼트의 `VaultStatusDto`.
   * 감독자가 다음 볼트 목록 읽기(5초 안)에 그 볼트의 루프를 띄운다.
-
-### ③ 미룬 경로 (M5)
-아래 경로는 인증 뒤 `501 not_implemented`다.
-* `GET /api/v1/remote-vaults`: 버킷의 볼트 목록(`vaults/index.json`).
-* `DELETE /api/v1/vaults/{vault_id}`: 이 기기의 볼트 연결 해제.
+* **원격 볼트 목록 (M6):** `GET /api/v1/remote-vaults` → `RemoteVaultListResponse { vaults }`. 결정 근거는 plans/M6.md Y1.
+  * 데몬의 원격에서 `list("vaults/")`를 끝까지 나열한다. 장부 키(`parse_manifest_object_key`가 볼트 id를 돌려주는 키)만 고르고, 그 밖의 키(예약 키 `vaults/index.json` 포함)는 조용히 건너뛴다. 장부 내용은 읽지 않는다.
+  * **항목 (`RemoteVaultDto`):** `vault_id`, `manifest_size`와 `last_modified_ms`(나열 결과 그대로), `local_path`. `local_path`는 같은 id의 볼트가 이 기기에 **데몬의 원격으로** 등록돼 있을 때만 있다. 다른 원격으로 등록돼 있으면 `null`이고, 그 id로 연결하면 `409 vault_conflict`다.
+  * **정렬:** `vault_id` 오름차순.
+  * **오류:** 원격 인증 실패(`Unauthorized`)는 `500 internal`, 그 밖의 원격 오류는 `503 unavailable`이다(§4①, 다른 원격 조회와 같음).
+  * 요청마다 나열하고 캐시하지 않는다. 장부를 읽지 않으므로 휴지통 장부 읽기의 세마포어(daemon §6 "HTTP 계층과 조립")와 상관없다.
+* **해제 (M6):** `DELETE /api/v1/vaults/{vault_id}`. 결정 근거는 plans/M6.md Y2·Y3.
+  * 이 기기의 등록만 지운다: 볼트 행과, 외래 키로 함께 지워지는 항목·이슈·막힌 경로(data-spec §3). 로컬 폴더의 파일과 원격 장부·블롭은 건드리지 않는다. 로컬 폴더가 이미 없어도 된다.
+  * 처리기는 해제를 감독자에게 맡기고 결과를 기다린다. 순서는 daemon §6 "볼트 해제"다. 처리기가 DB 행을 직접 지우지 않는다.
+  * **출력:** `204`(본문 없음).
+  * **오류:** 볼트 id 문자 집합·길이 위반은 `400`, 등록되지 않은 볼트는 `404`다. 루프가 30초 안에 멈추지 않음·볼트 잠금 바쁨(다른 프로세스)·같은 볼트의 해제가 진행 중·데몬 종료 중이면 `503 unavailable`이고 행은 그대로다. 상태 DB 오류는 `500`이다.
+  * **CLI `meari vault remove <id>`:**
+    * 데몬이 켜져 있으면(데몬 잠금) 발견 파일로 이 경로를 부른다. HTTP 시한은 40초다(감독자의 해제 대기 30초보다 길게).
+    * 데몬 잠금이 잡혀 있는데 발견 파일이 없거나(기동·종료 사이) API에 닿지 못하면, 지우지 않고 종료 코드 1이다.
+    * 데몬이 꺼져 있으면 daemon §6 "볼트 해제"의 4번(잠금, 임시 파일 정리, 행 삭제)을 직접 한다.
 
 ---
 
@@ -422,6 +434,8 @@
 | `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync|approve_gc|acknowledge` → 바뀐 이슈 행 조각. 휴지통 한도 이슈의 `approve_gc` 버튼 이름은 "Empty trash"다(M5) |
 | `/vaults` | GET | 볼트 목록과 연결 폼 |
 | `/vaults` | POST | 폼 `vault_id`, `local_path` → 결과 조각(§5② 검증, 기본 필터 고정) |
+| `/vaults/{vault_id}/disconnect` | POST | 해제(M6, §5②) → `200`과 빈 조각(그 볼트의 줄이 사라짐). HTMX 설정이 `204`를 화면에 반영하지 않으므로 `204`를 쓰지 않는다. 버튼은 확인을 받는다 |
+| `/remote-vaults` | GET | 버킷의 볼트 목록(M6, §5②). 이 기기에 없는 볼트마다 연결 폼 |
 | `/vaults/{vault_id}/browse?dir=` | GET | `Index of /<dir>` 목록 |
 | `/vaults/{vault_id}/search?q=` | GET | 검색 결과 |
 | `/vaults/{vault_id}/trash?dir=` | GET | 휴지통 목록(고르는 칸 포함) |
@@ -431,6 +445,7 @@
 | `/assets/htmx.min.js`, `/assets/meari.css` | GET | 내장 정적 파일. 세션 없이 받는다 |
 
 * 화면 처리기는 JSON API와 같은 공용 함수와 같은 규칙을 쓴다. 다른 것은 표현(HTML)뿐이다.
+* M6 화면(원격 볼트 목록, 그 연결 폼의 경로와 결과 조각, 해제 버튼)의 표식은 M6-b 설계에서 §③에 더한다.
 * 모든 화면에 로그아웃 버튼이 있다.
 
 ### ② HTML과 HTMX 규칙

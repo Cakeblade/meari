@@ -76,6 +76,7 @@ CREATE TABLE vaults (
 
 * **"동기화 중"은 기록하지 않는다 (v2):** 프로세스가 라운드 도중 죽으면 그 값이 남아 거짓이 된다. 지금 라운드가 도는지는 그 볼트의 잠금 파일(`locks/<vault_id>.lock`)이 잠겨 있는지로 판단한다.
 * **`last_error`와 `watch_error`는 출처가 다르다:** 라운드 결과는 `last_error`에만, 감시 상태는 `watch_error`에만 쓴다. 라운드가 성공해도 감시 실패 기록은 지워지지 않는다.
+* **볼트 해제 (M6):** 이 기기의 해제는 이 행을 지운다. `entries`·`inbox_issues`·`blocked_paths`의 행은 외래 키(`ON DELETE CASCADE`)로 함께 지워진다. 스키마는 그대로다(daemon §6 "볼트 해제").
 * **`trash_state` (v3):** 휴지통을 잰 데몬 라운드만 바꾼다(daemon §2 7번). 1이면 사람이 이슈를 확인해 닫아도 같은 넘침으로 다시 열지 않는다. 휴지통이 한도 아래로 내려가야 0이 된다.
 
 ### ② 파일 및 디렉터리 기준 상태 테이블 (`entries`)
@@ -132,6 +133,7 @@ CREATE UNIQUE INDEX idx_issues_open_target ON inbox_issues (vault_id, kind, targ
     WHERE resolved = 0;
 ```
 
+* **이슈 번호 (M6):** `AUTOINCREMENT`라 번호를 다시 쓰지 않는다. 이미 열린 같은 이슈가 있으면 삽입하지 않는다. 무시된 삽입도 `sqlite_sequence`를 올리므로, 먼저 읽고 없을 때만 넣는다. 상태 API의 `latest_issue_id`는 `sqlite_sequence`와 `MAX(issue_id)` 중 큰 것이다(daemon §2 "이슈 번호").
 * **이슈 행은 만든 뒤 내용을 바꾸지 않는다 (v2):** 바뀌는 것은 `resolved`와 `requested_action`뿐이다. 보류 판정이 바뀌면 옛 이슈를 3(대체됨)으로 닫고 새 행을 연다. 그래서 이슈 id로 결재하면 언제나 사람이 본 토큰을 승인한다.
 * **결재 요청:** `requested_action`은 열린 보류 이슈(1)와 열린 휴지통 한도 이슈(2, v3)에만 붙고, 데몬이 켜져 있을 때만 기록한다. 데몬은 시작할 때 남아 있는 결재 요청을 지운다(꺼진 사이에 쌓인 결재가 나중에 갑자기 실행되지 않게).
 
@@ -151,8 +153,8 @@ CREATE TABLE blocked_paths (
 
 ## 4. 원격 버킷 데이터 규격
 
-### ① 볼트 인덱스 (`vaults/index.json`)
-버킷에 존재하는 볼트 목록과 각 볼트 장부의 최신 버전 힌트를 담는 수백 바이트짜리 경량 JSON 파일이다. 다중 볼트 운용 시 개별 볼트를 일일이 폴링하는 대신 이 파일 하나만 `HEAD`로 먼저 확인하여 트랜잭션 횟수를 줄인다.
+### ① 볼트 인덱스 (`vaults/index.json`, M6에서 없앰)
+만든 적이 없고 만들지 않는다(plans/M6.md Y1). 버킷의 볼트 목록은 `vaults/` 아래 장부 객체를 나열해 얻는다(GC는 daemon §8, 원격 볼트 목록은 frontend §5②). 기기마다 따로 고쳐야 하는 파일이 없으니 맞지 않는 목록도 없다. 키 `vaults/index.json`은 예약으로 남아, 나열하는 쪽이 건너뛴다.
 
 ### ② 볼트 장부 (`vaults/<vault_id>/manifest`) — 봉투 헤더(Envelope) 구조
 특정 압축·직렬화 확장자(`.zst` 등)에 묶이지 않도록 오브젝트 키는 확장자 없는 `manifest`로 두고, 파일 선두에 고정 크기 **봉투 헤더(Envelope Header)**를 붙여 직렬화·압축 코덱을 언제든 교체할 수 있게 한다.
@@ -241,6 +243,8 @@ GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에�
 │   ├── .tray.lock                         트레이가 사는 동안 (M4)
 │   └── <vault_id>.lock                    그 볼트의 라운드 동안 (M2)
 ├── api.token                              로컬 제어 API 토큰 (M4)
+├── config.toml                            설정 (M6, 사람이 고침, 없어도 됨)
+├── credentials                            원격 접근 키 한 쌍 (M6, 비밀값)
 ├── http.json                              데몬의 HTTP 발견 파일 (M4, 데몬이 도는 동안)
 └── daemon.log                             트레이가 띄운 데몬의 로그 (M4)
 ```
@@ -260,4 +264,70 @@ GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에�
   * 정상 종료면 데몬 잠금을 놓기 전에 지운다. 강제 종료로 남은 파일은 풀린 데몬 잠금으로 "데몬 꺼짐"임을 안다.
   * 다음 데몬은 잠금을 얻자마자 남은 파일을 지우고, 포트를 바인딩한 뒤에 새로 쓴다. 그래서 잠금이 잡혀 있는데 옛 포트를 가리키는 파일이 보이는 때가 거의 없다.
   * 토큰을 담지 않는다.
-* **`daemon.log` (M4):** 트레이가 콘솔 창 없이 띄운 데몬의 `--log-file`이다. 회전은 아직 없다(M5).
+* **`daemon.log` (M4):** 트레이가 콘솔 창 없이 띄운 데몬의 `--log-file`이다. M5부터 크기로 회전한다(daemon §6 "로그 파일").
+* **`config.toml` (M6):** 사람이 고치는 설정이다. 결정 근거는 plans/M6.md Y4~Y7이다.
+  ```toml
+  device_name = "pc-a"
+
+  [remote]
+  endpoint = "https://<계정>.r2.cloudflarestorage.com"
+  bucket = "meari"
+  region = "auto"            # 없으면 auto
+  allow_http = false         # 없으면 false
+
+  [daemon]
+  http_port = 47700
+  poll_interval = 15         # 초
+  debounce = 2               # 초
+  log_file = "daemon.log"    # 상대 경로는 상태 폴더 기준
+  log_max_size = "10MiB"
+
+  [trash]
+  retention = "30d"
+  limit_entries = 1000
+  limit_size = "1GiB"
+
+  [gc]
+  interval = "24h"
+  grace = "7d"
+  ```
+  * **키와 인자·환경 변수:**
+
+    | 키 | 인자 | 환경 변수 |
+    |---|---|---|
+    | `device_name` | | `MEARI_DEVICE_NAME` |
+    | `remote.endpoint` | `vault add --endpoint` | `MEARI_S3_ENDPOINT` |
+    | `remote.bucket` | `vault add --bucket` | `MEARI_S3_BUCKET` |
+    | `remote.region` | | `MEARI_S3_REGION` |
+    | `remote.allow_http` | | `MEARI_S3_ALLOW_HTTP`(`1`이면 참) |
+    | `daemon.http_port` | `--http-port` | |
+    | `daemon.poll_interval` | `--poll-interval` | |
+    | `daemon.debounce` | `--debounce` | |
+    | `daemon.log_file` | `--log-file` | |
+    | `daemon.log_max_size` | `--log-max-size` | |
+    | `trash.retention` | `--trash-retention` | |
+    | `trash.limit_entries` | `--trash-limit-entries` | |
+    | `trash.limit_size` | `--trash-limit-size` | |
+    | `gc.interval` | `--gc-interval` | |
+    | `gc.grace` | `--gc-grace` | |
+  * **우선순위:** 키마다 인자 > 환경 변수 > 설정 파일 > 기본값이다. 빈 환경 변수는 없는 것으로 본다. 그래서 엔드포인트와 버킷이 다른 곳에서 올 수 있다. `meari config`가 키마다 값과 출처를 보인다.
+  * **값:** 같은 인자와 형식과 범위가 같다. 정수 인자는 TOML 정수, 단위가 붙는 값은 문자열(`"30d"`, `"10MiB"`, usage.md §2)이다.
+    * 상대 경로(`daemon.log_file`)는 상태 폴더 기준이다. 인자 `--log-file`의 상대 경로는 지금처럼 작업 폴더 기준이다.
+    * `log_max_size`는 합친 결과에 로그 파일이 있을 때만 뜻이 있다. 인자로 `--log-max-size`를 줬는데 로그 파일이 없으면 오류다.
+  * **오류:** UTF-8 TOML이 아님, 모르는 키, 틀린 형식, 범위 밖 값은 오류다. 그 파일을 쓰는 명령은 파일 경로와 줄을 알리고 시작하지 않는다. 비밀값 키(`access_key_id`·`secret_access_key`)도 모르는 키다. 비밀값이 이 파일에 섞이지 않게 하려는 것이다.
+  * **읽는 때:** 명령마다 시작할 때 한 번 읽는다. 데몬은 로그를 열기 전에 읽는다. 바꾸면 데몬을 다시 띄워야 적용된다.
+  * **상태 폴더 자체**(`--state-dir`·`MEARI_STATE_DIR`)는 이 파일로 정할 수 없다.
+  * `meari setup`이 이 파일을 만들거나 고치는 규칙(주석 보존 등)은 M6-c 설계에서 정한다.
+* **`credentials` (M6):** 원격 접근 키 한 쌍이다. `meari setup`이 쓴다. 결정 근거는 plans/M6.md Y5다.
+  ```toml
+  access_key_id = "<접근 키 id>"
+  secret_access_key = "<비밀 키>"
+  ```
+  * 두 키가 모두 있어야 하고, 모르는 키는 오류다.
+  * **한 쌍으로 고른다:**
+    * 환경 변수 `MEARI_S3_ACCESS_KEY_ID`·`MEARI_S3_SECRET_ACCESS_KEY` 중 하나라도 있으면 환경 변수 둘을 쓴다. 하나만 있으면 오류다.
+    * 둘 다 없으면 이 파일을 쓴다.
+    * 출처가 다른 키 id와 비밀 키가 섞이지 않게 하려는 것이다.
+  * **권한:** `api.token`과 같다. Unix에서 그룹·다른 사용자 권한이 있으면(`mode & 0o077 != 0`) 읽기를 거부하고 `chmod 600`을 안내한다. Windows는 상태 폴더의 상속 권한에 기댄다.
+  * **쓰기:** 같은 폴더에 임시 파일을 `create_new`로 만든다(Unix면 `mode(0o600)`). 다 쓴 뒤 `credentials`로 이름을 바꾼다. 그래서 비밀값이 넓은 권한으로 보이는 순간이 없고, 반쯤 쓴 파일을 읽는 일도 없다.
+  * 비밀 키는 로그·오류·`meari config` 출력에 나오지 않는다(engineering-rules §5.1). `meari config`는 "있음/없음"과 출처만 보인다.

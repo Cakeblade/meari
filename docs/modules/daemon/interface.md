@@ -140,6 +140,10 @@ pub trait StateIndex: Send + Sync {
     /// [볼트 목록] (M2) vault_id 오름차순
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 
+    /// [볼트 해제] (M6) 볼트 행을 한 쓰기 트랜잭션에서 지운다. 딸린 항목·이슈·막힌 경로는
+    /// 외래 키로 함께 지워진다. 미등록이면 VaultNotFound. 순서는 §6 "볼트 해제"
+    fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError>;
+
     /// [Base 전체] (M2) 볼트의 모든 항목을 (parent_dir, name) BINARY 오름차순으로 반환
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
 
@@ -177,7 +181,7 @@ pub struct InboxIssue {
 /// 상태 API용 이슈 수 (M5). 한 문장으로 읽어 두 값이 같은 순간을 가리킨다
 pub struct IssueCounts {
     pub unresolved: usize,               // 열린 이슈 수
-    pub latest_issue_id: Option<i64>,    // 열린 것과 닫힌 것을 합쳐 가장 큰 이슈 번호. 이슈가 없으면 None
+    pub latest_issue_id: Option<i64>,    // 지금까지 발급된 가장 큰 이슈 번호. 내려가지 않는다(M6). 이슈가 한 번도 없었으면 None
 }
 
 pub trait IssueInbox: Send + Sync {
@@ -217,6 +221,11 @@ pub trait IssueInbox: Send + Sync {
 - `IndexError::IssueClosed { issue_id, resolution, replaced_by: Option<i64> }`: `replaced_by`는 대체된 보류 이슈일 때 그 볼트에서 지금 열려 있는 보류 이슈의 id다.
 - `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류도 휴지통 한도도 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하거나, 휴지통 한도가 아닌 이슈로 `complete_gc_approval`을 부를 때.
 
+이슈 번호 (M6, 결정 근거는 plans/M6.md Y3 "이슈 번호"):
+- 이슈 번호는 다시 쓰지 않고, `issue_counts`의 `latest_issue_id`는 내려가지 않는다. 볼트 해제가 그 볼트의 이슈를 지워도 그대로다. SQLite 구현은 `inbox_issues`의 `sqlite_sequence` 값과 `MAX(issue_id)` 중 큰 것을 읽는다.
+- 이미 열린 같은 이슈가 있어 새로 열지 않을 때는 번호를 쓰지 않는다. SQLite는 `ON CONFLICT ... DO NOTHING`으로 무시된 삽입에도 `AUTOINCREMENT` 값을 올린다(M6 계획 때 재현). 그래서 같은 쓰기 트랜잭션에서 열린 같은 이슈가 있는지 먼저 읽고, 없을 때만 넣는다. 트레이가 다시 감지된 열린 이슈를 새 이슈로 세지 않게 하려는 것이다.
+- M6 이전 DB의 `sqlite_sequence` 값은 이미 부풀어 있을 수 있다. 새 실행 파일로 바꾸면 `latest_issue_id`가 한 번 뛴다. 그동안 계속 떠 있던 트레이는 거짓 알림을 한 번 낼 수 있다.
+
 ### 성능 및 동작 계약
 1. **직속 리스팅 격리:** `list_dir`은 하위 손자 디렉터리를 순회해서는 안 되며, 결과 건수(`k`)에 비례하는 시간(`O(log N + k)` 이하) 안에 응답해야 한다.
 2. **원자성:** `apply_batch` 실행 중 오류가 발생하면 일부 행만 반영되지 않고 전체 변경이 롤백되어야 한다.
@@ -226,7 +235,7 @@ pub trait IssueInbox: Send + Sync {
    * 같은 `vault_id`가 이미 있으면 `IndexError::VaultAlreadyExists`.
    * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 구분자는 모든 OS에서 `/`와 `\`이고 빈 구성 요소는 무시한다. 비교 전에 Windows 확장 경로 접두어를 벗긴다: `\\?\` 다음이 드라이브 문자면(`\\?\C:\…`) 접두어를 떼고, `\\?\UNC\server\…`는 `\\server\…`로 본다. 그 밖의 `\\?\…`는 그대로 둔다. Windows에서는 구성 요소를 유니코드 소문자로 바꿔 대소문자를 무시하고, 다른 OS에서는 구분한다. 저장하는 값은 받은 그대로다.
    * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
-5. **미등록 볼트:** `list_entries`·`apply_batch`는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
+5. **미등록 볼트:** `list_entries`·`apply_batch`·`remove_vault`(M6)는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
 6. **SQLite 파일 DB (M2, M3에서 v2, M5에서 v3):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
    * **스키마 버전**은 `PRAGMA user_version`으로 관리한다([data-spec.md](../../data-spec.md) §3).
      * 0(새 DB)이면 v3 스키마를 만들고 3으로 설정한다.
@@ -506,7 +515,7 @@ impl SyncEngine {
 `meari daemon`이 등록된 볼트를 계속 동기화하는 규칙이다. 판단은 `meari-engine::daemon`의 순수 함수로 두고 계약 테스트로 고정한다. 판단은 셋이다: 스케줄러, 오류 분류, 라운드 결과 → 기록. 런타임(감시자·볼트 작업 루프·감독자)은 그 판단을 실행만 한다. CLI `meari sync`도 라운드 결과를 같은 순수 함수로 기록한다.
 
 ### 구성
-* **감독자:** 볼트 목록, 우편함, 전역 전송 허가(`TransferLimits`), 종료. 데몬 잠금은 M4부터 호출자가 먼저 얻어 넘길 수 있다(`run_daemon_with_lock`).
+* **감독자:** 볼트 목록, 우편함, 전역 전송 허가(`TransferLimits`), 종료, 볼트 해제(M6, 아래 "볼트 해제"). 데몬 잠금은 M4부터 호출자가 먼저 얻어 넘길 수 있다(`run_daemon_with_lock`).
 * **HTTP 계층(M4):** `meari` 크레이트에 있고 감독자와 같은 tokio 런타임에서 돈다. 아래 "HTTP 계층과 조립"과 [frontend/interface.md](../frontend/interface.md).
 * **볼트 작업 루프:** 볼트 하나. 스케줄러 + 라운드(`sync_once_with`) + 장부 폴링 + 결과 기록.
 * **스케줄러(순수):**
@@ -763,10 +772,13 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **엔진:** 휴지통 목록·복원(§7)은 `context.engine`을 쓴다. 기기 이름과 원격은 `context.device_name`·`context.remote`다.
 * **복원 작업:** 처리기는 복원을 데몬의 작업 추적기(`tokio_util::task::TaskTracker`)에 띄우고 결과를 기다린다. 취소 토큰은 데몬의 종료 토큰이다. 클라이언트가 끊겨도 작업은 끝까지 간다. 끝나고 `restored`가 하나라도 있으면 `context.poll_requests.request(vault_id)`.
 * **볼트 연결:** `POST /api/v1/vaults`로 등록한 볼트는 감독자가 다음 목록 읽기(`mailbox_interval`)에 띄운다. 감독자를 따로 부르지 않는다.
+* **볼트 해제 (M6):** `DELETE /api/v1/vaults/{id}` 처리기는 해제를 감독자에게 맡기고 결과를 기다린다(아래 "볼트 해제"). 처리기가 DB 행을 직접 지우지 않는다.
 * **휴지통 장부 읽기:** 휴지통 목록과 복원은 요청마다 장부 전체를 읽는다. HTTP 계층은 이 둘을 한 번에 하나만 돌린다(세마포어 1, 나머지는 줄을 선다). 동시 요청이 겹쳐 최대 메모리가 장부 크기의 배수로 늘지 않게 하려는 것이다.
 * **로그:** 요청마다 info 로그를 남기지 않는다(상태 조회가 5초마다 온다). 오류 응답(5xx)과 거부(401·403)는 debug, 기동·종료와 바인딩 주소는 info다. 요청은 메서드와 경로만 남기고 쿼리 문자열은 남기지 않는다(`/login?code=`). 토큰·세션 id·코드는 남기지 않는다(engineering-rules §5.1).
 
 ### 기본값
+M6부터 "바꾸는 곳"의 인자는 상태 폴더의 `config.toml`로도 바꾼다. 우선순위는 키마다 인자 > 환경 변수 > 설정 파일 > 기본값이다(data-spec §5, plans/M6.md Y4~Y6). 데몬은 기동 때 한 번만 읽는다.
+
 | 항목 | 기본값 | 바꾸는 곳 |
 |---|---|---|
 | 모아치기 | 마지막 이벤트 뒤 2초 조용하면, 첫 이벤트 뒤 늦어도 30초 | `--debounce` |
@@ -783,6 +795,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 절전 재개 판단 | 벽시계 경과가 단조 시계 경과보다 10초 넘게 길 때 | |
 | 전송 허가 | 전체 8, 큰 파일(8 MiB 이상) 2 | |
 | 종료 유예 | 30초(볼트 루프, HTTP 요청, 복원 작업을 같이 기다림) | |
+| 볼트 해제 대기 (M6) | 그 볼트 루프가 멈추기를 30초 기다림(넘으면 해제 실패) | |
 | 휴지통 한도 (M5) | 1,000개 또는 1 GiB(넘으면 `trash_threshold` 이슈) | `--trash-limit-entries`, `--trash-limit-size` |
 | 로그 파일 (M5) | `--log-file`이 있으면 10 MiB를 넘을 때 회전, 옛 파일 셋(`.1`~`.3`) | `--log-max-size`(1 KiB 이상, `--log-file`과 함께만) |
 | GC 일정 (M5) | 기동 뒤 5분에 첫 시도, 그 뒤 판의 결과에 따라(§8 "일정"). 결재 우편함 5초, 비우기 실패 뒤 1분 | `--gc-interval` 등(§8 "기본값") |
@@ -829,8 +842,9 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 | 잠금 바쁨 | 볼트 잠금을 다른 프로세스(CLI)가 쥠 | 5초 뒤 다시. 기록하지 않는다 |
 | 미룸 | `FileChangedDuringUpload` | 위 5번 |
 | 취소 | `Cancelled` | 종료 중이므로 기록하지 않는다 |
-| 볼트 설정 | `Unauthorized`, `RemoteMismatch`, 장부 해석 오류, `RootMissing`, `VaultNotFound`(엔진·인덱스), 인덱스의 그 밖의 오류(백엔드 오류 제외), 라운드 내부 오류(`RoundError`), 라운드에서 난 `InvalidDeviceName` | 10분마다 다시 확인. `last_error` 기록 |
-| 데몬 설정 | 기동 때 환경 변수 누락, 기기 이름 규칙 위반(`InvalidDeviceName`) | 데몬을 시작하지 않고 종료 코드 1. 라운드에서 `InvalidDeviceName`이 나오면 볼트 설정으로 다룬다 |
+| 볼트 설정 | `Unauthorized`, `RemoteMismatch`, 장부 해석 오류, `RootMissing`, 인덱스의 그 밖의 오류(백엔드 오류 제외), 라운드 내부 오류(`RoundError`), 라운드에서 난 `InvalidDeviceName` | 10분마다 다시 확인. `last_error` 기록 |
+| 해제됨 (M6) | `VaultNotFound`(엔진·인덱스) | 볼트가 해제됐다. 기록하지 않고, 잠금을 놓고, 루프를 끝낸다(아래 "볼트 해제"의 루프 안전망). CLI `meari sync`는 지금처럼 오류로 끝난다 |
+| 데몬 설정 | 기동 때 원격·기기 이름 설정 누락(인자·환경 변수·설정 파일 어디에도 없음), 설정 파일·비밀값 파일 오류(M6, data-spec §5), 기기 이름 규칙 위반(`InvalidDeviceName`) | 데몬을 시작하지 않고 종료 코드 1. 라운드에서 `InvalidDeviceName`이 나오면 볼트 설정으로 다룬다 |
 
 성공하면(`Completed`·`NeedsApproval`) 재시도 간격을 초기화한다.
 
@@ -866,6 +880,25 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **볼트 잠금:** `locks/<vault_id>.lock`은 라운드 동안만 쥔다. 라운드 사이에는 CLI `sync`가 돌 수 있다.
 * **잠겨 있는지 보기**(`meari status`, `inbox approve`): 아무것도 만들지 않는다. 파일이 없으면 "안 잠김"이고, 있으면 읽기 전용으로 열어 `try_lock_shared`로 본다.
 * **배타 잠금 얻기**(데몬 시작, 라운드, CLI `sync`): 막히면 최대 1초 동안 짧게 다시 시도한 뒤 실패한다. 보기 쪽의 순간적인 공유 잠금과 부딪혀 오판하지 않게 하려는 것이다.
+
+### 볼트 해제 (M6)
+이 기기의 볼트 등록을 지우는 규칙이다. 로컬 폴더의 파일과 원격 장부·블롭은 건드리지 않는다. 결정 근거는 plans/M6.md Y2·Y3와 그 어드바이저 검토다. HTTP 경로와 CLI는 [frontend/interface.md](../frontend/interface.md) §5②.
+* **누가 지우나:** 데몬이 켜져 있으면 감독자만 지운다. 데몬 몰래 행을 지우면 돌던 루프가 없는 볼트로 계속 실패하기 때문이다. 데몬이 꺼져 있으면 CLI가 아래 4번을 직접 한다.
+* **감독자 순서:** 감독자의 `select!` 루프는 해제를 기다리며 막히지 않는다. 해제 요청은 응답 통로와 함께 오고, 대기와 정리는 상태와 별도 작업으로 나눈다.
+  1. 그 볼트를 "해제 중"으로 표시한다. 표시된 볼트는 목록 다시 읽기가 띄우지 않는다. 같은 볼트의 해제가 이미 진행 중이면 새 요청은 실패(`503`)다.
+  2. 그 볼트 루프에만 취소를 건다. 볼트 루프마다 데몬 종료 토큰의 자식 토큰을 둔다. 루프는 데몬 종료와 같은 안전 지점에서 멈춘다(받던 파일은 중간에 멈추고 그 임시 파일을 지운다, M3-g). 루프가 없는 볼트(원격이 다른 볼트, 등록 직후 아직 띄우지 않은 볼트)는 4번으로 바로 간다.
+  3. 루프의 끝은 평소처럼 작업 집합에서 거둔다. 해제로 끝난 루프는 "종료 전에 끝남" 오류 로그를 남기지 않는다.
+     * 해제 대기(30초) 안에 끝나지 않으면 해제는 실패(`503`)다.
+     * 취소는 되돌릴 수 없으므로 그 루프는 결국 끝난다. 실제로 거둘 때까지 그 볼트는 "도는 중"으로 남아 중복 루프가 뜨지 않는다. 거둔 뒤에는 행이 남아 있으므로 다음 목록 읽기가 새 루프를 띄워 복구한다.
+  4. 별도 작업에서 아래를 차례로 한다.
+     * 볼트 잠금을 얻는다(위 "잠금"의 배타 잠금 규칙).
+     * 볼트 폴더에 남은 엔진 임시 파일(`.meari-*.tmp`)을 지운다. 해제 뒤에는 다음 라운드가 없으므로 여기서 해야 한다. 해싱하는 스캔을 쓰지 않고 이름만 훑으며, 폴더가 없으면 건너뛴다.
+     * `remove_vault`로 행을 지운다.
+     * 잠금이 바쁘거나(예: 바깥 `meari sync`) 데몬이 종료 중이면 행을 지우지 않고 실패(`503`)다. 잠금 파일(`locks/<id>.lock`)은 지우지 않는다(data-spec §5).
+  5. 표시를 풀고, 원격이 다른 볼트로 기억해 둔 것도 지운 뒤 응답한다. 행을 지우기 전까지는 같은 id의 연결 요청이 `409 vault_conflict`다.
+* **루프 안전망:** 볼트 루프는 라운드가 `VaultNotFound`로 끝나거나, 라운드 결과 기록(`record_round`)이 `VaultNotFound`로 실패하면 잠금을 놓고 다시 시도하지 않고 끝난다(위 "오류 분류"의 해제됨). 데몬이 꺼진 줄 알고 CLI가 지우는 사이 데몬이 뜬 경우 등이다.
+* **GC:** GC는 원격 장부를 나열하므로 해제와 상관없다. 휴지통 비우기 결재는 이슈 행과 함께 지워진다. 해제와 겹친 휴지통 비우기가 결재를 마무리하다 `IssueNotFound`를 받으면, 끝난 것으로 치고 경고와 1분 지연을 두지 않는다.
+* **다시 연결:** 같은 폴더를 다시 연결하면 Base가 빈 처음 연결이다. 같은 내용은 그대로 두고, 다른 내용은 충돌 사본으로 나눈다(§5).
 
 ### 종료와 시간
 * **종료:** [engineering-rules.md](../../engineering-rules.md) §5.4의 순서를 따른다. 받는 신호는 다음과 같다.

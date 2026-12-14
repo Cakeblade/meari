@@ -225,7 +225,8 @@ pub struct InboxIssue {
 pub struct IssueCounts {
     /// Open issues.
     pub unresolved: usize,
-    /// Largest issue id, open or closed; `None` when there are no issues.
+    /// Largest issue id ever issued, even if that issue was later deleted with its vault (M6);
+    /// `None` before the first issue. It never decreases.
     pub latest_issue_id: Option<i64>,
 }
 
