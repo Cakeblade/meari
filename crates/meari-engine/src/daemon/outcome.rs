@@ -173,6 +173,8 @@ pub fn round_record(
                 })
                 .collect(),
             trash: trash_limits.map(|limits| check_trash(report.trash, limits)),
+            // M5-f-03 lists the blocked paths of the report.
+            blocked: None,
         },
         SyncOutcome::NeedsApproval { reasons, token } => RoundRecord::NeedsApproval {
             at_ms,

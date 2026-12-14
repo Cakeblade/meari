@@ -234,6 +234,7 @@ fn round_results_become_index_records() {
                 },
             ],
             trash: None,
+            blocked: None,
         })
     );
 

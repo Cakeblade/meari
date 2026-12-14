@@ -136,7 +136,7 @@ CREATE UNIQUE INDEX idx_issues_open_target ON inbox_issues (vault_id, kind, targ
 * **결재 요청:** `requested_action`은 열린 보류 이슈(1)와 열린 휴지통 한도 이슈(2, v3)에만 붙고, 데몬이 켜져 있을 때만 기록한다. 데몬은 시작할 때 남아 있는 결재 요청을 지운다(꺼진 사이에 쌓인 결재가 나중에 갑자기 실행되지 않게).
 
 ### ④ 동기화하지 못하는 경로 (`blocked_paths`, v3)
-M5-f가 채운다. v3에서 표만 만든다.
+사용자가 고쳐야 풀리는 막힘이다(M5-f). 끝까지 돈 라운드가 그 볼트의 행을 통째로 갈아 끼우고, 경로마다 `Blocked` 이슈를 여닫는다(daemon §2 7번). 행이 남아 있는 동안 확인한 이슈는 다시 열리지 않는다.
 
 ```sql
 CREATE TABLE blocked_paths (

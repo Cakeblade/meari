@@ -308,6 +308,7 @@ impl Web {
                     detail: format!("conflict copy {copy_path}"),
                 }],
                 trash: None,
+                blocked: None,
             },
         )?;
         self.newest_open(id, IssueKind::Conflict)
@@ -326,6 +327,7 @@ impl Web {
                     detail: "trash holds 1001 entries, 5 bytes; the limit is 1000 entries or 1073741824 bytes"
                         .to_owned(),
                 }),
+                blocked: None,
             },
         )?;
         self.newest_open(id, IssueKind::TrashThreshold)

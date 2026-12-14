@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use meari_core::index::{
-    ConflictCopyRecord, IndexError, IndexMutation, IssueResolution, RemoteIdentity, RoundRecord,
-    SearchQuery, StateIndex, TrashCheck, VaultRecord, VaultState,
+    BlockedPath, ConflictCopyRecord, IndexError, IndexMutation, IssueResolution, RemoteIdentity,
+    RoundRecord, SearchQuery, StateIndex, TrashCheck, VaultRecord, VaultState,
 };
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash};
 use rusqlite::types::Value;
@@ -19,6 +19,7 @@ use rusqlite::{
 
 use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL};
 
+mod blocked;
 mod inbox;
 
 const SCHEMA_VERSION: i64 = 3;
@@ -285,12 +286,14 @@ impl StateIndex for SqliteStateIndex {
                     at_ms,
                     conflict_copies,
                     trash,
+                    blocked,
                 } => record_completed(
                     transaction,
                     vault_id,
                     *at_ms,
                     conflict_copies,
                     trash.as_ref(),
+                    blocked.as_deref(),
                 ),
                 RoundRecord::NeedsApproval {
                     at_ms,
@@ -333,6 +336,7 @@ fn record_completed(
     at_ms: i64,
     conflict_copies: &[ConflictCopyRecord],
     trash: Option<&TrashCheck>,
+    blocked: Option<&[BlockedPath]>,
 ) -> Result<(), IndexError> {
     transaction
         .execute(
@@ -348,6 +352,9 @@ fn record_completed(
     }
     if let Some(check) = trash {
         record_trash_check(transaction, vault_id, at_ms, check)?;
+    }
+    if let Some(paths) = blocked {
+        blocked::replace_paths(transaction, vault_id, at_ms, paths)?;
     }
     Ok(())
 }

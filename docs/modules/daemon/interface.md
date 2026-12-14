@@ -60,7 +60,8 @@ pub struct VaultRecord {
 pub enum RoundRecord {
     /// 라운드가 끝까지 돌았다(`SyncOutcome::Completed`)
     Completed { at_ms: i64, conflict_copies: Vec<ConflictCopyRecord>,
-                trash: Option<TrashCheck> },   // M5: None이면 휴지통을 재지 않았다(CLI sync). 휴지통 상태를 바꾸지 않는다
+                trash: Option<TrashCheck>,     // M5: None이면 휴지통을 재지 않았다(CLI sync). 휴지통 상태를 바꾸지 않는다
+                blocked: Option<Vec<BlockedPath>> },  // M5: 사용자가 고쳐야 풀리는 경로 전부. None이면 재지 않았다(막힘 상태를 바꾸지 않는다)
     /// 승인이 필요해 무변경으로 멈췄다(`SyncOutcome::NeedsApproval`)
     NeedsApproval { at_ms: i64, token: String, target_path: String, detail: String },
     /// 오류로 끝났다
@@ -70,6 +71,16 @@ pub enum RoundRecord {
 pub struct ConflictCopyRecord {
     pub copy_path: String,               // 이 기기가 만든 충돌 사본의 볼트 상대 경로
     pub detail: String,
+}
+
+/// 사용자가 고쳐야 풀리는 막힘 (M5). `blocked_paths.reason`에 저장한다
+pub enum BlockedReason { InvalidName = 1, CaseCollision = 2, FileTooLarge = 3 }
+
+/// 라운드가 동기화하지 못한 경로와 이슈 설명 (M5, §6 `round_record`가 만든다)
+pub struct BlockedPath {
+    pub path: String,                    // 볼트 기준 상대 경로 ('/' 구분)
+    pub reason: BlockedReason,
+    pub detail: String,                  // Blocked 이슈의 detail_msg
 }
 
 /// 라운드가 잰 휴지통이 데몬의 한도를 넘는지와 이슈 설명 (M5, 데몬이 만든다. §6 `round_record`)
@@ -239,13 +250,23 @@ pub trait IssueInbox: Send + Sync {
        | 거짓 | 1 | 그 볼트의 열린 `TrashThreshold` 이슈가 있으면 `Completed`로 닫는다(결재 요청도 지움). `trash_state = 0` |
        | 거짓 | 0 | 아무것도 하지 않는다 |
        * 이슈를 열 때 같은 (볼트, 종류, 대상)의 열린 이슈가 이미 있으면 새로 열지 않고 실패하지도 않는다(충돌 사본과 같다). 기록이 실패하면 볼트 루프가 볼트 잠금을 쥔 채 다시 쓰기 때문이다(§6 "밀린 기록").
+     * **막힌 경로 (M5):** `blocked`가 `Some(list)`이면 그 볼트의 `blocked_paths` 행을 `list`로 갈아 끼운다(경로로 맞춤, `list` 안의 같은 경로는 처음 것만). `None`이면 그대로다.
+
+       | 경로 | 하는 일 |
+       |---|---|
+       | 새로 막힘 | 행을 넣고 `Blocked` 이슈를 연다(`target_path = path`, `detail_msg = detail`, `created_at_ms = at_ms`). 같은 대상의 열린 이슈가 이미 있으면 새로 열지 않고 실패하지도 않는다 |
+       | 같은 이유로 계속 막힘 | 아무것도 하지 않는다. 확인한 이슈는 다시 열지 않는다 |
+       | 이유가 바뀜 | 행의 이유를 고치고, 그 경로의 열린 `Blocked` 이슈를 `Completed`로 닫고 새 이슈를 연다. 옛 이슈를 확인했어도 새 이유로 새 이슈를 연다 |
+       | 더는 막히지 않음 | 행을 지우고 그 경로의 열린 `Blocked` 이슈를 `Completed`로 닫는다 |
+       * `Superseded`는 보류 전용이라 쓰지 않는다(공용 규칙이 대체된 이슈에 그 볼트의 보류 번호를 붙인다).
+       * 알 수 없는 `reason` 값이 든 행은 `IndexError::Backend`다.
    * `NeedsApproval`:
      * 상태를 `Hold`로 두고 `last_error`를 지운다(오류가 아니다).
      * 열린 보류 이슈가 없으면 연다(`approval_token` = 토큰, `created_at_ms` = `at_ms`).
      * 열린 보류 이슈의 토큰이 같으면 그대로 둔다(결재 요청도 유지).
      * 토큰이 다르면 옛 이슈를 `Superseded`로 닫고(결재 요청도 함께 사라진다) 새 이슈를 연다.
    * `Failed`: `last_error`만 바꾼다. 상태와 이슈는 그대로다(결재 요청도 유지되어 다음 시도에서 다시 쓴다).
-   * `NeedsApproval`과 `Failed`는 휴지통 상태를 바꾸지 않는다(M5).
+   * `NeedsApproval`과 `Failed`는 휴지통 상태와 막힌 경로를 바꾸지 않는다(M5).
    * `last_etag`와 `entries`는 건드리지 않는다(`apply_batch`의 몫).
 8. **이슈 보관함 (`IssueInbox`, M3):**
    * **불변 행:** 이슈 행은 만든 뒤 내용(종류·대상·내용·토큰)을 바꾸지 않는다. 바뀌는 것은 해결 상태와 결재 요청뿐이다. 그래서 이슈 id로 결재하면 언제나 그 이슈를 본 사람이 본 토큰이 승인된다.

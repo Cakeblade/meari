@@ -98,6 +98,7 @@ fn completed(at_ms: i64, copies: &[&str]) -> RoundRecord {
             })
             .collect(),
         trash: None,
+        blocked: None,
     }
 }
 

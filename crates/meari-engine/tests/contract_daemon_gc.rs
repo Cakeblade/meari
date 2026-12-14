@@ -720,6 +720,7 @@ async fn approvals_of_a_vault_on_another_remote_are_left_alone() -> TestResult {
                 over_limit: true,
                 detail: "full".to_owned(),
             }),
+            blocked: None,
         },
     )?;
     let other_issue = daemon.open_trash_issue(OTHER)?.ok_or("other trash issue")?;
@@ -773,6 +774,7 @@ async fn one_failing_vault_does_not_hold_up_the_others() -> TestResult {
             over_limit: true,
             detail: "full".to_owned(),
         }),
+        blocked: None,
     };
     device.index.record_round(VAULT, &over)?;
     device.index.record_round(OTHER, &over)?;

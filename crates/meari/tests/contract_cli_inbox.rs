@@ -232,6 +232,7 @@ async fn conflict_copies_are_acknowledged_and_holds_are_approved() -> TestResult
             detail: CONFLICT_COPY_DETAIL.to_owned(),
         }],
         trash: None,
+        blocked: None,
     };
     device.index()?.record_round(VAULT, &copies)?;
     let conflict = open_issue(&device, IssueKind::Conflict)?;
@@ -372,6 +373,7 @@ async fn trash_over_limit() -> TestResult<(Device, i64)> {
                 detail: "trash holds 1001 entries, 5 bytes; the limit is 1000 entries or 1073741824 bytes"
                     .to_owned(),
             }),
+            blocked: None,
         },
     )?;
     let issue = open_issue(&device, IssueKind::TrashThreshold)?;

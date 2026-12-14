@@ -252,7 +252,7 @@ pub(super) fn close_issue(
     Ok(())
 }
 
-fn resolution_to_code(resolution: IssueResolution) -> i64 {
+pub(super) fn resolution_to_code(resolution: IssueResolution) -> i64 {
     match resolution {
         IssueResolution::Completed => 1,
         IssueResolution::Acknowledged => 2,

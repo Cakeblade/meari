@@ -101,6 +101,7 @@ fn trash_round(at_ms: i64, over_limit: bool) -> RoundRecord {
             over_limit,
             detail: format!("trash measured at {at_ms}"),
         }),
+        blocked: None,
     }
 }
 
@@ -109,6 +110,7 @@ fn unmeasured_round(at_ms: i64) -> RoundRecord {
         at_ms,
         conflict_copies: Vec::new(),
         trash: None,
+        blocked: None,
     }
 }
 
@@ -305,6 +307,7 @@ fn a_measured_round_still_releases_the_hold_and_records_conflict_copies() -> Tes
                 over_limit: true,
                 detail: "trash is full".to_owned(),
             }),
+            blocked: None,
         },
     )?;
     assert_eq!(
@@ -443,6 +446,7 @@ fn only_holds_and_trash_issues_can_be_approved() -> TestResult {
                 over_limit: true,
                 detail: "trash is full".to_owned(),
             }),
+            blocked: None,
         },
     )?;
     let conflict = index
@@ -608,6 +612,7 @@ fn issue_counts_cover_open_issues_and_the_largest_id() -> TestResult {
                 over_limit: true,
                 detail: "trash is full".to_owned(),
             }),
+            blocked: None,
         },
     )?;
     index.record_round(OTHER, &hold(2_000, "aaaaaaaaaaaa"))?;

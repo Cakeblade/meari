@@ -128,6 +128,10 @@ pub enum RoundRecord {
         /// The trash the round measured against the daemon's limits. `None` when the round did
         /// not measure it (CLI `sync`); the vault's trash state then stays as it is.
         trash: Option<TrashCheck>,
+        /// Every path of the vault that only the user can unblock, as this round saw them; an
+        /// empty list means none. `None` when the round could not see the whole vault; the
+        /// blocked paths then stay as they are.
+        blocked: Option<Vec<BlockedPath>>,
     },
     /// The round stopped unchanged and needs approval of `token`.
     NeedsApproval {
@@ -138,6 +142,28 @@ pub enum RoundRecord {
     },
     /// The round ended with an error.
     Failed { message: String },
+}
+
+/// Why a path cannot be synced until the user changes it. Stored as `blocked_paths.reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason {
+    /// The name cannot be used on this device (or is not valid UTF-8).
+    InvalidName = 1,
+    /// Another entry in the folder differs only in letter case.
+    CaseCollision = 2,
+    /// The file is over the size limit of a blob.
+    FileTooLarge = 3,
+}
+
+/// A path a round could not sync for a reason only the user can fix; recorded as a `Blocked`
+/// issue whose text is `detail`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedPath {
+    /// Vault-relative path, `/`-separated.
+    pub path: String,
+    pub reason: BlockedReason,
+    pub detail: String,
 }
 
 /// Whether a round's trash is over the daemon's limits, and the issue text if it is.
