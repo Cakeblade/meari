@@ -41,6 +41,8 @@ pub enum ErrorClass {
     Transient,
     /// A vault-level setting or data problem: record it and check again every 10 minutes.
     VaultConfig,
+    /// The vault is no longer registered: stop its loop.
+    VaultRemoved,
     /// A file kept changing during upload: defer it and run again at once.
     FileChanging(EntryKey),
     /// The round was cancelled (shutdown).
@@ -96,19 +98,20 @@ pub fn classify(error: &EngineError) -> ErrorClass {
             | CodecError::ManifestTooLarge { .. },
         )
         | EngineError::Index(
-            IndexError::VaultNotFound(..)
-            | IndexError::OverlappingVaultPath(..)
+            IndexError::OverlappingVaultPath(..)
             | IndexError::InvalidVaultPath(..)
             | IndexError::VaultAlreadyExists(..)
             | IndexError::IssueNotFound(..)
             | IndexError::IssueClosed { .. }
             | IndexError::IssueActionNotAllowed { .. },
         )
-        | EngineError::VaultNotFound(..)
         | EngineError::RootMissing(..)
         | EngineError::RemoteMismatch { .. }
         | EngineError::InvalidDeviceName { .. }
         | EngineError::Round(RoundError::MissingHash(..)) => ErrorClass::VaultConfig,
+        EngineError::VaultNotFound(..) | EngineError::Index(IndexError::VaultNotFound(..)) => {
+            ErrorClass::VaultRemoved
+        }
         EngineError::FileChangedDuringUpload { key } => ErrorClass::FileChanging(key.clone()),
         EngineError::Cancelled => ErrorClass::Cancelled,
     }
@@ -151,7 +154,7 @@ fn may_clear_soon(reason: &SkipReason) -> bool {
     }
 }
 
-/// The index bookkeeping of a round result; `None` when nothing is recorded (cancelled).
+/// The index bookkeeping of a round result. Cancelled and removed vault rounds have no record.
 pub fn round_record(
     result: &Result<SyncReport, EngineError>,
     at_ms: i64,
@@ -159,7 +162,11 @@ pub fn round_record(
 ) -> Option<RoundRecord> {
     let report = match result {
         Ok(report) => report,
-        Err(EngineError::Cancelled) => return None,
+        Err(
+            EngineError::Cancelled
+            | EngineError::VaultNotFound(..)
+            | EngineError::Index(IndexError::VaultNotFound(..)),
+        ) => return None,
         Err(error) => {
             return Some(RoundRecord::Failed {
                 message: error.to_string(),

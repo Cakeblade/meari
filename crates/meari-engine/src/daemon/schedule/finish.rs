@@ -68,7 +68,7 @@ impl VaultScheduler {
                 self.deferrals.defer(now, key, &self.config);
                 self.retry_at = Some(now);
             }
-            ErrorClass::Cancelled => {}
+            ErrorClass::Cancelled | ErrorClass::VaultRemoved => {}
         }
     }
 }

@@ -25,7 +25,7 @@ use meari_core::storage::{
     WriteCondition,
 };
 use meari_engine::daemon::runtime::{
-    DaemonContext, DaemonError, PollRequests, RuntimeConfig, run_daemon, run_vault,
+    DaemonContext, DaemonError, PollRequests, RuntimeConfig, VaultExit, run_daemon, run_vault,
 };
 use meari_engine::daemon::watch::{ChangeSender, EventSource, WatchError, Watching};
 use meari_engine::hasher::Blake3Hasher;
@@ -344,10 +344,13 @@ impl ObjectStore for StoreProbe {
     }
 }
 
-/// The device's index, except that the next `record_round` calls can be made to fail.
+/// The device's index, except that the next `record_round` calls can be made to fail, or every
+/// `record_round` can find the vault gone (M6).
 pub struct FlakyIndex {
     inner: Arc<SqliteStateIndex>,
     record_failures: Mutex<usize>,
+    vault_gone: AtomicBool,
+    gone_records: AtomicUsize,
 }
 
 impl FlakyIndex {
@@ -355,7 +358,20 @@ impl FlakyIndex {
         Self {
             inner,
             record_failures: Mutex::new(0),
+            vault_gone: AtomicBool::new(false),
+            gone_records: AtomicUsize::new(0),
         }
+    }
+
+    /// While set, `record_round` fails with `VaultNotFound`, as if the vault were removed between
+    /// the round and its record; the vault stays registered for everything else.
+    pub fn set_vault_gone(&self, gone: bool) {
+        self.vault_gone.store(gone, Ordering::SeqCst);
+    }
+
+    /// How many `record_round` calls failed with `VaultNotFound` so far.
+    pub fn gone_records(&self) -> usize {
+        self.gone_records.load(Ordering::SeqCst)
     }
 
     /// The next `count` round records fail as if the database were locked.
@@ -429,6 +445,10 @@ impl StateIndex for FlakyIndex {
     }
 
     fn record_round(&self, vault_id: &str, record: &RoundRecord) -> Result<(), IndexError> {
+        if self.vault_gone.load(Ordering::SeqCst) {
+            self.gone_records.fetch_add(1, Ordering::SeqCst);
+            return Err(IndexError::VaultNotFound(vault_id.to_owned()));
+        }
         {
             let mut left = self
                 .record_failures
@@ -481,7 +501,16 @@ pub struct VaultLoop {
     pub poll_requests: PollRequests,
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
-    task: JoinHandle<()>,
+    task: JoinHandle<VaultExit>,
+}
+
+/// A vault loop that ended on its own, and what is left of it.
+pub struct Ended {
+    pub device: Device,
+    pub exit: VaultExit,
+    pub probe: Arc<StoreProbe>,
+    /// The state folder with the vault lock.
+    pub state: tempfile::TempDir,
 }
 
 /// The context of device "pc-a" running on `index` through `probe`; locks go to `state_dir`.
@@ -562,6 +591,19 @@ impl VaultLoop {
             .await
             .map_err(|_| "the vault loop did not stop within 5 s of shutdown")??;
         Ok(self.device)
+    }
+
+    /// Waits (at most `limit`) for the loop to end without cancelling it (M6).
+    pub async fn ended(self, limit: Duration) -> TestResult<Ended> {
+        let exit = tokio::time::timeout(limit, self.task)
+            .await
+            .map_err(|_| format!("the vault loop did not end within {limit:?}"))??;
+        Ok(Ended {
+            device: self.device,
+            exit,
+            probe: self.probe,
+            state: self.state,
+        })
     }
 
     /// Tells the loop the machine woke from sleep.

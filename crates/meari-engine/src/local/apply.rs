@@ -314,7 +314,7 @@ fn remove_temporary_files(vault_id: &str, root: &Path, candidates: &[EntryKey]) 
     removed
 }
 
-fn remove_temporary_file(root: &Path, key: &EntryKey) -> Result<bool, ApplyError> {
+pub(super) fn remove_temporary_file(root: &Path, key: &EntryKey) -> Result<bool, ApplyError> {
     let path = key_to_path(root, key)?;
     if !parents_are_directories(root, &path)? || !std::fs::symlink_metadata(&path)?.is_file() {
         return Ok(false);

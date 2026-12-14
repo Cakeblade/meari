@@ -82,9 +82,10 @@ fn every_engine_error_has_a_class() {
             EngineError::Index(IndexError::Backend("database is locked".to_owned())),
             ErrorClass::Transient,
         ),
+        // M6: the vault was disconnected; its loop ends instead of retrying.
         (
             EngineError::Index(IndexError::VaultNotFound("papers".to_owned())),
-            ErrorClass::VaultConfig,
+            ErrorClass::VaultRemoved,
         ),
         (
             EngineError::Index(IndexError::IssueNotFound(1)),
@@ -96,7 +97,7 @@ fn every_engine_error_has_a_class() {
         ),
         (
             EngineError::VaultNotFound("papers".to_owned()),
-            ErrorClass::VaultConfig,
+            ErrorClass::VaultRemoved,
         ),
         (
             EngineError::RootMissing(r"D:\Vault".to_owned()),
@@ -213,6 +214,10 @@ fn approvals_and_errors_are_read_for_the_scheduler() {
         round_outcome(&Err(EngineError::Cancelled)),
         RoundOutcome::Failed(ErrorClass::Cancelled)
     );
+    assert_eq!(
+        round_outcome(&Err(EngineError::VaultNotFound("papers".to_owned()))),
+        RoundOutcome::Failed(ErrorClass::VaultRemoved)
+    );
 }
 
 #[test]
@@ -276,6 +281,13 @@ fn round_results_become_index_records() {
     );
 
     assert_eq!(round_record(&Err(EngineError::Cancelled), 10, None), None);
+    // M6: a removed vault has no row to record on.
+    for error in [
+        EngineError::VaultNotFound("papers".to_owned()),
+        EngineError::Index(IndexError::VaultNotFound("papers".to_owned())),
+    ] {
+        assert_eq!(round_record(&Err(error), 10, None), None);
+    }
     let error = EngineError::RootMissing(r"D:\Vault".to_owned());
     let message = error.to_string();
     assert_eq!(

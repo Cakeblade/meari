@@ -135,6 +135,7 @@
        * 워크스페이스 시험 705개(Windows). 결과는 plans/M6.md "M6-0 진행 결과".
      * [진행] M6-a 볼트 해제: 설계 v2 승인(2026-12-15, plans/M6.md "M6-a 설계"). a-01 인덱스, a-02a 루프 안전망·이름으로 정리·`disconnect_vault`, a-02b 감독자의 해제.
        * a-01 완료: `StateIndex::remove_vault`, 열린 이슈가 있으면 번호를 쓰지 않는 삽입, 줄지 않는 `latest_issue_id`. 계약 시험 11개. 워크스페이스 시험 716개(Windows). 결과는 plans/M6.md "M6-a-01 진행 결과".
+       * a-02a 완료: `ErrorClass::VaultRemoved`와 루프 안전망(`VaultExit`), 이름으로 임시 파일 정리, `disconnect_vault`, GC 결재 마무리의 `IssueNotFound`. 계약 시험 10개(+ Unix 1개). 워크스페이스 시험 726개(Windows). 결과는 plans/M6.md "M6-a-02a 진행 결과".
 
 ---
 

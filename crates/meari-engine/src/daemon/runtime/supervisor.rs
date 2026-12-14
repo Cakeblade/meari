@@ -10,7 +10,7 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::record::index_task_error;
-use super::{DaemonContext, DaemonError, run_gc_loop, run_vault, sleep_until};
+use super::{DaemonContext, DaemonError, VaultExit, run_gc_loop, run_vault, sleep_until};
 use crate::gc::SystemGcClock;
 use crate::lock::{LockError, LockGuard, lock_daemon};
 use crate::sync::EngineError;
@@ -54,7 +54,7 @@ struct Supervisor {
     context: Arc<DaemonContext>,
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
-    tasks: JoinSet<()>,
+    tasks: JoinSet<VaultExit>,
     gc_tasks: JoinSet<()>,
     vaults_by_task: HashMap<Id, String>,
     running: HashSet<String>,
@@ -150,9 +150,9 @@ impl Supervisor {
         self.vaults_by_task.insert(task.id(), vault_id);
     }
 
-    fn vault_exited(&mut self, result: Result<(Id, ()), JoinError>) {
+    fn vault_exited(&mut self, result: Result<(Id, VaultExit), JoinError>) {
         let task_id = match &result {
-            Ok((id, ())) => *id,
+            Ok((id, ..)) => *id,
             Err(error) => error.id(),
         };
         let Some(vault_id) = self.vaults_by_task.remove(&task_id) else {
@@ -161,10 +161,16 @@ impl Supervisor {
         };
         self.running.remove(&vault_id);
         match result {
-            Ok(..) if !self.shutdown.is_cancelled() => {
+            Ok((.., VaultExit::Removed)) => {
+                tracing::info!(
+                    vault_id,
+                    "vault loop stopped after registration was removed"
+                );
+            }
+            Ok((.., VaultExit::Shutdown)) if !self.shutdown.is_cancelled() => {
                 tracing::error!(vault_id, "vault loop exited before shutdown");
             }
-            Ok(..) => {}
+            Ok((.., VaultExit::Shutdown)) => {}
             Err(error) => {
                 tracing::error!(vault_id, panicked = error.is_panic(), "vault loop failed");
             }

@@ -1,9 +1,10 @@
 use std::future::pending;
 use std::io;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use meari_core::index::{RoundRecord, VaultRecord};
+use meari_core::index::{IndexError, RoundRecord, VaultRecord};
 use meari_core::model::manifest_object_key;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
@@ -12,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::record::{RoundWrite, read_mailbox, wall_time_ms};
 use super::watching::VaultWatch;
-use super::{DaemonContext, now, resume_changed, sleep_until};
+use super::{DaemonContext, VaultExit, now, resume_changed, sleep_until};
 use crate::daemon::outcome::{ErrorClass, RoundOutcome, round_outcome, round_record};
 use crate::daemon::schedule::{Action, PollResult, RoundRequest, Trigger, VaultScheduler};
 use crate::lock::{LockError, LockGuard, lock_vault};
@@ -57,31 +58,36 @@ impl<'a> VaultLoop<'a> {
         }
     }
 
-    pub(super) async fn run(mut self) {
+    pub(super) async fn run(mut self) -> VaultExit {
         let mut mailbox_at = Some(now());
         while !self.shutdown.is_cancelled() {
             if mailbox_at.is_some_and(|at| at <= now()) {
                 read_mailbox(self.context, &self.vault.vault_id, &mut self.scheduler).await;
                 mailbox_at = now().checked_add(self.context.config.mailbox_interval);
                 if self.shutdown.is_cancelled() {
-                    return;
+                    return VaultExit::Shutdown;
                 }
             }
 
             match self.scheduler.next_action(now()) {
-                Action::Run(request) => self.run_round(request).await,
+                Action::Run(request) => {
+                    if let ControlFlow::Break(exit) = self.run_round(request).await {
+                        return exit;
+                    }
+                }
                 Action::Poll => self.poll_manifest().await,
                 Action::Wait(at) => {
                     let at = mailbox_at.map_or(at, |mailbox| at.min(mailbox));
                     if matches!(self.wait_until(Some(at)).await, Wake::Shutdown) {
-                        return;
+                        return VaultExit::Shutdown;
                     }
                 }
             }
         }
+        VaultExit::Shutdown
     }
 
-    async fn run_round(&mut self, request: RoundRequest) {
+    async fn run_round(&mut self, request: RoundRequest) -> ControlFlow<VaultExit> {
         let vault_id = &self.vault.vault_id;
         if self.watcher.needs_restart() || request.triggers.contains(&Trigger::SafetyScan) {
             self.watcher
@@ -89,7 +95,7 @@ impl<'a> VaultLoop<'a> {
                 .await;
         }
         if self.shutdown.is_cancelled() {
-            return;
+            return ControlFlow::Break(VaultExit::Shutdown);
         }
 
         let lock = match take_lock(self.context, vault_id).await {
@@ -97,20 +103,20 @@ impl<'a> VaultLoop<'a> {
             Err(LockError::Busy) => {
                 tracing::debug!(vault_id, "vault lock is busy");
                 self.scheduler.round_finished(now(), RoundOutcome::LockBusy);
-                return;
+                return ControlFlow::Continue(());
             }
             Err(error @ LockError::Io(..)) => {
                 tracing::info!(vault_id, %error, "sync round failed");
                 let record = RoundRecord::Failed {
                     message: error.to_string(),
                 };
-                self.finish_round(
-                    RoundOutcome::Failed(ErrorClass::Transient),
-                    Some(record),
-                    None,
-                )
-                .await;
-                return;
+                return self
+                    .finish_round(
+                        RoundOutcome::Failed(ErrorClass::Transient),
+                        Some(record),
+                        None,
+                    )
+                    .await;
             }
         };
         let result = self.sync_round(request).await;
@@ -124,7 +130,7 @@ impl<'a> VaultLoop<'a> {
             Some(&self.context.config.trash_limits),
         );
         self.log_round(result);
-        self.finish_round(outcome, record, Some(lock)).await;
+        self.finish_round(outcome, record, Some(lock)).await
     }
 
     async fn sync_round(&mut self, request: RoundRequest) -> Result<SyncReport, EngineError> {
@@ -162,13 +168,19 @@ impl<'a> VaultLoop<'a> {
         outcome: RoundOutcome,
         record: Option<RoundRecord>,
         lock: Option<LockGuard>,
-    ) {
+    ) -> ControlFlow<VaultExit> {
+        if matches!(outcome, RoundOutcome::Failed(ErrorClass::VaultRemoved)) {
+            return ControlFlow::Break(VaultExit::Removed);
+        }
         let Some(record) = record else {
             self.scheduler.round_finished(now(), outcome);
-            return;
+            return ControlFlow::Continue(());
         };
         let write = Arc::new(RoundWrite::new(&self.vault.vault_id, record, lock));
         while let Err(error) = write.write(&self.context.engine.index).await {
+            if matches!(error, IndexError::VaultNotFound(..)) {
+                return ControlFlow::Break(VaultExit::Removed);
+            }
             tracing::error!(
                 vault_id = self.vault.vault_id,
                 %error,
@@ -178,12 +190,13 @@ impl<'a> VaultLoop<'a> {
             if !self.wait_for_retry(retry_at).await {
                 tracing::error!(
                     vault_id = self.vault.vault_id,
-                    "discarding unwritten round record on shutdown"
+                    "discarding unwritten round record when the vault loop stopped"
                 );
-                return;
+                return ControlFlow::Break(VaultExit::Shutdown);
             }
         }
         self.scheduler.round_finished(now(), outcome);
+        ControlFlow::Continue(())
     }
 
     async fn wait_for_retry(&mut self, retry_at: Option<Instant>) -> bool {

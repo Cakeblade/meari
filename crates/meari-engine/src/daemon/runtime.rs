@@ -4,6 +4,7 @@
 
 mod collect;
 mod record;
+mod remove;
 mod supervisor;
 mod vault;
 mod watching;
@@ -23,6 +24,7 @@ use tokio::time::{self, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 
 pub use self::collect::run_gc_loop;
+pub use self::remove::{RemoveVaultError, disconnect_vault};
 use super::gc_schedule::GcSchedule;
 use super::outcome::TrashLimits;
 use super::schedule::SchedulerConfig;
@@ -126,16 +128,25 @@ impl fmt::Debug for DaemonContext {
     }
 }
 
-/// Keeps one vault in sync until `shutdown` is cancelled (interface §6 "`run_vault`").
+/// How a vault loop ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultExit {
+    /// Its token was cancelled by daemon shutdown or the supervisor.
+    Shutdown,
+    /// The safety net found the registration gone.
+    Removed,
+}
+
+/// Keeps one vault in sync until cancellation or removal (interface §6 "`run_vault`").
 pub async fn run_vault(
     context: Arc<DaemonContext>,
     vault: VaultRecord,
     shutdown: CancellationToken,
     resumed: watch::Receiver<u64>,
-) {
+) -> VaultExit {
     vault::VaultLoop::new(&context, &vault, &shutdown, resumed)
         .run()
-        .await;
+        .await
 }
 
 /// Why the daemon could not start.

@@ -556,7 +556,7 @@ impl VaultScheduler {
 }
 
 // meari_engine::daemon::outcome — 오류 분류와 라운드 결과의 해석·기록
-pub enum ErrorClass { Transient, VaultConfig, FileChanging(EntryKey), Cancelled }
+pub enum ErrorClass { Transient, VaultConfig, VaultRemoved, FileChanging(EntryKey), Cancelled }  // M6: VaultRemoved
 pub fn classify(error: &EngineError) -> ErrorClass;
 
 pub enum RoundOutcome {
@@ -657,7 +657,19 @@ impl PollRequests {
     pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
 }
 pub async fn run_vault(context: Arc<DaemonContext>, vault: VaultRecord,
-                       shutdown: CancellationToken, resumed: watch::Receiver<u64>);
+                       shutdown: CancellationToken, resumed: watch::Receiver<u64>) -> VaultExit;  // M6: VaultExit
+/// M6: 볼트 루프가 끝난 까닭. Shutdown: 토큰이 취소됨(데몬 종료, 또는 감독자의 해제).
+/// Removed: 안전망이 등록이 사라진 것을 봄 (아래 "볼트 해제"의 루프 안전망)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultExit { Shutdown, Removed }
+/// M6: 볼트 해제의 4번(잠금, 이름으로 임시 파일 정리, 행 삭제). 감독자와, 데몬이 꺼져 있을 때의 CLI가 부른다
+pub async fn disconnect_vault(index: Arc<dyn StateIndex>, filter: Arc<dyn PathFilter>, state_dir: &Path,
+                              vault_id: &str, lock_wait: Duration, cancel: &CancellationToken)
+                              -> Result<(), RemoveVaultError>;
+/// M6: 해제의 실패. HTTP: NotFound 404, Lock·Index 500, 그 밖 503.
+/// Index에는 VaultNotFound가 오지 않는다(늘 NotFound로 바꾼다)
+pub enum RemoveVaultError { NotFound(String), LoopDidNotStop(String), LockBusy(String), InProgress(String),
+                            ShuttingDown, Lock(io::Error), Index(IndexError) }
 /// M5: 데몬의 GC 루프 (아래 "run_gc_loop"). clock은 판의 GcControl과 절전 재개 계산에 쓴다
 pub async fn run_gc_loop(context: Arc<DaemonContext>, schedule: GcSchedule, clock: Arc<dyn GcClock>,
                          shutdown: CancellationToken, resumed: watch::Receiver<u64>);
@@ -684,6 +696,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
   * 파일은 `state_dir/locks/<vault_id>.lock`과 `state_dir/locks/.daemon.lock`이다. 데몬 잠금 이름이 `.`으로 시작하는 것은 볼트 id(`a-z`, `0-9`, `_`, `-`)와 겹치지 않게 하려는 것이다(`daemon`은 올바른 볼트 id다). 얻는 쪽은 폴더와 파일을 만들고(내용을 지우지 않음) `try_lock`을 `wait` 동안 짧은 간격으로 다시 시도한다. 그래도 막히면 `Busy`다.
   * 보는 쪽(`vault_locked`·`daemon_running`)은 파일이 없으면 `false`이고 아무것도 만들지 않는다. 있으면 읽기 전용으로 열어 `try_lock_shared`가 막히면 `true`다.
 * **`run_vault`**(볼트 하나, `shutdown`이 걸릴 때까지): 스케줄러(§6 순수 판단 API)를 실행만 한다.
+  * **끝 (M6):** 토큰이 취소되면 `Shutdown`이다. 라운드가 `Failed(VaultRemoved)`로 끝나거나 그 기록이 `VaultNotFound`로 실패하면, 토큰과 상관없이 잠금을 놓고 `Removed`로 끝난다(아래 "볼트 해제"의 루프 안전망).
   * **시각:** 현재 시각은 `tokio::time::Instant::now()`를 `std::time::Instant`로 바꿔 쓰고, 잠들기는 `tokio::time::sleep_until`이다. 그래서 멈춘 시간(`start_paused`) 테스트로 시간 규칙을 그대로 돌릴 수 있다. 기록 시각(`at_ms`)만 벽시계다.
   * **감시:**
     * 시작할 때 건다. `watch`는 `spawn_blocking`으로 부른다(Linux 재귀 감시는 트리 전체를 돈다).
@@ -696,7 +709,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * `sync_once_with`를 돌린다. `accept_token`·`deferred`는 `RoundRequest`에서, 취소는 `shutdown`, 전송 허가는 `context.transfers`.
     * 라운드 중에는 `next_action`을 부르지 않는다(폴링·우편함 없음, 라운드가 장부를 읽는다). 로컬 변경과 재개 신호만 스케줄러에 넣는다.
     * 끝나면 `round_record(결과, 시각, Some(&config.trash_limits))`가 `Some`이면 `record_round`로 기록하고, 기록이 끝난 뒤 `round_finished(그때 시각, round_outcome)`을 부르고 볼트 잠금을 놓는다. 잠금을 기록까지 쥐는 것은, CLI `sync --accept`의 기록이 데몬의 늦은 기록보다 먼저 들어가 풀린 보류가 다시 열리지 않게 하려는 것이다.
-  * **밀린 기록:** `record_round`가 실패하면 그 기록과 볼트 잠금을 쥔 채 `mailbox_interval`마다 같은 기록을 다시 쓴다(실패마다 error 로그).
+  * **밀린 기록:** `record_round`가 실패하면 그 기록과 볼트 잠금을 쥔 채 `mailbox_interval`마다 같은 기록을 다시 쓴다(실패마다 error 로그). `VaultNotFound`는 예외다: 다시 쓰지 않고 루프를 끝낸다(M6).
     * 그동안에는 `next_action`도 우편함 읽기도 하지 않는다. 로컬 변경과 재개 신호는 계속 받는다.
     * 새 기록으로 바꾸지 않는다.
     * 기록 없이 넘어가면 두 가지가 생긴다. DB에 보류 이슈가 없는데 스케줄러만 보류 중이면 다음 우편함 읽기가 "밖에서 풀림"으로 라운드를 부른다. 결재 라운드의 `Completed`가 기록되지 않으면 결재 요청이 남아, 지운 토큰이 새 결재로 다시 들어온다.

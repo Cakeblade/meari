@@ -134,7 +134,13 @@ impl GcLoop<'_> {
                 issue_id, vault_id, ..
             } = issue;
             if let Err(error) = check_approval_remote(self.context, &vault_id).await {
-                if self.warned_issues.insert(issue_id) {
+                if matches!(
+                    error,
+                    EngineError::VaultNotFound(..)
+                        | EngineError::Index(IndexError::VaultNotFound(..))
+                ) {
+                    tracing::debug!(issue_id, vault_id, %error, "skipping GC approval");
+                } else if self.warned_issues.insert(issue_id) {
                     tracing::warn!(issue_id, vault_id, %error, "skipping GC approval");
                 }
                 continue;
@@ -195,9 +201,13 @@ async fn check_approval_remote(context: &DaemonContext, vault_id: &str) -> Resul
 
 async fn complete_approval(context: &DaemonContext, issue_id: i64) -> Result<(), IndexError> {
     let inbox = Arc::clone(&context.inbox);
-    spawn_blocking(move || inbox.complete_gc_approval(issue_id))
+    let result = spawn_blocking(move || inbox.complete_gc_approval(issue_id))
         .await
-        .map_err(|error| index_task_error(&error))?
+        .map_err(|error| index_task_error(&error))?;
+    match result {
+        Ok(()) | Err(IndexError::IssueNotFound(..)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 struct GcDeadline {

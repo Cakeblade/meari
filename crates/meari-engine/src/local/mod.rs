@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod apply;
+pub(crate) mod cleanup;
 pub mod scan;
 pub(crate) mod temporary;
 
