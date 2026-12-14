@@ -198,6 +198,7 @@ $action = New-ScheduledTaskAction -Execute $meari -Argument "daemon --log-file `
 Register-ScheduledTask -TaskName "Meari daemon" -Action $action -Trigger $logon -Settings $settings -Principal $user
 ```
 - 창에서 Ctrl+C나 Ctrl+Break를 누르면 안전하게 멈춘다.
+  - Git Bash 같은 셸에서 백그라운드로 띄운 데몬은 Ctrl+C를 받지 못할 수 있다(Windows가 셸의 "Ctrl+C 무시"를 자식 프로세스에 물려준다). 그때는 Ctrl+Break나 트레이의 `Stop daemon`으로 끈다(M5-g에서 확인).
 - 창 닫기·로그오프·시스템 종료와 작업 "끝내기"는 OS가 기다려 주는 시간이 짧거나 없다. 이때도 위처럼 다시 켜면 손상 없이 따라잡는다.
 
 ## 7. 그 밖의 안내
