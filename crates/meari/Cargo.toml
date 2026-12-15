@@ -23,6 +23,7 @@ meari-index.workspace = true
 meari-storage.workspace = true
 open.workspace = true
 reqwest = { workspace = true, features = ["json"] }
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

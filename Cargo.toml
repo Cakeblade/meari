@@ -50,6 +50,8 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 postcard = { version = "1", features = ["alloc"] }
 # Plain-HTTP client for 127.0.0.1 only (M4): `meari dashboard` and the tray. No TLS of its own.
 reqwest = { version = "0.13", default-features = false }
+# Hidden secret key input for meari setup (M6-c); 7.5.5 needs Rust 1.60.
+rpassword = "7.5.5"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -80,6 +80,30 @@ pub trait Host {
         Ok(())
     }
 
+    /// Whether standard input is an interactive terminal (`meari setup` prompts only then).
+    /// The default says no.
+    fn stdin_is_terminal(&self) -> bool {
+        false
+    }
+
+    /// Shows `prompt` on stderr and reads one line typed at the terminal, with its line ending.
+    /// `None` is end of input. The default is end of input.
+    fn prompt_line(&self, _prompt: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Shows `prompt` and reads one line without echoing it (the secret key), without its line
+    /// ending. `None` is end of input. The default is end of input.
+    fn prompt_secret(&self, _prompt: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Reads the next line of standard input when it is not a terminal, with its line ending.
+    /// `None` is end of input. The default is end of input.
+    fn read_stdin_line(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Opens `url` in the default browser (`meari dashboard`). The default refuses, so a host
     /// that cannot show a browser, and every test host, never opens one by accident.
     fn open_browser(&self, _url: String) -> BrowserOpening {
@@ -126,6 +150,33 @@ impl Host for SystemHost {
             subscriber.with_writer(io::stderr).try_init()
         };
         result.map_err(|error| format!("could not start logging: {error}"))
+    }
+
+    fn stdin_is_terminal(&self) -> bool {
+        io::stdin().is_terminal()
+    }
+
+    fn prompt_line(&self, prompt: &str) -> io::Result<Option<String>> {
+        {
+            let mut stderr = io::stderr().lock();
+            stderr.write_all(prompt.as_bytes())?;
+            stderr.flush()?;
+        }
+        self.read_stdin_line()
+    }
+
+    fn prompt_secret(&self, prompt: &str) -> io::Result<Option<String>> {
+        match rpassword::prompt_password(prompt) {
+            Ok(line) => Ok(Some(line)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_stdin_line(&self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        let bytes = io::stdin().read_line(&mut line)?;
+        Ok((bytes != 0).then_some(line))
     }
 
     fn open_browser(&self, url: String) -> BrowserOpening {
@@ -205,6 +256,7 @@ async fn execute(
             return Box::pin(run_daemon(host, state_dir, &input, stderr)).await;
         }
         Command::Gc(input) => return gc::run(host, state_dir, &input, stdout).await,
+        Command::Setup(input) => settings::setup(host, state_dir, input, stdout).await?,
         Command::Config => settings::show(host, state_dir, stdout).await?,
         Command::Dashboard { no_open } => dashboard::run(host, state_dir, no_open, stdout).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,

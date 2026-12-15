@@ -414,6 +414,29 @@ async fn the_access_key_pair_comes_whole_from_one_source() -> TestResult {
     Ok(())
 }
 
+/// M6-c-02: registering a vault never contacts the remote, so it needs no access keys.
+#[tokio::test]
+async fn vault_add_needs_no_access_keys() -> TestResult {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let device = new_device(&store)?;
+    write_config(&device, &full_config())?;
+    // Half a key pair in the environment, and a credentials file with one key.
+    std::fs::write(
+        device.state_dir().join("credentials"),
+        format!("access_key_id = \"{FILE_KEY}\"\n"),
+    )?;
+    let added = device
+        .run_with(
+            &vars_with(&[("MEARI_S3_ACCESS_KEY_ID", Some(ACCESS_KEY))]),
+            &["vault", "add", VAULT, path_str(device.vault_dir())?],
+        )
+        .await?;
+    expect_ok(&added, "vault add without a key pair")?;
+    let record = device.index()?.get_vault(VAULT)?.ok_or("not registered")?;
+    assert_eq!(record.remote, RemoteIdentity::new(ENDPOINT, BUCKET));
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_settings_name_every_place_to_set_them() -> TestResult {
     let store = Arc::new(InMemoryObjectStore::new());
@@ -478,6 +501,11 @@ async fn file_errors_name_the_file_and_line_without_printing_secrets() -> TestRe
         ("[daemon]\nlog_max_size = \"1000B\"\n".to_owned(), 2),
         ("[gc]\ninterval = \"30s\"\n".to_owned(), 2),
         ("[remote]\nendpoint = \n".to_owned(), 2),
+        // M6-c-02: empty strings are refused where they are written.
+        ("[remote]\nbucket = \"\"\n".to_owned(), 2),
+        ("[remote]\nendpoint = \" \"\n".to_owned(), 2),
+        ("device_name = \"\"\n".to_owned(), 1),
+        ("[remote]\nregion = \"\"\n".to_owned(), 2),
     ];
     for (text, line) in cases {
         write_config(&device, &text)?;
@@ -507,6 +535,7 @@ async fn file_errors_name_the_file_and_line_without_printing_secrets() -> TestRe
             "access_key_id = \"{FILE_KEY}\"\nsecret_access_key = \"{SECRET}\"\nsecret = \"{SECRET}\"\n"
         ),
     )?;
+    private(&credentials)?;
     let output = device.run_with(&NO_VARS, &["vault", "remote"]).await?;
     expect_file_error(&output, &credentials, Some(3))?;
     assert!(!output.all_text().contains(FILE_KEY), "{output:?}");

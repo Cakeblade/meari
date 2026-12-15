@@ -1,23 +1,47 @@
-# Meari 사용 안내 (M6-b 기준: 웹 대시보드, Windows 트레이, 원격 정리, 원격 볼트 목록과 해제)
+# Meari 사용 안내 (M6-c 기준: 웹 대시보드, Windows 트레이, 원격 정리, 원격 볼트 목록과 해제, 설정 파일)
 
 `meari` 명령줄 하나로 볼트를 등록하고, 한 번 동기화하거나, 데몬으로 계속 동기화한다. 데몬이 돌 때는 브라우저 대시보드로 이슈를 결재하고, 볼트를 둘러보고, 원격 휴지통에서 되살린다. 이 문서는 사용자용이다. 설계 규칙은 [modules/daemon/interface.md](./modules/daemon/interface.md)에 있다.
 
 ## 1. 설정
+### 처음 설정: `meari setup`
+새 기기에서는 이것만 하면 된다.
+```
+meari setup
+```
+- 기기 이름, 엔드포인트, 버킷, 접근 키 id를 묻고, 마지막에 비밀 키를 화면에 보이지 않게 묻는다. 이미 값이 있으면 `[지금 값]`이 보이고 Enter로 그대로 둔다.
+- 저장하기 전에 새 값으로 버킷을 한 번 나열해 연결을 시험한다. 실패하면 아무것도 저장하지 않는다. 오프라인에서 미리 써 두려면 `--no-check`.
+- 인자로도 줄 수 있다: `--device-name`, `--endpoint`, `--bucket`, `--access-key-id`, `--region`, `--allow-http`. **비밀 키는 인자로 받지 않는다**(셸 기록과 프로세스 목록에 남기 때문). 스크립트에서는 표준 입력 첫 줄로 넘긴다: `Get-Content key.txt | meari setup --device-name pc-a ...`.
+- 저장되는 곳: 상태 폴더의 `config.toml`(설정, 사람이 고쳐도 됨)과 `credentials`(접근 키 한 쌍, Linux에서는 `chmod 600`). 이미 있는 `config.toml`은 주석과 다른 키를 그대로 두고 바꿀 값만 고친다.
+- 데몬이 돌고 있으면 다시 띄워야 적용된다고 알린다. 원격을 바꾸면 그 원격과 다른 볼트를 알린다(그 볼트는 `remote_mismatch`로 멈춘다).
+
+### 지금 쓰이는 값: `meari config`
+키마다 실제로 쓰일 값과 출처(`env …`, `file`, `default`, `not set`)를 보인다. 접근 키는 있음/없음만 보인다. 설정 파일이 깨졌으면 파일 경로와 줄을 알린다.
+
+### 설정 파일 `config.toml`
+`meari setup`이 만든 파일에 주석으로 예시가 있다. 키와 형식은 [data-spec.md](./data-spec.md) §5에 있다.
+- **우선순위:** 키마다 명령 인자 > 환경 변수 > `config.toml` > 기본값. 빈 환경 변수는 없는 것으로 본다. 접근 키는 환경 변수 둘이 다 있으면 환경 변수, 없으면 `credentials`다(하나만 있으면 오류).
+- **데몬 설정**(`[daemon]`, `[trash]`, `[gc]`)은 데몬을 다시 띄워야 적용된다. 모르는 키나 잘못된 값이 있으면 그 파일을 쓰는 명령은 시작하지 않고 경로와 줄을 알린다. `status`, `inbox`, `vault list`, `vault remove`, `dashboard`는 설정 파일을 읽지 않으므로 파일이 깨져도 동작한다.
+- **`daemon.log_file`:** 상대 경로는 상태 폴더 기준이다. 트레이가 띄운 데몬은 늘 `<상태 폴더>\daemon.log`에 쓴다(트레이가 `--log-file`을 인자로 주므로 이 키보다 앞선다).
+- 메모장으로 저장할 때는 "UTF-8"(BOM 없음)으로 저장한다.
+
 ### 환경 변수
+환경 변수는 설정 파일보다 앞선다. 서비스나 스크립트에서 값을 덮어쓸 때 쓴다.
 | 변수 | 내용 |
 |---|---|
 | `MEARI_S3_ENDPOINT` | S3 호환 엔드포인트 (R2: `https://<계정>.r2.cloudflarestorage.com`) |
 | `MEARI_S3_BUCKET` | 버킷 이름 |
-| `MEARI_S3_ACCESS_KEY_ID`, `MEARI_S3_SECRET_ACCESS_KEY` | 그 버킷의 읽기·쓰기 키. 값은 파일이나 대화에 붙여 넣지 말고 사용자 환경 변수로만 둔다 |
+| `MEARI_S3_ACCESS_KEY_ID`, `MEARI_S3_SECRET_ACCESS_KEY` | 그 버킷의 읽기·쓰기 키. 둘 다 있어야 한다. 값은 대화나 공유 문서에 붙여 넣지 않는다 |
 | `MEARI_DEVICE_NAME` | 이 기기의 이름 |
 | `MEARI_STATE_DIR` | 상태 폴더 (선택) |
 
 - **기기 이름은 기기마다 달라야 한다.** 충돌 사본 이름(`보고서 (pc-a).docx`)에 기기 이름이 들어간다. 두 기기가 같은 이름을 쓰면 누가 만든 사본인지 가릴 수 없다. 이름에는 Windows가 허용하지 않는 문자(`/ \ : * ? " < > |`)를 쓸 수 없다.
-- **상태 폴더:** `--state-dir`이 먼저이고, 그다음 `MEARI_STATE_DIR`, 그다음 기본값이다. 기본값은 Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`다. 이 안에 `state.db`(로컬 인덱스, 이슈), `locks/`, 대시보드용 `api.token`(데몬 API 토큰)과 `http.json`(데몬이 연 포트)이 있다. 볼트 폴더 안에는 아무것도 만들지 않는다.
+- **상태 폴더:** `--state-dir`이 먼저이고, 그다음 `MEARI_STATE_DIR`, 그다음 기본값이다. 기본값은 Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`다. 이 안에 `config.toml`·`credentials`(설정), `state.db`(로컬 인덱스, 이슈), `locks/`, 대시보드용 `api.token`(데몬 API 토큰)과 `http.json`(데몬이 연 포트)이 있다. 볼트 폴더 안에는 아무것도 만들지 않는다.
 
 ## 2. 명령
 | 명령 | 하는 일 |
 |---|---|
+| `meari setup [--device-name] [--endpoint] [--bucket] [--access-key-id] [--region] [--allow-http] [--no-check]` | 원격·기기 이름·접근 키를 상태 폴더의 `config.toml`·`credentials`에 저장한다(§1) |
+| `meari config` | 키마다 지금 쓰일 값과 출처(§1) |
 | `meari vault add <id> <폴더> [--endpoint] [--bucket]` | 폴더를 볼트로 등록한다. id는 `a-z 0-9 _ -` 1~64자 |
 | `meari vault list` | 등록된 볼트 |
 | `meari vault remote` | 버킷에 있는 볼트(id, 마지막 변경 UTC, 장부 크기, 이 기기 폴더 또는 `-`). 데몬 없이 원격을 바로 읽는다 |

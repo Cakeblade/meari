@@ -69,6 +69,8 @@ pub(super) enum Command {
     },
     /// Show the metadata of a local or remote manifest.
     InspectManifest(Inspect),
+    /// Configure this device and its remote. Read the secret access key from standard input.
+    Setup(Setup),
     /// Show the effective settings and where they came from.
     Config,
     /// Start the background sync daemon.
@@ -90,6 +92,31 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: TrashCommand,
     },
+}
+
+#[derive(Args)]
+pub(super) struct Setup {
+    /// Name of this device.
+    #[arg(long)]
+    pub(super) device_name: Option<String>,
+    /// S3-compatible endpoint URL.
+    #[arg(long)]
+    pub(super) endpoint: Option<String>,
+    /// Remote bucket name.
+    #[arg(long)]
+    pub(super) bucket: Option<String>,
+    /// Access key ID for the remote bucket.
+    #[arg(long)]
+    pub(super) access_key_id: Option<String>,
+    /// Remote region (default: auto).
+    #[arg(long)]
+    pub(super) region: Option<String>,
+    /// Allow plain HTTP for a remote endpoint.
+    #[arg(long)]
+    pub(super) allow_http: bool,
+    /// Save without checking the connection.
+    #[arg(long)]
+    pub(super) no_check: bool,
 }
 
 #[derive(Subcommand)]

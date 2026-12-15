@@ -12,15 +12,17 @@ use crate::args::{Daemon, GcTiming};
 use crate::{CommandResult, Host, report};
 
 use super::files::{ConfigFile, Credentials, read_config, read_credentials};
-use super::values::{DurationValue, SizeValue, UnitValue};
+use super::values::{DurationValue, SizeValue, UnitValue, nonempty_text};
 
-const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
-const BUCKET: &str = "MEARI_S3_BUCKET";
-const REGION: &str = "MEARI_S3_REGION";
-const ALLOW_HTTP: &str = "MEARI_S3_ALLOW_HTTP";
-const ACCESS_KEY_ID: &str = "MEARI_S3_ACCESS_KEY_ID";
-const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
-const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
+pub(super) const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
+pub(super) const BUCKET: &str = "MEARI_S3_BUCKET";
+pub(super) const REGION: &str = "MEARI_S3_REGION";
+pub(super) const ALLOW_HTTP: &str = "MEARI_S3_ALLOW_HTTP";
+pub(super) const ACCESS_KEY_ID: &str = "MEARI_S3_ACCESS_KEY_ID";
+pub(super) const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
+pub(super) const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
+pub(super) const DEFAULT_REGION: &str = "auto";
+pub(super) const ENDPOINT_ERROR: &str = "must be an http:// or https:// URL with a host";
 const MISSING_ENDPOINT: &str = "remote.endpoint (MEARI_S3_ENDPOINT or config.toml)";
 const MISSING_BUCKET: &str = "remote.bucket (MEARI_S3_BUCKET or config.toml)";
 const MISSING_DEVICE: &str = "device_name (MEARI_DEVICE_NAME or config.toml)";
@@ -222,7 +224,7 @@ impl RemoteSettings {
             endpoint: resolve_text(host, ENDPOINT, config.remote.endpoint)?,
             bucket: resolve_text(host, BUCKET, config.remote.bucket)?,
             region: resolve_text(host, REGION, config.remote.region)?
-                .or_default(|| "auto".to_owned()),
+                .or_default(|| DEFAULT_REGION.to_owned()),
             allow_http: Resolved::select(
                 None,
                 nonempty_var(host, ALLOW_HTTP).map(|value| (value == "1", ALLOW_HTTP)),
@@ -244,12 +246,8 @@ impl RemoteSettings {
     pub(crate) fn sync_settings(self) -> CommandResult<(S3Config, String)> {
         let (store, device_name) = self.into_storage(true)?;
         let device_name = device_name.ok_or_else(|| missing_settings(&[MISSING_DEVICE]))?;
-        check_name(&device_name, NameRules::Windows).map_err(|problem| {
-            format!(
-                "invalid device name {device_name:?}: {}",
-                report::name_problem(problem)
-            )
-        })?;
+        validate_device_name(&device_name)
+            .map_err(|reason| format!("invalid device name {device_name:?}: {reason}"))?;
         Ok((store, device_name))
     }
 
@@ -318,7 +316,6 @@ pub(crate) async fn registration_remote(
     bucket: Option<String>,
 ) -> CommandResult<RemoteIdentity> {
     let config = read_config(Some(state_dir)).await?.unwrap_or_default();
-    let credentials = resolve_credentials(host, Some(state_dir)).await?;
     let endpoint = registration_value(
         host,
         endpoint,
@@ -334,26 +331,34 @@ pub(crate) async fn registration_remote(
     if bucket.value.is_none() {
         missing.push("remote.bucket (--bucket, MEARI_S3_BUCKET or config.toml)");
     }
-    if let CredentialSettings::Incomplete(name) = credentials {
-        let message = missing_key_variable(name);
-        missing.push(&message);
-        return Err(missing_settings(&missing));
-    }
     let (Some(endpoint), Some(bucket)) = (endpoint.value, bucket.value) else {
         return Err(missing_settings(&missing));
     };
-    if !endpoint.split_once("://").is_some_and(|(scheme, rest)| {
-        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            && rest
-                .split(['/', '?', '#'])
-                .next()
-                .is_some_and(|authority| !authority.is_empty())
-    }) {
+    if !valid_endpoint(&endpoint) {
         return Err(format!(
-            "--endpoint, {ENDPOINT} or remote.endpoint in config.toml must be an http:// or https:// URL with a host"
+            "--endpoint, {ENDPOINT} or remote.endpoint in config.toml {ENDPOINT_ERROR}"
         ));
     }
     Ok(RemoteIdentity::new(&endpoint, &bucket))
+}
+
+pub(super) fn valid_endpoint(endpoint: &str) -> bool {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !endpoint.contains('\\')
+        && !endpoint
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        && reqwest::Url::parse(endpoint).is_ok_and(|url| url.has_host())
+}
+
+pub(super) fn validate_device_name(device_name: &str) -> CommandResult<()> {
+    check_name(device_name, NameRules::Windows).map_err(report::name_problem)
 }
 
 fn registration_value(
@@ -364,16 +369,14 @@ fn registration_value(
     file: Option<String>,
 ) -> CommandResult<Resolved<Option<String>>> {
     if let Some(argument) = argument {
-        let argument = argument.trim();
-        if argument.is_empty() {
-            return Err(format!("{flag} must not be empty"));
-        }
+        let argument = nonempty_text(&argument).map_err(|reason| format!("{flag} {reason}"))?;
         return Ok(Resolved::select(Some(argument.to_owned()), None, file));
     }
-    let environment = text_var(host, variable)?
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .map(|value| (value, variable));
+    let environment = text_var(host, variable)?.and_then(|value| {
+        nonempty_text(&value)
+            .ok()
+            .map(|value| (value.to_owned(), variable))
+    });
     Ok(Resolved::select(None, environment, file))
 }
 

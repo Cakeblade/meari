@@ -2,7 +2,7 @@
 //! environment and a shared in-memory store, so two "devices" are two state folders and two
 //! vault folders, and helpers that run `meari::run` in-process.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,42 @@ pub struct OpenedStore {
     pub allow_http: bool,
 }
 
+/// What the user types for `meari setup` (M6-c-02): whether standard input is a terminal, the
+/// answers to line and hidden prompts in order (`None` is end of input), and the piped input.
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    pub terminal: bool,
+    /// Answers to `prompt_line`, as typed with their line ending (`"pc-a\n"`, `"\n"` for Enter).
+    pub lines: Vec<Option<String>>,
+    /// Answers to `prompt_secret`, without a line ending, as `rpassword` returns them.
+    pub secrets: Vec<Option<String>>,
+    /// Everything piped to standard input when it is not a terminal.
+    pub piped: String,
+}
+
+impl Input {
+    /// Standard input is a pipe holding `text`.
+    pub fn piped(text: &str) -> Self {
+        Self {
+            piped: text.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// A terminal where the user types these lines, then these hidden answers.
+    pub fn terminal(lines: &[Option<&str>], secrets: &[Option<&str>]) -> Self {
+        Self {
+            terminal: true,
+            lines: lines.iter().map(|line| line.map(str::to_owned)).collect(),
+            secrets: secrets.iter().map(|line| line.map(str::to_owned)).collect(),
+            piped: String::new(),
+        }
+    }
+}
+
+/// An endpoint whose store cannot be opened (the connection check of `meari setup` fails).
+pub const UNREACHABLE_ENDPOINT: &str = "https://unreachable.example.com";
+
 pub struct FakeHost {
     pub vars: HashMap<String, OsString>,
     pub store: Arc<InMemoryObjectStore>,
@@ -47,6 +83,30 @@ pub struct FakeHost {
     pub stop: Option<CancellationToken>,
     /// Every address `meari dashboard` asked the browser to open.
     pub browsed: Mutex<Vec<String>>,
+    pub terminal: bool,
+    pub lines: Mutex<VecDeque<Option<String>>>,
+    pub secrets: Mutex<VecDeque<Option<String>>>,
+    pub piped: Mutex<VecDeque<String>>,
+    /// Every prompt shown, as `line: <text>` or `secret: <text>`, in order.
+    pub prompts: Mutex<Vec<String>>,
+}
+
+impl FakeHost {
+    fn prompted(&self, kind: &str, prompt: &str) -> std::io::Result<()> {
+        self.prompts
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?
+            .push(format!("{kind}: {prompt}"));
+        Ok(())
+    }
+
+    fn next(queue: &Mutex<VecDeque<Option<String>>>) -> std::io::Result<Option<String>> {
+        Ok(queue
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?
+            .pop_front()
+            .flatten())
+    }
 }
 
 impl Host for FakeHost {
@@ -62,6 +122,11 @@ impl Host for FakeHost {
     }
 
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
+        if config.endpoint == UNREACHABLE_ENDPOINT {
+            return Err(StorageError::TransientNetwork(
+                "the test endpoint is unreachable".to_owned(),
+            ));
+        }
         let secret_matches = config.secret_access_key.expose() == SECRET;
         let opened = OpenedStore {
             endpoint: config.endpoint,
@@ -79,6 +144,29 @@ impl Host for FakeHost {
             return Ok(Arc::clone(serve));
         }
         Ok(Arc::<InMemoryObjectStore>::clone(&self.store))
+    }
+
+    fn stdin_is_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn prompt_line(&self, prompt: &str) -> std::io::Result<Option<String>> {
+        self.prompted("line", prompt)?;
+        Self::next(&self.lines)
+    }
+
+    fn prompt_secret(&self, prompt: &str) -> std::io::Result<Option<String>> {
+        self.prompted("secret", prompt)?;
+        Self::next(&self.secrets)
+    }
+
+    /// The next line of the piped input with its line ending, `None` at its end.
+    fn read_stdin_line(&self) -> std::io::Result<Option<String>> {
+        let mut piped = self
+            .piped
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?;
+        Ok(piped.pop_front())
     }
 
     /// Records the address; fails instead when the variable `FAKE_BROWSER` is `fail`.
@@ -107,6 +195,8 @@ pub struct Output {
     pub opened: Vec<OpenedStore>,
     /// Every address the command asked the browser to open.
     pub browsed: Vec<String>,
+    /// Every prompt `meari setup` showed (`line: …` or `secret: …`), in order.
+    pub prompts: Vec<String>,
 }
 
 impl Output {
@@ -158,7 +248,17 @@ pub async fn run_meari_until(
     argv: Vec<OsString>,
     stop: Option<CancellationToken>,
 ) -> TestResult<Output> {
-    run_host(store, None, vars, argv, stop).await
+    run_host(store, None, vars, argv, stop, Input::default()).await
+}
+
+/// `run_meari` with this standard input.
+pub async fn run_meari_input(
+    store: &Arc<InMemoryObjectStore>,
+    vars: HashMap<String, OsString>,
+    argv: Vec<OsString>,
+    input: Input,
+) -> TestResult<Output> {
+    run_host(store, None, vars, argv, None, input).await
 }
 
 /// `run_meari_until`, but commands get `serve` (a wrapper over `store`) as their store.
@@ -169,7 +269,7 @@ pub async fn run_meari_serving(
     argv: Vec<OsString>,
     stop: Option<CancellationToken>,
 ) -> TestResult<Output> {
-    run_host(store, Some(serve), vars, argv, stop).await
+    run_host(store, Some(serve), vars, argv, stop, Input::default()).await
 }
 
 async fn run_host(
@@ -178,7 +278,14 @@ async fn run_host(
     vars: HashMap<String, OsString>,
     argv: Vec<OsString>,
     stop: Option<CancellationToken>,
+    input: Input,
 ) -> TestResult<Output> {
+    // Piped input splits after each `\n`, keeping the line endings as `read_line` does.
+    let piped = input
+        .piped
+        .split_inclusive('\n')
+        .map(str::to_owned)
+        .collect();
     let host = FakeHost {
         vars,
         store: Arc::clone(store),
@@ -186,18 +293,25 @@ async fn run_host(
         opened: Mutex::new(Vec::new()),
         stop,
         browsed: Mutex::new(Vec::new()),
+        terminal: input.terminal,
+        lines: Mutex::new(input.lines.into()),
+        secrets: Mutex::new(input.secrets.into()),
+        piped: Mutex::new(piped),
+        prompts: Mutex::new(Vec::new()),
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let code = meari::run(argv, &host, &mut stdout, &mut stderr).await;
     let opened = host.opened.into_inner().map_err(|_| "poisoned")?;
     let browsed = host.browsed.into_inner().map_err(|_| "poisoned")?;
+    let prompts = host.prompts.into_inner().map_err(|_| "poisoned")?;
     Ok(Output {
         code,
         stdout: String::from_utf8(stdout)?,
         stderr: String::from_utf8(stderr)?,
         opened,
         browsed,
+        prompts,
     })
 }
 
@@ -336,6 +450,16 @@ impl Device {
         changes: &[(&str, Option<&str>)],
         args: &[&str],
     ) -> TestResult<Output> {
+        self.run_input(changes, args, Input::default()).await
+    }
+
+    /// `run_with` with this standard input (`meari setup`).
+    pub async fn run_input(
+        &self,
+        changes: &[(&str, Option<&str>)],
+        args: &[&str],
+        input: Input,
+    ) -> TestResult<Output> {
         let mut vars = self.vars.clone();
         for (name, value) in changes {
             match value {
@@ -347,7 +471,7 @@ impl Device {
                 }
             }
         }
-        run_meari(&self.store, vars, state_args(self.state_dir(), args)).await
+        run_meari_input(&self.store, vars, state_args(self.state_dir(), args), input).await
     }
 
     pub async fn add(&self) -> TestResult {

@@ -12,8 +12,8 @@ use crate::CommandResult;
 
 use super::values::{
     DURATION_ERROR, DURATION_OVERFLOW, DurationValue, GC_DURATION_ERROR, HTTP_PORT_ERROR,
-    LOG_MAX_SIZE_ERROR, SIZE_ERROR, SIZE_OVERFLOW, SizeValue, http_port, parse_duration,
-    parse_gc_minute_duration, parse_log_max_size, parse_size,
+    LOG_MAX_SIZE_ERROR, NONEMPTY_TEXT_ERROR, SIZE_ERROR, SIZE_OVERFLOW, SizeValue, http_port,
+    nonempty_text, parse_duration, parse_gc_minute_duration, parse_log_max_size, parse_size,
 };
 
 pub(super) const CONFIG_FILE: &str = "config.toml";
@@ -22,6 +22,7 @@ pub(super) const CREDENTIALS_FILE: &str = "credentials";
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConfigFile {
+    #[serde(default, deserialize_with = "nonempty_string")]
     pub(super) device_name: Option<String>,
     #[serde(default, deserialize_with = "table")]
     pub(super) remote: RemoteFile,
@@ -33,16 +34,19 @@ pub(crate) struct ConfigFile {
     pub(super) gc: GcFile,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoteFile {
+    #[serde(default, deserialize_with = "nonempty_string")]
     pub(super) endpoint: Option<String>,
+    #[serde(default, deserialize_with = "nonempty_string")]
     pub(super) bucket: Option<String>,
+    #[serde(default, deserialize_with = "nonempty_string")]
     pub(super) region: Option<String>,
     pub(super) allow_http: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DaemonFile {
     #[serde(default, deserialize_with = "port")]
@@ -51,12 +55,13 @@ pub(super) struct DaemonFile {
     pub(super) poll_interval: Option<u64>,
     #[serde(default, deserialize_with = "positive_integer")]
     pub(super) debounce: Option<u64>,
+    #[serde(default, deserialize_with = "log_path")]
     pub(super) log_file: Option<PathBuf>,
     #[serde(default, deserialize_with = "log_max_size")]
     pub(super) log_max_size: Option<SizeValue>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TrashFile {
     #[serde(default, deserialize_with = "duration")]
@@ -67,7 +72,7 @@ pub(super) struct TrashFile {
     pub(super) limit_size: Option<SizeValue>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GcFile {
     #[serde(default, deserialize_with = "minute_duration")]
@@ -86,19 +91,29 @@ pub(super) struct Credentials {
 }
 
 pub(crate) async fn read_config(state_dir: Option<&Path>) -> CommandResult<Option<ConfigFile>> {
+    Ok(read_config_document(state_dir)
+        .await?
+        .map(|(config, _)| config))
+}
+
+pub(super) async fn read_config_document(
+    state_dir: Option<&Path>,
+) -> CommandResult<Option<(ConfigFile, String)>> {
     read_file(state_dir, CONFIG_FILE).await
 }
 
 pub(super) async fn read_credentials(
     state_dir: Option<&Path>,
 ) -> CommandResult<Option<Credentials>> {
-    read_file(state_dir, CREDENTIALS_FILE).await
+    Ok(read_file(state_dir, CREDENTIALS_FILE)
+        .await?
+        .map(|(credentials, _)| credentials))
 }
 
 async fn read_file<T: DeserializeOwned + Send + 'static>(
     state_dir: Option<&Path>,
     name: &'static str,
-) -> CommandResult<Option<T>> {
+) -> CommandResult<Option<(T, String)>> {
     let Some(path) = state_dir.map(|dir| dir.join(name)) else {
         return Ok(None);
     };
@@ -123,17 +138,20 @@ async fn read_file<T: DeserializeOwned + Send + 'static>(
                 "save it without a byte order mark".to_owned(),
             ));
         }
-        let text = std::str::from_utf8(&bytes)
+        let text = String::from_utf8(bytes)
             .map_err(|_| error_at_path("file must be valid UTF-8".to_owned()))?;
-        toml::from_str(text)
-            .map(Some)
-            .map_err(|error| toml_error(&path, text, &error))
+        let parsed = parse_toml(&path, &text)?;
+        Ok(Some((parsed, text)))
     })
     .await
     .map_err(|error| format!("could not read {name}: {error}"))?
 }
 
-fn toml_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
+pub(super) fn parse_toml<T: DeserializeOwned>(path: &Path, text: &str) -> CommandResult<T> {
+    toml::from_str(text).map_err(|error| toml_error(path, text, &error))
+}
+
+pub(super) fn toml_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
     let start = error.span().map_or(0, |span| span.start);
     let line = text
         .as_bytes()
@@ -150,6 +168,7 @@ fn toml_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
         | DURATION_OVERFLOW
         | SIZE_ERROR
         | SIZE_OVERFLOW
+        | NONEMPTY_TEXT_ERROR
         | POSITIVE_INTEGER_ERROR
         | "missing field `access_key_id`"
         | "missing field `secret_access_key`" => error.message(),
@@ -182,6 +201,16 @@ fn table<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Res
     }
 
     deserializer.deserialize_map(Table(PhantomData))
+}
+
+fn nonempty_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    nonempty_text(&value).map_err(de::Error::custom)?;
+    Ok(Some(value))
+}
+
+fn log_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<PathBuf>, D::Error> {
+    nonempty_string(deserializer).map(|value| value.map(PathBuf::from))
 }
 
 fn secret<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretString, D::Error> {
