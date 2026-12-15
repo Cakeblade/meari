@@ -12,7 +12,9 @@ use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_vault};
 use meari_engine::sync::{EngineError, SyncEngine, SyncOptions, SyncReport};
 use meari_index::sqlite::SqliteStateIndex;
 
-use crate::{CommandResult, Host, config, gc, paths, state, timestamp};
+use crate::rules::vault::validate_cli_id;
+use crate::settings::RemoteSettings;
+use crate::{CommandResult, Host, gc, paths, state, timestamp};
 
 pub(super) async fn once(
     host: &dyn Host,
@@ -20,9 +22,10 @@ pub(super) async fn once(
     vault_id: &str,
     accept_token: Option<String>,
 ) -> CommandResult<SyncReport> {
-    config::validate_vault_id(vault_id)?;
     let state_dir = state::required_dir(host, state_dir)?;
-    let (settings, device_name) = config::sync_settings(host)?;
+    let settings = RemoteSettings::load(host, Some(&state_dir)).await?;
+    validate_cli_id(vault_id)?;
+    let (settings, device_name) = settings.sync_settings()?;
     let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
     let (index, lock) = prepare(state_dir, vault_id.to_owned(), remote.clone()).await?;
     let store = host

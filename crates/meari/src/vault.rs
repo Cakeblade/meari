@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::args::AddVault;
 use crate::rules::remote::remote_vaults;
 use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
+use crate::settings::{RemoteSettings, registration_remote};
 use crate::web::ApiToken;
-use crate::{CommandResult, Host, config, discovery, output_error, paths, state, timestamp};
+use crate::{CommandResult, Host, discovery, output_error, paths, state, timestamp};
 
 pub(super) async fn add(
     host: &dyn Host,
@@ -32,14 +33,14 @@ pub(super) async fn add(
         endpoint,
         bucket,
     } = input;
-    config::validate_vault_id(&vault_id)?;
-    let remote = config::registration_remote(host, endpoint, bucket)?;
+    let state_dir = state::required_dir(host, state_dir)?;
+    let remote = registration_remote(host, &state_dir, endpoint, bucket).await?;
+    rules::validate_cli_id(&vault_id)?;
     let local_path = tokio::task::spawn_blocking(move || {
         rules::validate_local_path(&path).map_err(|error| vault_path_message(&path, error))
     })
     .await
     .map_err(|error| format!("could not validate vault path: {error}"))??;
-    let state_dir = state::required_dir(host, state_dir)?;
     let (vault_id, local_path, remote) = tokio::task::spawn_blocking(move || {
         register(&state_dir, &vault_id, &local_path, &remote)?;
         Ok::<_, String>((vault_id, local_path, remote))
@@ -140,9 +141,11 @@ pub(super) async fn remote(
     state_dir: Option<PathBuf>,
     stdout: &mut dyn Write,
 ) -> CommandResult<()> {
-    let settings = config::inspect_settings(host)?;
-    let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
     let state_dir = state::resolve_dir(host, state_dir)?;
+    let settings = RemoteSettings::load(host, state_dir.as_deref())
+        .await?
+        .remote_settings()?;
+    let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
     let store = host
         .open_store(settings)
         .map_err(|error| format!("could not open remote store: {error}"))?;
@@ -194,7 +197,7 @@ pub(super) async fn remove(
     vault_id: &str,
     stdout: &mut dyn Write,
 ) -> CommandResult<()> {
-    config::validate_vault_id(vault_id)?;
+    rules::validate_cli_id(vault_id)?;
     let state_dir = state::required_dir(host, state_dir)?;
     let discovery_dir = state_dir.clone();
     let daemon = tokio::task::spawn_blocking(move || removal_daemon(&discovery_dir))

@@ -10,6 +10,31 @@ pub(crate) enum StatePathError {
     InsideVault,
 }
 
+#[cfg(unix)]
+pub(crate) fn check_private_file_permissions(
+    path: &Path,
+    opened: &io::Result<fs::File>,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let metadata = match opened {
+        Ok(file) => file.metadata()?,
+        // The owner may lack read access even though the group or others have it.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => fs::metadata(path)?,
+        Err(_) => return Ok(()),
+    };
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "permissions are too broad; run chmod 600 {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn state_outside_vault(state_dir: &Path, vault_dir: &Path) -> CommandResult<PathBuf> {
     validate_state_dir(state_dir, vault_dir).map_err(|error| match error {
         StatePathError::Resolve { path, error } => {

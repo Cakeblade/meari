@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use crate::CommandResult;
 use crate::web::ApiToken;
 
 pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -55,32 +55,10 @@ fn read_or_create_token(path: &Path) -> io::Result<ApiToken> {
 fn read_token(path: &Path) -> io::Result<ApiToken> {
     let opened = File::open(path);
     #[cfg(unix)]
-    check_token_permissions(path, &opened)?;
+    crate::paths::check_private_file_permissions(path, &opened)?;
     let mut text = String::new();
     opened?.read_to_string(&mut text)?;
     ApiToken::parse(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-#[cfg(unix)]
-fn check_token_permissions(path: &Path, opened: &io::Result<File>) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let metadata = match opened {
-        Ok(file) => file.metadata()?,
-        // The owner may lack read access even though the group or others have it.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => fs::metadata(path)?,
-        Err(_) => return Ok(()),
-    };
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "permissions are too broad; run chmod 600 {}",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn write_discovery(state_dir: &Path, discovery: &HttpDiscovery) -> CommandResult<()> {
@@ -94,7 +72,7 @@ pub(super) fn write_discovery(state_dir: &Path, discovery: &HttpDiscovery) -> Co
             .create_new(true)
             .open(&temporary)?
             .write_all(&bytes)?;
-        fs::rename(&temporary, &path)
+        std::fs::rename(&temporary, &path)
     })();
     if result.is_err() {
         remove_incomplete_file(&temporary);

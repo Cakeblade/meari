@@ -5,11 +5,17 @@ use std::path::{Path, PathBuf};
 use meari_core::index::{RemoteIdentity, StateIndex as _, VaultRecord};
 use meari_index::sqlite::SqliteStateIndex;
 
-use crate::config::nonempty_var;
+use crate::settings::{Source, nonempty_var};
 use crate::{CommandResult, Host};
 
+const STATE_DIR: &str = "MEARI_STATE_DIR";
+
 pub(super) fn required_dir(host: &dyn Host, flag: Option<PathBuf>) -> CommandResult<PathBuf> {
-    resolve_dir(host, flag)?.ok_or_else(|| {
+    require_resolved_dir(resolve_dir(host, flag)?)
+}
+
+pub(super) fn require_resolved_dir(path: Option<PathBuf>) -> CommandResult<PathBuf> {
+    path.ok_or_else(|| {
         "could not determine the state directory; set --state-dir or MEARI_STATE_DIR".to_owned()
     })
 }
@@ -18,21 +24,33 @@ pub(super) fn resolve_dir(
     host: &dyn Host,
     flag: Option<PathBuf>,
 ) -> CommandResult<Option<PathBuf>> {
-    let path = flag
-        .or_else(|| nonempty_var(host, "MEARI_STATE_DIR").map(PathBuf::from))
-        .or_else(|| default_dir(host));
-    path.map(|path| {
-        if path.is_absolute() {
-            return Ok(path);
-        }
-        std::path::absolute(&path).map_err(|error| {
+    resolve_dir_with_source(host, flag).map(|(path, _)| path)
+}
+
+pub(crate) fn resolve_dir_with_source(
+    host: &dyn Host,
+    flag: Option<PathBuf>,
+) -> CommandResult<(Option<PathBuf>, Source)> {
+    let (path, source) = if let Some(path) = flag {
+        (path, Source::Argument)
+    } else if let Some(path) = nonempty_var(host, STATE_DIR) {
+        (PathBuf::from(path), Source::Environment(STATE_DIR))
+    } else if let Some(path) = default_dir(host) {
+        (path, Source::Default)
+    } else {
+        return Ok((None, Source::NotSet));
+    };
+    if path.is_absolute() {
+        return Ok((Some(path), source));
+    }
+    std::path::absolute(&path)
+        .map(|absolute| (Some(absolute), source))
+        .map_err(|error| {
             format!(
                 "could not resolve state directory {}: {error}",
                 path.display()
             )
         })
-    })
-    .transpose()
 }
 
 #[cfg(windows)]

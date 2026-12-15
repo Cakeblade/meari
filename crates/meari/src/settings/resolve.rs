@@ -1,0 +1,441 @@
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use meari_core::api::DEFAULT_HTTP_PORT;
+use meari_core::index::RemoteIdentity;
+use meari_core::names::{NameRules, check_name};
+use meari_storage::s3::{S3Config, SecretString};
+
+use crate::args::{Daemon, GcTiming};
+use crate::{CommandResult, Host, report};
+
+use super::files::{ConfigFile, Credentials, read_config, read_credentials};
+use super::values::{DurationValue, SizeValue, UnitValue};
+
+const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
+const BUCKET: &str = "MEARI_S3_BUCKET";
+const REGION: &str = "MEARI_S3_REGION";
+const ALLOW_HTTP: &str = "MEARI_S3_ALLOW_HTTP";
+const ACCESS_KEY_ID: &str = "MEARI_S3_ACCESS_KEY_ID";
+const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
+const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
+const MISSING_ENDPOINT: &str = "remote.endpoint (MEARI_S3_ENDPOINT or config.toml)";
+const MISSING_BUCKET: &str = "remote.bucket (MEARI_S3_BUCKET or config.toml)";
+const MISSING_DEVICE: &str = "device_name (MEARI_DEVICE_NAME or config.toml)";
+const MISSING_CREDENTIALS: &str =
+    "access keys (MEARI_S3_ACCESS_KEY_ID and MEARI_S3_SECRET_ACCESS_KEY, or credentials)";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    Argument,
+    Environment(&'static str),
+    File,
+    Default,
+    NotSet,
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Argument => f.write_str("argument"),
+            Self::Environment(name) => write!(f, "env {name}"),
+            Self::File => f.write_str("file"),
+            Self::Default => f.write_str("default"),
+            Self::NotSet => f.write_str("not set"),
+        }
+    }
+}
+
+pub(crate) struct Resolved<T> {
+    pub(crate) value: T,
+    pub(crate) source: Source,
+}
+
+impl<T> Resolved<Option<T>> {
+    fn select(
+        argument: Option<T>,
+        environment: Option<(T, &'static str)>,
+        file: Option<T>,
+    ) -> Self {
+        let (value, source) = if let Some(value) = argument {
+            (Some(value), Source::Argument)
+        } else if let Some((value, name)) = environment {
+            (Some(value), Source::Environment(name))
+        } else if let Some(value) = file {
+            (Some(value), Source::File)
+        } else {
+            (None, Source::NotSet)
+        };
+        Self { value, source }
+    }
+
+    fn or_default(self, default: impl FnOnce() -> T) -> Resolved<T> {
+        match self.value {
+            Some(value) => Resolved {
+                value,
+                source: self.source,
+            },
+            None => Resolved {
+                value: default(),
+                source: Source::Default,
+            },
+        }
+    }
+}
+
+pub(crate) struct DaemonSettings {
+    pub(crate) http_port: Resolved<u16>,
+    pub(crate) poll_interval: Resolved<u64>,
+    pub(crate) debounce: Resolved<u64>,
+    pub(crate) log_file: Resolved<Option<PathBuf>>,
+    pub(crate) log_max_size: Resolved<SizeValue>,
+    pub(crate) trash_limit_entries: Resolved<u64>,
+    pub(crate) trash_limit_size: Resolved<SizeValue>,
+    pub(crate) gc_interval: Resolved<DurationValue>,
+    pub(crate) gc: GcSettings,
+}
+
+impl DaemonSettings {
+    pub(crate) fn resolve(
+        state_dir: Option<&Path>,
+        file: &ConfigFile,
+        args: Option<&Daemon>,
+    ) -> Self {
+        let file_log = file.daemon.log_file.as_ref().map(|path| {
+            let path = state_dir.map_or_else(|| path.clone(), |dir| dir.join(path));
+            path.components().collect()
+        });
+        Self {
+            http_port: Resolved::select(
+                args.and_then(|args| args.http_port),
+                None,
+                file.daemon.http_port,
+            )
+            .or_default(|| DEFAULT_HTTP_PORT),
+            poll_interval: Resolved::select(
+                args.and_then(|args| args.poll_interval),
+                None,
+                file.daemon.poll_interval,
+            )
+            .or_default(|| 15),
+            debounce: Resolved::select(
+                args.and_then(|args| args.debounce),
+                None,
+                file.daemon.debounce,
+            )
+            .or_default(|| 2),
+            log_file: Resolved::select(args.and_then(|args| args.log_file.clone()), None, file_log),
+            log_max_size: Resolved::select(
+                args.and_then(|args| args.log_max_size.clone()),
+                None,
+                file.daemon.log_max_size.clone(),
+            )
+            .or_default(|| UnitValue::new(10 << 20, "10MiB")),
+            trash_limit_entries: Resolved::select(
+                args.and_then(|args| args.trash_limit_entries),
+                None,
+                file.trash.limit_entries,
+            )
+            .or_default(|| 1_000),
+            trash_limit_size: Resolved::select(
+                args.and_then(|args| args.trash_limit_size.clone()),
+                None,
+                file.trash.limit_size.clone(),
+            )
+            .or_default(|| UnitValue::new(1 << 30, "1GiB")),
+            gc_interval: Resolved::select(
+                args.and_then(|args| args.gc_interval.clone()),
+                None,
+                file.gc.interval.clone(),
+            )
+            .or_default(|| UnitValue::new(Duration::from_hours(24), "24h")),
+            gc: GcSettings::resolve(file, args.map(|args| &args.gc_timing)),
+        }
+    }
+}
+
+pub(crate) struct GcSettings {
+    pub(crate) retention: Resolved<DurationValue>,
+    pub(crate) grace: Resolved<DurationValue>,
+}
+
+impl GcSettings {
+    pub(crate) fn resolve(file: &ConfigFile, args: Option<&GcTiming>) -> Self {
+        Self {
+            retention: Resolved::select(
+                args.and_then(|args| args.trash_retention.clone()),
+                None,
+                file.trash.retention.clone(),
+            )
+            .or_default(|| UnitValue::new(Duration::from_hours(30 * 24), "30d")),
+            grace: Resolved::select(
+                args.and_then(|args| args.gc_grace.clone()),
+                None,
+                file.gc.grace.clone(),
+            )
+            .or_default(|| UnitValue::new(Duration::from_hours(7 * 24), "7d")),
+        }
+    }
+}
+
+pub(crate) struct RemoteSettings {
+    pub(super) device_name: Resolved<Option<String>>,
+    pub(super) endpoint: Resolved<Option<String>>,
+    pub(super) bucket: Resolved<Option<String>>,
+    pub(super) region: Resolved<String>,
+    pub(super) allow_http: Resolved<bool>,
+    credentials: CredentialSettings,
+}
+
+enum CredentialSettings {
+    Configured(Credentials, Source),
+    Missing,
+    Incomplete(&'static str),
+}
+
+impl CredentialSettings {
+    fn source(&self) -> CommandResult<Source> {
+        match self {
+            Self::Configured(_, source) => Ok(*source),
+            Self::Missing => Ok(Source::NotSet),
+            Self::Incomplete(name) => Err(missing_settings(&[&missing_key_variable(name)])),
+        }
+    }
+}
+
+impl RemoteSettings {
+    pub(crate) async fn load(host: &dyn Host, state_dir: Option<&Path>) -> CommandResult<Self> {
+        let config = read_config(state_dir).await?.unwrap_or_default();
+        Self::resolve(host, state_dir, config).await
+    }
+
+    pub(crate) async fn resolve(
+        host: &dyn Host,
+        state_dir: Option<&Path>,
+        config: ConfigFile,
+    ) -> CommandResult<Self> {
+        let credentials = resolve_credentials(host, state_dir).await?;
+        Ok(Self {
+            device_name: resolve_text(host, DEVICE_NAME, config.device_name)?,
+            endpoint: resolve_text(host, ENDPOINT, config.remote.endpoint)?,
+            bucket: resolve_text(host, BUCKET, config.remote.bucket)?,
+            region: resolve_text(host, REGION, config.remote.region)?
+                .or_default(|| "auto".to_owned()),
+            allow_http: Resolved::select(
+                None,
+                nonempty_var(host, ALLOW_HTTP).map(|value| (value == "1", ALLOW_HTTP)),
+                config.remote.allow_http,
+            )
+            .or_default(|| false),
+            credentials,
+        })
+    }
+
+    pub(super) fn credentials_source(&self) -> CommandResult<Source> {
+        self.credentials.source()
+    }
+
+    pub(crate) fn remote_settings(self) -> CommandResult<S3Config> {
+        self.into_storage(false).map(|(store, _)| store)
+    }
+
+    pub(crate) fn sync_settings(self) -> CommandResult<(S3Config, String)> {
+        let (store, device_name) = self.into_storage(true)?;
+        let device_name = device_name.ok_or_else(|| missing_settings(&[MISSING_DEVICE]))?;
+        check_name(&device_name, NameRules::Windows).map_err(|problem| {
+            format!(
+                "invalid device name {device_name:?}: {}",
+                report::name_problem(problem)
+            )
+        })?;
+        Ok((store, device_name))
+    }
+
+    fn into_storage(self, require_device: bool) -> CommandResult<(S3Config, Option<String>)> {
+        let device_name = self.device_name.value;
+        let missing_device = require_device && device_name.is_none();
+        let config = match (
+            self.endpoint.value,
+            self.bucket.value,
+            self.credentials,
+            missing_device,
+        ) {
+            (
+                Some(endpoint),
+                Some(bucket),
+                CredentialSettings::Configured(credentials, _),
+                false,
+            ) => S3Config {
+                endpoint,
+                bucket,
+                region: self.region.value,
+                allow_http: self.allow_http.value,
+                access_key_id: credentials.access_key_id.expose().to_owned(),
+                secret_access_key: credentials.secret_access_key,
+            },
+            (endpoint, bucket, credentials, missing_device) => {
+                return Err(missing_storage(
+                    endpoint.is_none(),
+                    bucket.is_none(),
+                    &credentials,
+                    missing_device,
+                ));
+            }
+        };
+        Ok((config, device_name))
+    }
+}
+
+fn missing_storage(
+    endpoint: bool,
+    bucket: bool,
+    credentials: &CredentialSettings,
+    device: bool,
+) -> String {
+    let credentials = match credentials {
+        CredentialSettings::Configured(..) => None,
+        CredentialSettings::Missing => Some(MISSING_CREDENTIALS.to_owned()),
+        CredentialSettings::Incomplete(name) => Some(missing_key_variable(name)),
+    };
+    let missing: Vec<_> = [
+        endpoint.then_some(MISSING_ENDPOINT),
+        bucket.then_some(MISSING_BUCKET),
+        credentials.as_deref(),
+        device.then_some(MISSING_DEVICE),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    missing_settings(&missing)
+}
+
+pub(crate) async fn registration_remote(
+    host: &dyn Host,
+    state_dir: &Path,
+    endpoint: Option<String>,
+    bucket: Option<String>,
+) -> CommandResult<RemoteIdentity> {
+    let config = read_config(Some(state_dir)).await?.unwrap_or_default();
+    let credentials = resolve_credentials(host, Some(state_dir)).await?;
+    let endpoint = registration_value(
+        host,
+        endpoint,
+        "--endpoint",
+        ENDPOINT,
+        config.remote.endpoint,
+    )?;
+    let bucket = registration_value(host, bucket, "--bucket", BUCKET, config.remote.bucket)?;
+    let mut missing = Vec::new();
+    if endpoint.value.is_none() {
+        missing.push("remote.endpoint (--endpoint, MEARI_S3_ENDPOINT or config.toml)");
+    }
+    if bucket.value.is_none() {
+        missing.push("remote.bucket (--bucket, MEARI_S3_BUCKET or config.toml)");
+    }
+    if let CredentialSettings::Incomplete(name) = credentials {
+        let message = missing_key_variable(name);
+        missing.push(&message);
+        return Err(missing_settings(&missing));
+    }
+    let (Some(endpoint), Some(bucket)) = (endpoint.value, bucket.value) else {
+        return Err(missing_settings(&missing));
+    };
+    if !endpoint.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && rest
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|authority| !authority.is_empty())
+    }) {
+        return Err(format!(
+            "--endpoint, {ENDPOINT} or remote.endpoint in config.toml must be an http:// or https:// URL with a host"
+        ));
+    }
+    Ok(RemoteIdentity::new(&endpoint, &bucket))
+}
+
+fn registration_value(
+    host: &dyn Host,
+    argument: Option<String>,
+    flag: &str,
+    variable: &'static str,
+    file: Option<String>,
+) -> CommandResult<Resolved<Option<String>>> {
+    if let Some(argument) = argument {
+        let argument = argument.trim();
+        if argument.is_empty() {
+            return Err(format!("{flag} must not be empty"));
+        }
+        return Ok(Resolved::select(Some(argument.to_owned()), None, file));
+    }
+    let environment = text_var(host, variable)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| (value, variable));
+    Ok(Resolved::select(None, environment, file))
+}
+
+fn resolve_text(
+    host: &dyn Host,
+    variable: &'static str,
+    file: Option<String>,
+) -> CommandResult<Resolved<Option<String>>> {
+    let environment = text_var(host, variable)?.map(|value| (value, variable));
+    Ok(Resolved::select(None, environment, file))
+}
+
+async fn resolve_credentials(
+    host: &dyn Host,
+    state_dir: Option<&Path>,
+) -> CommandResult<CredentialSettings> {
+    match (
+        nonempty_var(host, ACCESS_KEY_ID),
+        nonempty_var(host, SECRET_ACCESS_KEY),
+    ) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(CredentialSettings::Configured(
+            Credentials {
+                access_key_id: SecretString::new(env_text(access_key_id, ACCESS_KEY_ID)?),
+                secret_access_key: SecretString::new(env_text(
+                    secret_access_key,
+                    SECRET_ACCESS_KEY,
+                )?),
+            },
+            Source::Environment(ACCESS_KEY_ID),
+        )),
+        (None, None) => Ok(read_credentials(state_dir)
+            .await?
+            .map_or(CredentialSettings::Missing, |credentials| {
+                CredentialSettings::Configured(credentials, Source::File)
+            })),
+        (None, Some(_)) => Ok(CredentialSettings::Incomplete(ACCESS_KEY_ID)),
+        (Some(_), None) => Ok(CredentialSettings::Incomplete(SECRET_ACCESS_KEY)),
+    }
+}
+
+fn missing_key_variable(name: &str) -> String {
+    format!(
+        "{name} (set both {ACCESS_KEY_ID} and {SECRET_ACCESS_KEY}, or unset both to use credentials)"
+    )
+}
+
+fn missing_settings(names: &[&str]) -> String {
+    format!("missing settings: {}; run meari setup", names.join(", "))
+}
+
+fn text_var(host: &dyn Host, name: &str) -> CommandResult<Option<String>> {
+    nonempty_var(host, name)
+        .map(|value| env_text(value, name))
+        .transpose()
+}
+
+fn env_text(value: OsString, name: &str) -> CommandResult<String> {
+    value
+        .into_string()
+        .map_err(|_| format!("{name} must be valid UTF-8"))
+}
+
+pub(crate) fn nonempty_var(host: &dyn Host, name: &str) -> Option<OsString> {
+    host.var_os(name).filter(|value| !value.is_empty())
+}

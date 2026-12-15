@@ -1,11 +1,11 @@
 //! Meari command line: vault registration, sync, daemon, dashboard, status, inbox, trash,
-//! garbage collection, and manifest inspection.
+//! garbage collection, manifest inspection, and settings.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -15,7 +15,6 @@ use meari_storage::s3::{S3Config, S3ObjectStore};
 use tracing_subscriber::EnvFilter;
 
 mod args;
-mod config;
 mod daemon;
 mod dashboard;
 pub mod discovery;
@@ -26,6 +25,7 @@ pub mod log_file;
 mod paths;
 mod report;
 mod rules;
+mod settings;
 #[cfg(any(windows, unix))]
 mod signal;
 mod state;
@@ -162,30 +162,14 @@ where
         }
     };
 
-    let (level, log_file) = if let Command::Daemon(options) = &cli.command {
-        let file = options
-            .log_file
-            .as_deref()
-            .map(|path| (path, options.log_max_size));
-        ("info", file)
-    } else {
-        ("warn", None)
-    };
-    if let Err(message) = host.start_logging(level, log_file) {
+    if !matches!(&cli.command, Command::Daemon(_))
+        && let Err(message) = host.start_logging("warn", None)
+    {
         return write_message(stderr, format_args!("error: {message}"), EXIT_ERROR);
     }
-    // A daemon started by a service manager may have no visible stderr; its log file then
-    // also says why it stopped.
-    let log_failure = log_file.is_some();
-
-    match execute(cli, host, stdout).await {
+    match execute(cli, host, stdout, stderr).await {
         Ok(code) => code,
-        Err(message) => {
-            if log_failure {
-                tracing::error!("meari daemon failed: {message}");
-            }
-            write_message(stderr, format_args!("error: {message}"), EXIT_ERROR)
-        }
+        Err(message) => write_message(stderr, format_args!("error: {message}"), EXIT_ERROR),
     }
 }
 
@@ -193,7 +177,12 @@ fn write_message(writer: &mut dyn Write, message: fmt::Arguments<'_>, code: u8) 
     writeln!(writer, "{message}").map_or(EXIT_ERROR, |()| code)
 }
 
-async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandResult<u8> {
+async fn execute(
+    cli: Cli,
+    host: &dyn Host,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CommandResult<u8> {
     let state_dir = cli.state_dir;
     match cli.command {
         Command::Vault { command } => match command {
@@ -212,8 +201,11 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
         Command::InspectManifest(input) => {
             inspect::run(host, state_dir, input, stdout).await?;
         }
-        Command::Daemon(input) => daemon::run(host, state_dir, &input).await?,
-        Command::Gc(input) => return gc::run(host, &input, stdout).await,
+        Command::Daemon(input) => {
+            return Box::pin(run_daemon(host, state_dir, &input, stderr)).await;
+        }
+        Command::Gc(input) => return gc::run(host, state_dir, &input, stdout).await,
+        Command::Config => settings::show(host, state_dir, stdout).await?,
         Command::Dashboard { no_open } => dashboard::run(host, state_dir, no_open, stdout).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,
         Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,
@@ -234,6 +226,63 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
         },
     }
     Ok(EXIT_OK)
+}
+
+async fn run_daemon(
+    host: &dyn Host,
+    state_dir: Option<PathBuf>,
+    input: &args::Daemon,
+    stderr: &mut dyn Write,
+) -> CommandResult<u8> {
+    let state_dir = state::resolve_dir(host, state_dir)?;
+    let config = match settings::read_config(state_dir.as_deref()).await {
+        Ok(config) => config.unwrap_or_default(),
+        Err(message) => {
+            if let Some(path) = input.log_file.as_deref() {
+                // Keep an existing log intact when the configured rotation size is unavailable.
+                let max_bytes = input
+                    .log_max_size
+                    .as_ref()
+                    .map_or(u64::MAX, |size| size.parsed);
+                host.start_logging("info", Some((path, max_bytes)))
+                    .map_err(|error| format!("{message}\nerror: {error}"))?;
+                tracing::error!("meari daemon failed: {message}");
+            }
+            return Err(message);
+        }
+    };
+    let options = settings::DaemonSettings::resolve(state_dir.as_deref(), &config, Some(input));
+    let log_file = options.log_file.value.as_deref();
+    if input.log_max_size.is_some() && log_file.is_none() {
+        return Ok(write_message(
+            stderr,
+            format_args!(
+                "error: --log-max-size requires --log-file or daemon.log_file in config.toml"
+            ),
+            EXIT_USAGE,
+        ));
+    }
+    host.start_logging(
+        "info",
+        log_file.map(|path| (path, options.log_max_size.value.parsed)),
+    )?;
+
+    let result = async {
+        let (store, device_name) =
+            settings::RemoteSettings::resolve(host, state_dir.as_deref(), config)
+                .await?
+                .sync_settings()?;
+        let state_dir = state::require_resolved_dir(state_dir)?;
+        daemon::run(host, state_dir, store, device_name, &options).await
+    }
+    .await;
+    // A service manager may only expose the daemon's log file.
+    if log_file.is_some()
+        && let Err(message) = &result
+    {
+        tracing::error!("meari daemon failed: {message}");
+    }
+    result.map(|()| EXIT_OK)
 }
 
 fn output_error(error: &io::Error) -> String {

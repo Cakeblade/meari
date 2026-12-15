@@ -10,9 +10,9 @@ use meari_storage::s3::S3Config;
 use tokio_util::sync::CancellationToken;
 
 use crate::rules::trash as rules;
-use crate::{
-    CommandResult, EXIT_ERROR, EXIT_OK, Host, config, output_error, state, sync, timestamp,
-};
+use crate::rules::vault::validate_cli_id;
+use crate::settings::RemoteSettings;
+use crate::{CommandResult, EXIT_ERROR, EXIT_OK, Host, output_error, state, sync, timestamp};
 
 pub(super) async fn list(
     host: &dyn Host,
@@ -22,9 +22,10 @@ pub(super) async fn list(
     limit: usize,
     stdout: &mut dyn Write,
 ) -> CommandResult<()> {
-    config::validate_vault_id(vault_id)?;
     let state_dir = state::required_dir(host, state_dir)?;
-    let settings = config::inspect_settings(host)?;
+    let settings = RemoteSettings::load(host, Some(&state_dir)).await?;
+    validate_cli_id(vault_id)?;
+    let settings = settings.remote_settings()?;
     let (engine, remote) = open_engine(host, state_dir, vault_id, settings).await?;
     let listing = engine
         .list_trash(vault_id, &remote)
@@ -79,9 +80,10 @@ pub(super) async fn restore(
     deleted_at: Option<i64>,
     stdout: &mut dyn Write,
 ) -> CommandResult<u8> {
-    config::validate_vault_id(vault_id)?;
     let state_dir = state::required_dir(host, state_dir)?;
-    let (settings, device_name) = config::sync_settings(host)?;
+    let settings = RemoteSettings::load(host, Some(&state_dir)).await?;
+    validate_cli_id(vault_id)?;
+    let (settings, device_name) = settings.sync_settings()?;
     let (engine, remote) = open_engine(host, state_dir, vault_id, settings).await?;
     let listing = engine
         .list_trash(vault_id, &remote)

@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use meari_core::builtin::DefaultGcPlanner;
@@ -11,14 +12,25 @@ use meari_storage::codec::EnvelopeManifestCodec;
 use tokio_util::sync::CancellationToken;
 
 use crate::args::Gc;
-use crate::{CommandResult, EXIT_ERROR, EXIT_OK, Host, ShutdownSignal, config, output_error};
+use crate::settings::{GcSettings, RemoteSettings, read_config};
+use crate::{CommandResult, EXIT_ERROR, EXIT_OK, Host, ShutdownSignal, output_error, state};
 
-pub(super) async fn run(host: &dyn Host, input: &Gc, stdout: &mut dyn Write) -> CommandResult<u8> {
-    let (settings, device_name) = config::sync_settings(host)?;
+pub(super) async fn run(
+    host: &dyn Host,
+    state_dir: Option<PathBuf>,
+    input: &Gc,
+    stdout: &mut dyn Write,
+) -> CommandResult<u8> {
+    let state_dir = state::resolve_dir(host, state_dir)?;
+    let config = read_config(state_dir.as_deref()).await?.unwrap_or_default();
+    let timing = GcSettings::resolve(&config, Some(&input.gc_timing));
+    let (settings, device_name) = RemoteSettings::resolve(host, state_dir.as_deref(), config)
+        .await?
+        .sync_settings()?;
     let mut options = GcOptions::new(&device_name);
-    options.retention_ms = i64::try_from(input.gc_timing.trash_retention.as_millis())
+    options.retention_ms = i64::try_from(timing.retention.value.parsed.as_millis())
         .map_err(|_| "trash retention must fit in i64 milliseconds".to_owned())?;
-    options.grace_ms = i64::try_from(input.gc_timing.gc_grace.as_millis())
+    options.grace_ms = i64::try_from(timing.grace.value.parsed.as_millis())
         .map_err(|_| "GC grace must fit in i64 milliseconds".to_owned())?;
     let mode = if input.dry_run {
         GcMode::DryRun

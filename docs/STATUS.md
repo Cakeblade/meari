@@ -141,6 +141,8 @@
        * b-01a 완료: 공용 함수 `remote_vaults`, `GET /api/v1/remote-vaults`, `meari vault remote`. 계약 시험 8개. 워크스페이스 시험 746개(Windows). 결과는 plans/M6.md "M6-b-01a 진행 결과".
        * b-01b 완료: `DELETE /api/v1/vaults/{id}`, `meari vault remove`(데몬 켜짐은 API, 꺼짐은 직접). 계약 시험 18개. 워크스페이스 시험 763개(Windows). 결과는 plans/M6.md "M6-b-01b 진행 결과".
        * b-02 완료: 대시보드 `/remote-vaults`, 연결 조각, `/vaults` 줄의 해제 버튼. 계약 §9② id 이름 변경(사용자 승인). 시험 Windows 774개, WSL 768개(디버그 정보 끔). 결과는 plans/M6.md "M6-b-02 진행 결과". **M6-b 완료.**
+     * [진행] M6-c 설정: 설계 v2 승인(2026-12-15, Z1: `setup`은 `toml`의 값 바이트 위치로 `config.toml`을 고침). c-01 읽기·합치기·`meari config`(`high`), c-02 `meari setup`(`high`).
+       * c-01 완료: `settings` 모듈, 일곱 명령 연결, clap 기본값 제거, 로그 순서, `meari config`. 시험 788개(Windows). 개발 빌드 디버그 정보를 `line-tables-only`로 줄임(사용자 결정, 캐시 33 → 7 GB). 결과는 plans/M6.md "M6-c-01 진행 결과".
 
 ---
 

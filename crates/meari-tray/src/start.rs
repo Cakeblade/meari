@@ -50,7 +50,7 @@ fn watch_child(child: &mut Child, state_dir: &Path, watch: Duration) -> StartOut
                     .code()
                     .map_or_else(|| status.to_string(), |code| format!("code {code}"));
                 return StartOutcome::Failed(format!(
-                    "daemon exited with {reason}; see {}",
+                    "daemon exited with {reason}; see {}. Check the settings with meari config",
                     state_dir.join("daemon.log").display()
                 ));
             }

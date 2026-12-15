@@ -29,6 +29,12 @@ pub(crate) enum RegisterError {
     Index(IndexError),
 }
 
+pub(crate) fn validate_cli_id(vault_id: &str) -> crate::CommandResult<()> {
+    validate_id(vault_id).map_err(|_| {
+        format!("invalid vault id {vault_id:?}: use 1 to 64 characters from a-z, 0-9, _ and -")
+    })
+}
+
 pub(crate) fn validate_id(vault_id: &str) -> Result<(), InvalidVaultId> {
     is_valid_vault_id(vault_id)
         .then_some(())

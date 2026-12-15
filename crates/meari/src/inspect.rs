@@ -12,7 +12,9 @@ use meari_storage::codec::EnvelopeManifestCodec;
 use tokio::io::AsyncReadExt as _;
 
 use crate::args::Inspect;
-use crate::{CommandResult, Host, config, output_error, state, timestamp};
+use crate::rules::vault::validate_cli_id;
+use crate::settings::RemoteSettings;
+use crate::{CommandResult, Host, output_error, state, timestamp};
 
 pub(super) async fn run(
     host: &dyn Host,
@@ -62,9 +64,11 @@ async fn inspect_vault(
     state_dir: Option<PathBuf>,
     vault_id: &str,
 ) -> CommandResult<(Summary, String, ETag)> {
-    config::validate_vault_id(vault_id)?;
-    let settings = config::inspect_settings(host)?;
-    if let Some(state_dir) = state::resolve_dir(host, state_dir)? {
+    let state_dir = state::resolve_dir(host, state_dir)?;
+    let settings = RemoteSettings::load(host, state_dir.as_deref()).await?;
+    validate_cli_id(vault_id)?;
+    let settings = settings.remote_settings()?;
+    if let Some(state_dir) = state_dir {
         let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
         let vault_id = vault_id.to_owned();
         tokio::task::spawn_blocking(move || check_registration(&state_dir, &vault_id, &remote))

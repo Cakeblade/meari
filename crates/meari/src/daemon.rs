@@ -18,22 +18,23 @@ use meari_engine::daemon::watch::NotifySource;
 use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_daemon};
 use meari_engine::sync::TransferLimits;
 use meari_index::sqlite::SqliteStateIndex;
+use meari_storage::s3::S3Config;
 use tokio::net::TcpListener;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::args::Daemon;
+use crate::settings::DaemonSettings;
 use crate::web::{self, ApiToken, WebContext};
-use crate::{CommandResult, Host, ShutdownSignal, config, state, sync, timestamp};
+use crate::{CommandResult, Host, ShutdownSignal, sync, timestamp};
 
 pub(super) async fn run(
     host: &dyn Host,
-    state_dir: Option<PathBuf>,
-    input: &Daemon,
+    state_dir: PathBuf,
+    settings: S3Config,
+    device_name: String,
+    input: &DaemonSettings,
 ) -> CommandResult<()> {
-    let (settings, device_name) = config::sync_settings(host)?;
-    let state_dir = state::required_dir(host, state_dir)?;
     let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
     // The store is checked first so a bad endpoint leaves no state database behind.
     let store = host
@@ -54,7 +55,7 @@ pub(super) async fn run(
         removals: VaultRemovals::new(),
         config: runtime_config(input),
     });
-    serve(context, input.http_port, host.shutdown_signal()).await
+    serve(context, input.http_port.value, host.shutdown_signal()).await
 }
 
 async fn open_index(state_dir: PathBuf) -> CommandResult<SqliteStateIndex> {
@@ -76,31 +77,27 @@ fn open_state_database(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
         .map_err(|error| format!("state database error: {error}"))
 }
 
-fn runtime_config(input: &Daemon) -> RuntimeConfig {
+fn runtime_config(input: &DaemonSettings) -> RuntimeConfig {
     let mut config = RuntimeConfig {
         trash_limits: TrashLimits {
-            max_entries: input.trash_limit_entries,
-            max_bytes: input.trash_limit_size,
+            max_entries: input.trash_limit_entries.value,
+            max_bytes: input.trash_limit_size.value.parsed,
         },
         gc: Some(GcSchedule {
-            retention: input.gc_timing.trash_retention,
-            grace: input.gc_timing.gc_grace,
-            interval: input.gc_interval,
+            retention: input.gc.retention.value.parsed,
+            grace: input.gc.grace.value.parsed,
+            interval: input.gc_interval.value.parsed,
             ..GcSchedule::default()
         }),
         ..RuntimeConfig::default()
     };
-    if let Some(seconds) = input.poll_interval {
-        let interval = Duration::from_secs(seconds);
-        config.schedule.poll_interval = interval;
-        // Failed polls must never come more often than successful ones.
-        config.schedule.poll_backoff_max = config.schedule.poll_backoff_max.max(interval);
-    }
-    if let Some(seconds) = input.debounce {
-        let quiet = Duration::from_secs(seconds);
-        config.schedule.debounce_quiet = quiet;
-        config.schedule.debounce_max = config.schedule.debounce_max.max(quiet);
-    }
+    let interval = Duration::from_secs(input.poll_interval.value);
+    config.schedule.poll_interval = interval;
+    // Failed polls must never come more often than successful ones.
+    config.schedule.poll_backoff_max = config.schedule.poll_backoff_max.max(interval);
+    let quiet = Duration::from_secs(input.debounce.value);
+    config.schedule.debounce_quiet = quiet;
+    config.schedule.debounce_max = config.schedule.debounce_max.max(quiet);
     config
 }
 
@@ -228,25 +225,25 @@ async fn remove_discovery(state_dir: PathBuf, lock: LockGuard) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::GcTiming;
+    use crate::args::{Daemon, GcTiming};
+    use crate::settings::ConfigFile;
 
-    fn options(poll_interval: Option<u64>, debounce: Option<u64>) -> Daemon {
-        let gc = GcSchedule::default();
-        let trash = TrashLimits::default();
-        Daemon {
+    fn options(poll_interval: Option<u64>, debounce: Option<u64>) -> DaemonSettings {
+        let args = Daemon {
             poll_interval,
             debounce,
             log_file: None,
-            log_max_size: 10 << 20,
-            http_port: meari_core::api::DEFAULT_HTTP_PORT,
+            log_max_size: None,
+            http_port: None,
             gc_timing: GcTiming {
-                trash_retention: gc.retention,
-                gc_grace: gc.grace,
+                trash_retention: None,
+                gc_grace: None,
             },
-            gc_interval: gc.interval,
-            trash_limit_entries: trash.max_entries,
-            trash_limit_size: trash.max_bytes,
-        }
+            gc_interval: None,
+            trash_limit_entries: None,
+            trash_limit_size: None,
+        };
+        DaemonSettings::resolve(None, &ConfigFile::default(), Some(&args))
     }
 
     #[test]
