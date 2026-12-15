@@ -3,6 +3,7 @@
 use meari_core::api::{InboxAction, InboxIssueDto, ResolveIssueResponse};
 use meari_core::index::{InboxIssue, IndexError, IssueInbox, IssueKind, IssueResolution};
 
+pub(crate) mod remote;
 pub(crate) mod trash;
 pub(crate) mod vault;
 

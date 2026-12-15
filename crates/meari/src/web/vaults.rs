@@ -1,4 +1,4 @@
-//! JSON endpoints for daemon status and local vault registration.
+//! JSON endpoints for daemon status and vaults.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,12 +9,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use meari_core::api::{
     ActiveTransfers, ApiErrorCode, ConnectVaultRequest, DaemonState, DaemonStatusResponse,
-    VaultListResponse, VaultStatusDto,
+    RemoteVaultListResponse, VaultListResponse, VaultStatusDto,
 };
 use meari_core::index::{InboxIssue, IssueKind, VaultRecord, VaultState};
+use meari_core::storage::StorageError;
 use meari_engine::lock::vault_locked;
 
 use crate::paths::StatePathError;
+use crate::rules::remote::remote_vaults;
 use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
 
 use super::errors::ApiFailure;
@@ -97,14 +99,54 @@ fn read_vaults(
     context: &WebContext,
     issues: &[InboxIssue],
 ) -> Result<Vec<VaultStatusDto>, ApiFailure> {
-    let vaults = context.index.list_vaults().map_err(|_| {
-        ApiFailure::new(ApiErrorCode::Internal, "The vault list could not be read.")
-    })?;
+    let vaults = read_registrations(context)?;
     let holds = hold_issue_ids(issues);
     vaults
         .into_iter()
         .map(|vault| vault_status_dto(&context.daemon.state_dir, vault, &holds))
         .collect()
+}
+
+fn read_registrations(context: &WebContext) -> Result<Vec<VaultRecord>, ApiFailure> {
+    context
+        .index
+        .list_vaults()
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault list could not be read."))
+}
+
+pub(super) async fn list_remote(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<RemoteVaultListResponse>, ApiFailure> {
+    let daemon = &state.context.daemon;
+    let objects = daemon
+        .engine
+        .store
+        .list("vaults/")
+        .await
+        .map_err(|error| remote_list_error(&error))?;
+    let registrations = Arc::clone(&state);
+    let local = tokio::task::spawn_blocking(move || read_registrations(&registrations.context))
+        .await
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault listing task failed."))??;
+    let vaults = remote_vaults(&objects, &local, &daemon.remote);
+    Ok(Json(RemoteVaultListResponse { vaults }))
+}
+
+fn remote_list_error(error: &StorageError) -> ApiFailure {
+    let (code, message) = match error {
+        StorageError::Unauthorized(_) => (
+            ApiErrorCode::Internal,
+            "The remote storage rejected authentication.",
+        ),
+        StorageError::NotFound
+        | StorageError::PreconditionFailed
+        | StorageError::TransientNetwork(_)
+        | StorageError::Other(_) => (
+            ApiErrorCode::Unavailable,
+            "The remote vault list could not be read. Try again.",
+        ),
+    };
+    ApiFailure::new(code, message)
 }
 
 fn hold_issue_ids(issues: &[InboxIssue]) -> HashMap<&str, i64> {

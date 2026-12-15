@@ -2,12 +2,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use meari_core::api::RemoteVaultDto;
 use meari_core::index::{RemoteIdentity, StateIndex as _, VaultRecord};
+use meari_core::storage::StorageError;
 use meari_index::sqlite::SqliteStateIndex;
 
 use crate::args::AddVault;
+use crate::rules::remote::remote_vaults;
 use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
-use crate::{CommandResult, Host, config, output_error, paths, state};
+use crate::{CommandResult, Host, config, output_error, paths, state, timestamp};
 
 pub(super) async fn add(
     host: &dyn Host,
@@ -93,13 +96,17 @@ pub(super) async fn list(
     stdout: &mut dyn Write,
 ) -> CommandResult<()> {
     let state_dir = state::required_dir(host, state_dir)?;
-    let vaults = tokio::task::spawn_blocking(move || match state::open_existing(&state_dir)? {
+    let vaults = load_registrations(state_dir).await?;
+    write_list(stdout, &vaults).map_err(|error| output_error(&error))
+}
+
+async fn load_registrations(state_dir: PathBuf) -> CommandResult<Vec<VaultRecord>> {
+    tokio::task::spawn_blocking(move || match state::open_existing(&state_dir)? {
         Some(index) => index.list_vaults().map_err(|error| error.to_string()),
         None => Ok(Vec::new()),
     })
     .await
-    .map_err(|error| format!("could not list vaults: {error}"))??;
-    write_list(stdout, &vaults).map_err(|error| output_error(&error))
+    .map_err(|error| format!("could not list vaults: {error}"))?
 }
 
 fn write_list(stdout: &mut dyn Write, vaults: &[VaultRecord]) -> std::io::Result<()> {
@@ -115,6 +122,62 @@ fn write_list(stdout: &mut dyn Write, vaults: &[VaultRecord]) -> std::io::Result
             vault.remote.endpoint(),
             vault.remote.bucket(),
             vault.last_etag.as_deref().unwrap_or("-")
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn remote(
+    host: &dyn Host,
+    state_dir: Option<PathBuf>,
+    stdout: &mut dyn Write,
+) -> CommandResult<()> {
+    let settings = config::inspect_settings(host)?;
+    let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
+    let state_dir = state::resolve_dir(host, state_dir)?;
+    let store = host
+        .open_store(settings)
+        .map_err(|_| "could not open remote store".to_owned())?;
+    let objects = store.list("vaults/").await.map_err(|error| {
+        match error {
+            StorageError::Unauthorized(_) => "the remote storage rejected authentication",
+            StorageError::NotFound
+            | StorageError::PreconditionFailed
+            | StorageError::TransientNetwork(_)
+            | StorageError::Other(_) => "could not list remote vaults",
+        }
+        .to_owned()
+    })?;
+    let local = match state_dir {
+        Some(state_dir) => load_registrations(state_dir).await?,
+        None => Vec::new(),
+    };
+    let vaults = remote_vaults(&objects, &local, &remote);
+    write_remote_list(stdout, &remote, &vaults).map_err(|error| output_error(&error))
+}
+
+fn write_remote_list(
+    stdout: &mut dyn Write,
+    remote: &RemoteIdentity,
+    vaults: &[RemoteVaultDto],
+) -> std::io::Result<()> {
+    writeln!(
+        stdout,
+        "bucket {} at {}",
+        remote.bucket(),
+        remote.endpoint()
+    )?;
+    if vaults.is_empty() {
+        return writeln!(stdout, "no vaults in the bucket");
+    }
+    for vault in vaults {
+        writeln!(
+            stdout,
+            "{}\t{}\t{}\t{}",
+            vault.vault_id,
+            timestamp::format_utc_minute(vault.last_modified_ms),
+            vault.manifest_size,
+            vault.local_path.as_deref().unwrap_or("-")
         )?;
     }
     Ok(())

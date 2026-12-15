@@ -426,17 +426,11 @@ async fn other_methods_on_inbox_paths_are_405() -> TestResult {
 // ---------------------------------------------------------------------------------------------
 // Deferred paths and shutdown (frontend §5③, §2①)
 
+// M6-b-01a: the remote vault listing is no longer deferred; disconnecting is until M6-b-01b.
 #[tokio::test]
 async fn deferred_paths_are_501() -> TestResult {
     let web = Web::start()?;
     web.vault("papers")?;
-    let listing = web.get("/api/v1/remote-vaults").await?;
-    expect_error(
-        listing,
-        StatusCode::NOT_IMPLEMENTED,
-        ApiErrorCode::NotImplemented,
-    )
-    .await?;
     for vault in ["papers", "unknown"] {
         let response = web
             .send(request(
@@ -480,12 +474,8 @@ async fn after_shutdown_inbox_writes_are_503_and_reads_still_work() -> TestResul
     let issue = web.index.get_issue(issue)?.ok_or("issue gone")?;
     assert_eq!(issue.resolution, None, "nothing was acknowledged");
     assert_eq!(inbox(&web, "").await?.len(), 1);
+    // M6: the remote vault listing is a read and still works.
     let listing = web.get("/api/v1/remote-vaults").await?;
-    expect_error(
-        listing,
-        StatusCode::NOT_IMPLEMENTED,
-        ApiErrorCode::NotImplemented,
-    )
-    .await?;
+    assert_eq!(listing.status(), StatusCode::OK);
     Ok(())
 }

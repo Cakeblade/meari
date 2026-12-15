@@ -24,13 +24,6 @@ pub(super) async fn shutdown(State(state): State<Arc<WebState>>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
-pub(super) async fn remote_vaults() -> ApiFailure {
-    ApiFailure::new(
-        ApiErrorCode::NotImplemented,
-        "Listing remote vaults is not implemented.",
-    )
-}
-
 pub(super) async fn disconnect_vault() -> ApiFailure {
     ApiFailure::new(
         ApiErrorCode::NotImplemented,

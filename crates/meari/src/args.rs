@@ -254,6 +254,8 @@ pub(super) enum VaultCommand {
     Add(AddVault),
     /// List the registered vaults.
     List,
+    /// List the vaults in the bucket.
+    Remote,
 }
 
 #[derive(Args)]

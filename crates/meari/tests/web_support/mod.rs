@@ -1046,6 +1046,8 @@ pub enum Point {
     ManifestGet,
     /// Manifest `PUT`: a commit.
     ManifestPut,
+    /// Any `list`: the remote vault listing (M6) or a GC run.
+    List,
 }
 
 /// How a failed point fails.
@@ -1099,6 +1101,7 @@ pub struct GateStore {
     blob_put: Gate,
     manifest_get: Gate,
     manifest_put: Gate,
+    list: Gate,
 }
 
 impl GateStore {
@@ -1110,6 +1113,7 @@ impl GateStore {
             blob_put: Gate::new(),
             manifest_get: Gate::new(),
             manifest_put: Gate::new(),
+            list: Gate::new(),
         }
     }
 
@@ -1158,6 +1162,7 @@ impl GateStore {
             Point::BlobPut => &self.blob_put,
             Point::ManifestGet => &self.manifest_get,
             Point::ManifestPut => &self.manifest_put,
+            Point::List => &self.list,
         }
     }
 
@@ -1242,6 +1247,7 @@ impl ObjectStore for GateStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        self.pass(Some(Point::List)).await?;
         self.inner.list(prefix).await
     }
 }

@@ -62,7 +62,7 @@ pub trait Host {
     /// Looks up an environment variable (`std::env::var_os` in the real binary).
     fn var_os(&self, name: &str) -> Option<OsString>;
 
-    /// Builds the remote store for `sync`, `daemon`, `gc`, `trash`, and `inspect-manifest --vault`.
+    /// Builds the object store used by commands that access the remote directly.
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
 
     /// Resolves when `meari daemon` or `meari gc` should stop: Ctrl+C or Ctrl+Break on Windows
@@ -198,6 +198,7 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
         Command::Vault { command } => match command {
             VaultCommand::Add(input) => vault::add(host, state_dir, input, stdout).await?,
             VaultCommand::List => vault::list(host, state_dir, stdout).await?,
+            VaultCommand::Remote => vault::remote(host, state_dir, stdout).await?,
         },
         Command::Sync { vault_id, accept } => {
             let report = sync::once(host, state_dir, &vault_id, accept).await?;

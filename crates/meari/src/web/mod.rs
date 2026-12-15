@@ -105,7 +105,7 @@ pub fn router(context: WebContext) -> Router {
         .route("/api/v1/inbox/{issue_id}/resolve", post(inbox::resolve))
         .route(
             "/api/v1/remote-vaults",
-            get(api::remote_vaults).head(errors::method_not_allowed),
+            get(vaults::list_remote).head(errors::method_not_allowed),
         )
         .route("/api/v1/vaults/{vault_id}", delete(api::disconnect_vault))
         .route(LOGIN_PATH, get(pages::login))
