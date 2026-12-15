@@ -104,6 +104,11 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
+# Full debug info filled the small C: drive more than once (M5-d, M6-b, M6-c). File and line
+# tables keep panic and backtrace locations; only variable inspection in a debugger is lost.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.blake3]
 opt-level = 3
 
