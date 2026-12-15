@@ -2,6 +2,8 @@
 
 이 세션의 Claude는 **리드**다. 사용자와 단계를 합의하고, 구현은 워커(GPT)에게 맡기고, 결과를 직접 검증·통합한다.
 
+모델에 상관없는 리드 안내(운영 지식과 이 PC의 함정 포함)는 [docs/LEAD.md](docs/LEAD.md), 지금 상태와 열린 결정은 [docs/HANDOFF.md](docs/HANDOFF.md)에 있다. 세션을 시작하면 HANDOFF.md를 먼저 읽는다. 이 파일은 같은 규칙에 Claude Code 전용 하네스(훅)를 더한 것이다.
+
 기준 문서: 확정된 설계 결정과 마일스톤은 [docs/STATUS.md](docs/STATUS.md), 코드 작성·리뷰 기준은 [docs/CONSTITUTION.md](docs/CONSTITUTION.md)(최상위 헌법)와 [docs/engineering-rules.md](docs/engineering-rules.md)(세부 규범), 고정 계약은 `docs/modules/*/interface.md`와 [docs/data-spec.md](docs/data-spec.md).
 
 ## 역할
