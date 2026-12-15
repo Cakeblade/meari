@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use meari_core::api::{
     ActiveTransfers, ApiErrorCode, ConnectVaultRequest, DaemonState, DaemonStatusResponse,
-    RemoteVaultListResponse, VaultListResponse, VaultStatusDto,
+    RemoteVaultDto, RemoteVaultListResponse, VaultListResponse, VaultStatusDto,
 };
 use meari_core::index::{InboxIssue, IssueKind, VaultRecord, VaultState};
 use meari_core::storage::StorageError;
@@ -118,6 +118,13 @@ fn read_registrations(context: &WebContext) -> Result<Vec<VaultRecord>, ApiFailu
 pub(super) async fn list_remote(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<RemoteVaultListResponse>, ApiFailure> {
+    let vaults = load_remote_vaults(state).await?;
+    Ok(Json(RemoteVaultListResponse { vaults }))
+}
+
+pub(super) async fn load_remote_vaults(
+    state: Arc<WebState>,
+) -> Result<Vec<RemoteVaultDto>, ApiFailure> {
     let daemon = &state.context.daemon;
     let objects = daemon
         .engine
@@ -129,8 +136,7 @@ pub(super) async fn list_remote(
     let local = tokio::task::spawn_blocking(move || read_registrations(&registrations.context))
         .await
         .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault listing task failed."))??;
-    let vaults = remote_vaults(&objects, &local, &daemon.remote);
-    Ok(Json(RemoteVaultListResponse { vaults }))
+    Ok(remote_vaults(&objects, &local, &daemon.remote))
 }
 
 fn remote_list_error(error: &StorageError) -> ApiFailure {
@@ -301,15 +307,19 @@ pub(super) async fn disconnect(
     State(state): State<Arc<WebState>>,
     ApiPath(vault_id): ApiPath<String>,
 ) -> Result<StatusCode, ApiFailure> {
-    validate_id(&vault_id)?;
+    disconnect_vault(&state, &vault_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn disconnect_vault(state: &WebState, vault_id: &str) -> Result<(), ApiFailure> {
+    validate_id(vault_id)?;
     state
         .context
         .daemon
         .removals
-        .remove(&vault_id)
+        .remove(vault_id)
         .await
-        .map_err(|error| removal_error(&error))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(|error| removal_error(&error))
 }
 
 fn validate_id(vault_id: &str) -> Result<(), ApiFailure> {

@@ -465,7 +465,7 @@
 
 ### ③ 화면 표식과 조각 (M4-d)
 계약 테스트가 보는 표식이다. 결정 근거는 [plans/M4.md](../../plans/M4.md) "M4-d 설계"와 그 어드바이저 검토다.
-* **바탕 틀 (세션이 있는 페이지):** `<!doctype html>`, `<title>`의 `Meari`, `<meta name="htmx-config">`, `<script src="/assets/htmx.min.js"></script>`(유일한 스크립트), `<link rel="stylesheet" href="/assets/meari.css">`, 길잡이 링크(`/`, `/inbox`, `/vaults`), 로그아웃 폼(`hx-post="/logout"`), 오류 자리 `id="messages"` 정확히 하나.
+* **바탕 틀 (세션이 있는 페이지):** `<!doctype html>`, `<title>`의 `Meari`, `<meta name="htmx-config">`, `<script src="/assets/htmx.min.js"></script>`(유일한 스크립트), `<link rel="stylesheet" href="/assets/meari.css">`, 길잡이 링크(`/`, `/inbox`, `/vaults`, `/remote-vaults`(M6)), 로그아웃 폼(`hx-post="/logout"`), 오류 자리 `id="messages"` 정확히 하나.
   * HTMX 설정은 템플릿에 고정한 리터럴이다(서버 값이 들어가지 않으므로 "JSON을 속성에 넣지 않는다"의 예외). 설정은 얕게 합쳐지므로 `responseHandling` 배열 전체를 적는다:
     `{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"historyRestoreAsHxRequest":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true,"target":"#messages","swapOverride":"innerHTML"},{"code":"...","swap":false}]}`
   * 금지: `<style>`, `style=`, `<base>`, `javascript:`, `on…` 속성, `hx-on…`·`hx-vals`·`hx-headers`·`hx-vars`·`hx-request`(`data-` 접두 포함). `meari.css`에 `url(`·`@import`를 쓰지 않는다.
@@ -473,7 +473,10 @@
 * **페이지와 조각:** GET의 성공은 늘 페이지다. 화면 경로의 오류는 HTMX 요청(`HX-Request: true`)이 아니면 같은 상태 코드의 오류 페이지, HTMX 요청이면 오류 조각이다. 쓰기(POST)의 성공과 오류는 늘 조각이다. 조각에는 `<!doctype`, `<html`, `<title>`이 없다. 화면 경로의 해석 실패(경로·쿼리·폼, 폼이 아닌 `Content-Type`, 4 MiB 초과)는 400 HTML이다.
 * **쓰기 결과의 자리:**
   * 결재: 이슈 행 `<tr id="issue-<번호>">`의 폼이 `hx-target="#issue-<번호>" hx-swap="outerHTML"`이다. 성공 조각은 바뀐 행이다. `/`와 `/inbox`는 같은 행 템플릿을 쓴다.
-  * 연결: `/vaults`의 `<tbody id="vault-rows">`에 `hx-swap="beforeend"`로 새 행 `<tr id="vault-<id>">`를 붙인다(201).
+  * 연결: `/vaults`의 `<tbody id="vaults">`에 `hx-swap="beforeend"`로 새 행 `<tr id="vault-<id>">`를 붙인다(201).
+  * 해제 (M6): `/vaults`의 행마다 `hx-post="/vaults/<id>/disconnect" hx-target="#vault-<id>" hx-swap="outerHTML"` 폼이 있다(`hx-confirm`, `hx-disabled-elt="find button"`). 성공은 `200`과 빈 본문이라 행이 지워진다.
+  * 원격 볼트 (M6): `/remote-vaults`의 `<tbody id="remotes">`에 행 `<tr id="remote-<id>">`가 있고, 넷째 칸이 `<td id="device-<id>">`다. 이 기기에 없는 볼트의 칸에는 `hx-post="/remote-vaults/connect" hx-target="#device-<id>" hx-swap="outerHTML"` 폼이 있다. 성공 조각은 연결된 칸이다(200).
+  * **id 규칙 (M6-b-02):** 컨테이너 id는 `<접두>-<볼트 id>` 꼴의 어떤 행·칸 id와도 같아질 수 없게 짓는다. 볼트 id(`a-z 0-9 _ -`)가 `rows`나 `device-notes`여도 겹치지 않아야 하기 때문이다. 그래서 M4의 `vault-rows`를 `vaults`로 바꿨다.
   * 복원: 휴지통 페이지의 `#restore-results`에 항목별 결과 표를 넣는다.
 * **`Index of`:** 제목은 `Index of vault://<id>/<dir>/`(루트는 `Index of vault://<id>/`)다. 브레드크럼 `<nav class="breadcrumb">`는 루트(`?dir=`)부터 현재 폴더까지 구성 요소마다 링크다. 루트가 아니면 목록 표 맨 위에 `..` 행이 있다. 크기는 1,024 단위 소수 한 자리(`B`, `KB`, `MB`, `GB`, `TB`), 시각은 UTC `YYYY-MM-DD HH:MM`이고 범위 밖이면 `-`다.
 * **인코딩:** URL 쿼리 값은 RFC 3986 비예약 문자(`A-Z a-z 0-9 - . _ ~`) 말고 모든 바이트를 대문자 `%XX`로 쓴다(askama `urlencode_strict`). 그래서 이미 인코딩된 것처럼 보이는 이름(`%41`)도 두 번 풀리지 않는다.

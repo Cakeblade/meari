@@ -938,7 +938,8 @@ pub fn check_markup(what: &str, html: &str) -> TestResult {
 
 /// The frame every session page carries (docs/plans/M4.md "M4-d 설계"): a whole document with
 /// `Meari` in its title, the HTMX config, the HTMX script and the stylesheet from `/assets` (and
-/// no other script), exactly one `#messages` slot, the navigation links, the logout button, and
+/// no other script), exactly one `#messages` slot, the navigation links (`/`, `/inbox`, `/vaults`,
+/// `/remote-vaults`), the logout button, and
 /// none of the markup `check_markup` refuses.
 pub fn check_frame(what: &str, page: &Page) -> TestResult {
     let html = &page.html;
@@ -987,7 +988,8 @@ pub fn check_frame(what: &str, page: &Page) -> TestResult {
         format!("{what}: no logout button")
     })?;
     let links = attribute_values(html, "href");
-    for target in ["/", "/inbox", "/vaults"] {
+    // M6-b-02 added `/remote-vaults` to the navigation.
+    for target in ["/", "/inbox", "/vaults", "/remote-vaults"] {
         ensure(links.iter().any(|link| link == target), || {
             format!("{what}: no link to {target}")
         })?;

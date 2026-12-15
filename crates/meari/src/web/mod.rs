@@ -114,6 +114,15 @@ pub fn router(context: WebContext) -> Router {
         .route("/inbox", get(pages::inbox))
         .route("/inbox/{issue_id}/resolve", post(pages::resolve_issue))
         .route("/vaults", get(pages::vaults).post(pages::connect_vault))
+        .route(
+            "/vaults/{vault_id}/disconnect",
+            post(pages::disconnect_vault),
+        )
+        .route(
+            "/remote-vaults",
+            get(pages::remote_vaults).head(errors::method_not_allowed),
+        )
+        .route("/remote-vaults/connect", post(pages::connect_remote_vault))
         .route("/vaults/{vault_id}/browse", get(browse_pages::browse))
         .route("/vaults/{vault_id}/search", get(browse_pages::search))
         .route("/vaults/{vault_id}/trash", get(browse_pages::trash))

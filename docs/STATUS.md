@@ -137,9 +137,10 @@
        * a-01 완료: `StateIndex::remove_vault`, 열린 이슈가 있으면 번호를 쓰지 않는 삽입, 줄지 않는 `latest_issue_id`. 계약 시험 11개. 워크스페이스 시험 716개(Windows). 결과는 plans/M6.md "M6-a-01 진행 결과".
        * a-02a 완료: `ErrorClass::VaultRemoved`와 루프 안전망(`VaultExit`), 이름으로 임시 파일 정리, `disconnect_vault`, GC 결재 마무리의 `IssueNotFound`. 계약 시험 10개(+ Unix 1개). 워크스페이스 시험 726개(Windows). 결과는 plans/M6.md "M6-a-02a 진행 결과".
        * a-02b 완료: `VaultRemovals`(감독자가 붙이고 떼는 요청 통로), 볼트마다 상태 하나의 감독자 상태 기계, `RuntimeConfig.removal_wait`. 계약 시험 12개(5번 반복 통과). 워크스페이스 시험 738개(Windows)·732개(Linux, clippy 포함). 결과는 plans/M6.md "M6-a-02b 진행 결과". **M6-a 완료.**
-     * [진행] M6-b 원격 목록과 해제의 표면: 설계 v2 승인(2026-12-15, 계약 변경: CLI 해제 HTTP 시한 60초, `POST /remote-vaults/connect`). b-01a 원격 목록, b-01b 해제, b-02 화면.
+     * [완료] M6-b 원격 목록과 해제의 표면: 설계 v2 승인(2026-12-15, 계약 변경: CLI 해제 HTTP 시한 60초, `POST /remote-vaults/connect`). b-01a 원격 목록, b-01b 해제, b-02 화면.
        * b-01a 완료: 공용 함수 `remote_vaults`, `GET /api/v1/remote-vaults`, `meari vault remote`. 계약 시험 8개. 워크스페이스 시험 746개(Windows). 결과는 plans/M6.md "M6-b-01a 진행 결과".
        * b-01b 완료: `DELETE /api/v1/vaults/{id}`, `meari vault remove`(데몬 켜짐은 API, 꺼짐은 직접). 계약 시험 18개. 워크스페이스 시험 763개(Windows). 결과는 plans/M6.md "M6-b-01b 진행 결과".
+       * b-02 완료: 대시보드 `/remote-vaults`, 연결 조각, `/vaults` 줄의 해제 버튼. 계약 §9② id 이름 변경(사용자 승인). 시험 Windows 774개, WSL 768개(디버그 정보 끔). 결과는 plans/M6.md "M6-b-02 진행 결과". **M6-b 완료.**
 
 ---
 

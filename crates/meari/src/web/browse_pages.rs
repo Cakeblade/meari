@@ -179,7 +179,7 @@ fn format_mtime(timestamp_ms: i64) -> String {
     format_utc_minute(timestamp_ms)
 }
 
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     let bytes = u128::from(bytes);
     for (unit, suffix) in [
         (1 << 40, "TB"),

@@ -231,8 +231,8 @@ async fn the_vaults_page_links_each_vault_and_offers_the_connect_form() -> TestR
     let id = web.login().await?;
 
     let page = ok_page(&web, &id, "/vaults").await?;
-    assert_eq!(page.html.matches("id=\"vault-rows\"").count(), 1);
-    let rows = section(&page.html, "id=\"vault-rows\"", "</tbody>").ok_or("no vault rows")?;
+    assert_eq!(page.html.matches("id=\"vaults\"").count(), 1);
+    let rows = section(&page.html, "id=\"vaults\"", "</tbody>").ok_or("no vault rows")?;
     let links = attribute_values(&page.html, "href");
     for vault in ["papers", "notes"] {
         assert!(
@@ -249,7 +249,7 @@ async fn the_vaults_page_links_each_vault_and_offers_the_connect_form() -> TestR
     }
     assert_eq!(
         form_targets(&page.html, "/vaults"),
-        [(vec!["#vault-rows".to_owned()], vec!["beforeend".to_owned()])],
+        [(vec!["#vaults".to_owned()], vec!["beforeend".to_owned()])],
         "a new vault row goes at the end of the list"
     );
     let form = section(&page.html, "hx-post=\"/vaults\"", "</form>").ok_or("no connect form")?;

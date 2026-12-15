@@ -5,9 +5,10 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use meari_core::api::{
-    ApiErrorCode, ConnectVaultRequest, InboxAction, ResolveIssueRequest, VaultStatusDto,
+    ApiErrorCode, ConnectVaultRequest, InboxAction, RemoteVaultDto, ResolveIssueRequest,
+    VaultStatusDto,
 };
 use meari_core::index::{InboxIssue, VaultState};
 use serde::Deserialize;
@@ -15,6 +16,7 @@ use serde::Deserialize;
 use crate::rules;
 use crate::timestamp::format_utc_minute;
 
+use super::browse_pages::format_size;
 use super::errors::{self, ApiFailure};
 use super::extract::{ScreenForm, ScreenPath, decode_percent};
 use super::sessions::{SessionId, session_cookie};
@@ -54,10 +56,35 @@ struct VaultRowFragment {
     vault: VaultStatusDto,
 }
 
+#[derive(Template)]
+#[template(path = "remote_vaults.html")]
+struct RemoteVaultsPage<'a> {
+    bucket: &'a str,
+    endpoint: &'a str,
+    vaults: Vec<RemoteVaultDto>,
+}
+
+#[derive(Template)]
+#[template(path = "remote_vault_device.html")]
+struct RemoteVaultDeviceFragment {
+    vault_id: String,
+    local_path: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct ConnectVaultForm {
     vault_id: String,
     local_path: String,
+}
+
+impl From<ConnectVaultForm> for ConnectVaultRequest {
+    fn from(form: ConnectVaultForm) -> Self {
+        Self {
+            vault_id: form.vault_id,
+            local_path: form.local_path,
+            use_default_filter: true,
+        }
+    }
 }
 
 #[derive(Template)]
@@ -121,15 +148,48 @@ pub(super) async fn connect_vault(
     State(state): State<Arc<WebState>>,
     ScreenForm(form): ScreenForm<ConnectVaultForm>,
 ) -> Response {
-    let request = ConnectVaultRequest {
-        vault_id: form.vault_id,
-        local_path: form.local_path,
-        use_default_filter: true,
-    };
-    let fragment = vaults::connect_vault(state, request)
+    let fragment = vaults::connect_vault(state, form.into())
         .await
         .map(|vault| VaultRowFragment { vault });
     errors::render_fragment(StatusCode::CREATED, fragment)
+}
+
+pub(super) async fn disconnect_vault(
+    State(state): State<Arc<WebState>>,
+    ScreenPath(vault_id): ScreenPath<String>,
+) -> Response {
+    match vaults::disconnect_vault(&state, &vault_id).await {
+        Ok(()) => Html("").into_response(),
+        Err(error) => error.into_fragment(),
+    }
+}
+
+pub(super) async fn remote_vaults(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Response {
+    let remote = &state.context.daemon.remote;
+    let page = vaults::load_remote_vaults(Arc::clone(&state))
+        .await
+        .map(|vaults| RemoteVaultsPage {
+            bucket: remote.bucket(),
+            endpoint: remote.endpoint(),
+            vaults,
+        });
+    render_page(page, &headers)
+}
+
+pub(super) async fn connect_remote_vault(
+    State(state): State<Arc<WebState>>,
+    ScreenForm(form): ScreenForm<ConnectVaultForm>,
+) -> Response {
+    let fragment = vaults::connect_vault(state, form.into())
+        .await
+        .map(|vault| RemoteVaultDeviceFragment {
+            vault_id: vault.vault_id,
+            local_path: Some(vault.local_path),
+        });
+    errors::render_fragment(StatusCode::OK, fragment)
 }
 
 pub(super) fn render_page(
