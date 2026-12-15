@@ -148,6 +148,11 @@
        * d-01·d-02 완료: `meari install`·`uninstall`(Windows Run 값·알림 출처 키·아이콘, Linux systemd 유닛), 트레이는 등록이 있을 때만 앱 id. 시험 Windows 813개, WSL 804개, `systemd-analyze verify` 통과. usage.md §2·§6 고침. 결과는 plans/M6.md "M6-d 진행 결과". **M6-d 완료.**
      * [완료] M6-e 실제 환경 확인: 절차 v2 승인(2026-12-15). 기기 셋을 `meari setup`의 설정 파일로, 점검 1~6 모두 확인(사용자가 화면·알림·로그온 확인). 알림 출처는 "Meari"로 바뀌지만 아이콘이 분홍 원으로 보임(원인 미상, 후속). journal의 ANSI 색 코드(후속). 결과는 plans/M6.md "M6-e 진행 결과". **M6-e 완료.**
      * **M7로 넘긴 후속 과제:** (1) Windows 알림 아이콘이 초록 PNG 대신 분홍 원으로 보임(출처 이름은 정상, Windows 알림 캐시나 `IconBackgroundColor`·다크 모드 영향 추정). (2) 데몬이 stderr가 터미널이 아니면 ANSI 색을 끄기(systemd journal에 색 코드가 찍힘). (3) 실제 콘솔에서 대화형 `meari setup`의 비밀 키 숨김 확인.
+   * **"끝"의 기준 (2026-12-15 사용자 결정):** 혼자 매일 쓰는 것이 목표다. **M7(E 사용자 제외 규칙 + M6 후속 과제 3건)을 마지막 기능 마일스톤**으로 두고, M7을 마친 뒤 코드·문서 전체 검토를 진행하며, 그 뒤에는 쓰면서 생기는 문제만 고친다. (타인 배포 패키지는 범위 밖.)
+   * **M7 (진행 중, 2026-12-15 계획 v2 승인):** "원하는 것만 동기화한다." E 사용자 제외 규칙(볼트별 제외 규칙·기본 내장 필터 토글·보류 결재 `[제외 처리]`·대시보드·CLI) + M6 후속 과제 3건. 계획과 어드바이저·리뷰어 검토 반영은 [plans/M7.md](./plans/M7.md)(결정 W1~W8).
+     * 운영 변경 (2026-12-15, 사용자 결정): 리드는 Gemini 4 Neon, 어드바이저는 `gemini-4-carbon-high`([scripts/advisor.ps1](../scripts/advisor.ps1)), 독립 리뷰어는 `gpt-6.3-astra`([scripts/reviewer.ps1](../scripts/reviewer.ps1)), 워커는 `agy` CLI `gemini-4-hydrogen-*`([scripts/worker.ps1](../scripts/worker.ps1), 기존 Codex용은 `scripts/worker-codex.ps1`로 보관)로 운영한다.
+     * 단계: M7-0 리드 준비(알림 아이콘·stderr ANSI·워커 개편·계약 고정), M7-a 순수 정책·스키마 v4(a-01·a-02), M7-b 엔진·데몬 동적 필터(b-01·b-02), M7-c JSON API·CLI(c-01·c-02), M7-d 대시보드 화면, M7-e 실제 환경 확인.
+     * [완료] M7-0 준비(리드): 비터미널 stderr ANSI 색 끄기(`lib.rs`), 64×64 멀티컬러 알림 아이콘·`IconBackgroundColor = "0"`(`install/windows.rs`), 워커 하네스 개편(`worker.ps1` → `agy` `gemini-4-hydrogen-*`, 기존은 `worker-codex.ps1`), 리뷰어 스크립트(`reviewer.ps1` → `gpt-6.3-astra`), 계약 고정(`data-spec` v4·`sync-policy`·`daemon`·`frontend`·`meari-core::api` DTO). 시험 Windows 813개 통과, fmt·clippy 통과. 결과는 plans/M7.md "M7-0 진행 결과".
 
 ---
 

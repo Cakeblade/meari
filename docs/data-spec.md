@@ -28,12 +28,13 @@
 
 운영체제 데이터 경로(Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`)에 위치하는 단일 SQLite DB(`WAL` 모드 활성화)에서 모든 볼트와 이슈 상태를 관리한다.
 
-* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 현재 버전은 3(M5)이다.
-  * 0(새 DB)이면 아래 스키마를 만들고 3으로 설정한다.
-  * 1(M2)이면 아래 "v1 → v2 이전"을 하고 이어서 "v2 → v3 이전"을 한다.
-  * 2(M3·M4)면 "v2 → v3 이전"을 한다.
-  * 3이면 그대로 연다.
-  * 3보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
+* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 현재 버전은 4(M7)이다.
+  * 0(새 DB)이면 아래 스키마를 만들고 4로 설정한다.
+  * 1(M2)이면 "v1 → v2" → "v2 → v3" → "v3 → v4"를 이어서 한다.
+  * 2(M3·M4)면 "v2 → v3" → "v3 → v4"를 이어서 한다.
+  * 3(M5·M6)이면 "v3 → v4 이전"을 한다.
+  * 4이면 그대로 연다.
+  * 4보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
   * 한 단계를 커밋하면 돌아가지 않고 다음 단계로 이어 간다. 단계 사이에 강제 종료되면 다음 열기가 남은 단계부터 한다.
 * **v1 → v2 이전 (M3):**
   * **백업:** 이전 트랜잭션에 들어가기 전에 `VACUUM INTO`로 일관된 백업을 DB 파일 옆에 `<DB 파일 이름>.v1-backup`(기본 `state.db.v1-backup`)으로 만든다.
@@ -55,7 +56,14 @@
     * `vaults`에 `trash_state`를 테이블 끝에 붙인다(기존 볼트는 0).
     * `blocked_paths` 테이블을 만든다.
     * `user_version`을 3으로 설정한다.
-* **외래 키:** 연결마다 `PRAGMA foreign_keys = ON`. `entries`·`inbox_issues`·`blocked_paths`의 `vault_id`는 `vaults`를 참조하며 볼트를 지우면 함께 지워진다(`ON DELETE CASCADE`).
+* **v3 → v4 이전 (M7):**
+  * **백업:** 이전 단계와 같은 규칙으로 `<DB 파일 이름>.v3-backup`(기본 `state.db.v3-backup`)을 만든다. 임시 이름은 `state.db.v3-backup.partial`이고, 이미 있으면 그대로 두며, 전 과정을 DB 쓰기 잠금 안에서 한다.
+    * M6 이하 바이너리는 v4 DB를 열지 않는다. 되돌리려면 이 백업을 쓴다.
+  * **이전:** `IMMEDIATE` 트랜잭션 안에서 버전을 다시 읽고 아래를 한 번에 적용한다. 실패하면 전체가 롤백되고 버전은 3으로 남는다.
+    * `inbox_issues`에 `excludable INTEGER NOT NULL DEFAULT 0` 열을 테이블 끝에 붙인다(기존 행은 0).
+    * `vault_exclusions` 테이블을 만든다.
+    * `user_version`을 4로 설정한다.
+* **외래 키:** 연결마다 `PRAGMA foreign_keys = ON`. `entries`·`inbox_issues`·`blocked_paths`·`vault_exclusions`의 `vault_id`는 `vaults`를 참조하며 볼트를 지우면 함께 지워진다(`ON DELETE CASCADE`).
 
 ### ① 볼트 등록 테이블 (`vaults`)
 ```sql
@@ -122,7 +130,8 @@ CREATE TABLE inbox_issues (
     created_at  INTEGER NOT NULL,
     resolved    INTEGER NOT NULL DEFAULT 0, -- 0: 열림, 1: 완료, 2: 확인함, 3: 대체됨 (v1은 0·1만 썼다)
     approval_token   TEXT,                  -- v2: MASS_CHANGE_HOLD의 승인 토큰 (그 밖의 종류는 NULL)
-    requested_action INTEGER                -- v2: 결재 요청. NULL: 없음, 1: approve_sync, 2: approve_gc (v3)
+    requested_action INTEGER,               -- v2: 결재 요청. NULL: 없음, 1: approve_sync, 2: approve_gc (v3)
+    excludable       INTEGER NOT NULL DEFAULT 0 -- v4: MASS_CHANGE_HOLD에서 exclude_path 허용 여부 (1: 허용, 0: 불가)
 );
 
 -- v2: 볼트마다 열린 보류 이슈는 하나
@@ -148,6 +157,20 @@ CREATE TABLE blocked_paths (
     PRIMARY KEY (vault_id, path)
 ) WITHOUT ROWID;
 ```
+
+### ⑤ 볼트별 사용자 제외 규칙 (`vault_exclusions`, v4)
+이 기기에서 볼트마다 동기화하지 않을 경로·이름 규칙이다(M7, [daemon/interface.md](./modules/daemon/interface.md) §4). 원격 장부에는 저장하지 않는 로컬 설정이다.
+
+```sql
+CREATE TABLE vault_exclusions (
+    vault_id TEXT NOT NULL REFERENCES vaults(vault_id) ON DELETE CASCADE,
+    pattern  TEXT NOT NULL COLLATE NOCASE, -- 단일 정규형 규칙 (최대 512바이트, 볼트당 최대 500개)
+    PRIMARY KEY (vault_id, pattern)
+) WITHOUT ROWID;
+```
+
+* **정규형과 대소문자:** `COLLATE NOCASE`는 ASCII 26자만 접고 비ASCII UTF-8은 바이트 그대로 비교하므로, 매처의 `eq_ignore_ascii_case`와 1:1로 일치한다. 같은 규칙(대소문자 차이 포함)의 중복 삽입은 멱등 성공한다.
+* **볼트 해제:** `ON DELETE CASCADE`로 볼트 해제 시 함께 지워진다.
 
 ---
 

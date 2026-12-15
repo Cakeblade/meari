@@ -102,12 +102,32 @@ pub struct RemoteVaultListResponse {
     pub vaults: Vec<RemoteVaultDto>,
 }
 
-/// `POST /api/v1/vaults`. Only `use_default_filter: true` is accepted until user exclusion
-/// rules exist.
+/// `POST /api/v1/vaults` (M7 allows `use_default_filter: false`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectVaultRequest {
     pub vault_id: String,
     pub local_path: String,
+    pub use_default_filter: bool,
+}
+
+/// `GET /api/v1/vaults/{vault_id}/exclusions` and the response of its update routes (M7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultExclusionsResponse {
+    pub vault_id: String,
+    pub use_default_filter: bool,
+    /// Normalized user exclusion rules, ordered lexicographically.
+    pub rules: Vec<String>,
+}
+
+/// `POST /api/v1/vaults/{vault_id}/exclusions/add` and `.../remove` (M7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionPatternRequest {
+    pub pattern: String,
+}
+
+/// `POST /api/v1/vaults/{vault_id}/exclusions/default-filter` (M7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultFilterRequest {
     pub use_default_filter: bool,
 }
 

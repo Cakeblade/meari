@@ -22,6 +22,9 @@ pub struct SyncPlanInput<'a> {
     pub base_entries: &'a [NodeSnapshot],    // 마지막 동기화 완료 기준 상태
     pub remote_entries: &'a [NodeSnapshot],  // 원격 manifest의 활성 목록
     pub safety_limits: SafetyThresholds,     // 폭주·대량 삭제 보류 기준치
+    /// M7: 필터·미룸 등으로 세 쪽에서 제외됐으나 형제 이름 점유와 조상 폴더 보호(R5·R6·R11)에
+    /// 반영해야 하는 키 목록. 기본값은 빈 슬라이스.
+    pub excluded_keys: &'a [EntryKey],
 }
 
 pub struct NodeSnapshot {
@@ -82,8 +85,8 @@ pub trait SyncPlanner: Send + Sync {
 * **R2 결정론:** 출력의 모든 목록은 `EntryKey` 오름차순이며 입력 순서와 무관하다.
 * **R3 기준점만 갱신:** 양쪽 결과가 같으면 `base_only_updates`에 Local 스냅샷을 넣는다(로컬 인덱스의 크기·수정 시각 변경 감지가 로컬 값 기준이다). 양쪽에서 모두 삭제되었으면 `base_removals`에 넣는다.
 * **R4 해시 없는 파일:** 파일인데 `content_hash`가 `None`이면 그 키에는 아무 동작도 내지 않는다.
-* **R5 충돌 사본 이름:** `ConflictNamer`에 넘기는 형제 이름은 같은 폴더의 Local 이름 ∪ Remote 이름 ∪ 이 계획에서 이미 만든 사본 이름이다.
-* **R6 폴더 하위 일관성:** 살아남는 하위 항목(업로드·다운로드·충돌·유지, 판정을 보류한 항목 포함)이 있으면 직속 부모뿐 아니라 모든 조상 폴더를 `local_deletes`·`remote_trash_moves`에 넣지 않는다. 로컬에 살아남았지만 원격에 없는 조상 폴더는 `uploads`에 넣어 원격 장부의 폴더 계층을 유지한다. R6은 폴더를 지우는 판정(Local이 폴더인 `local_deletes`, Remote가 폴더인 `remote_trash_moves`, R11의 Base가 폴더인 타입 변경)에만 적용하고, `base_removals`는 바꾸지 않는다.
+* **R5 충돌 사본 이름:** `ConflictNamer`에 넘기는 형제 이름은 같은 폴더의 Local 이름 ∪ Remote 이름 ∪ `excluded_keys`의 형제 이름(M7) ∪ 이 계획에서 이미 만든 사본 이름이다. 제외된 원격·로컬 파일이 충돌 사본으로 덮어쓰이는 일을 막는다.
+* **R6 폴더 하위 일관성:** 살아남는 하위 항목(업로드·다운로드·충돌·유지, 판정을 보류한 항목, `excluded_keys`에 속한 제외 항목(M7) 포함)이 있으면 직속 부모뿐 아니라 모든 조상 폴더를 `local_deletes`·`remote_trash_moves`에 넣지 않는다. 로컬에 살아남았지만 원격에 없는 조상 폴더는 `uploads`에 넣어 원격 장부의 폴더 계층을 유지한다. R6은 폴더를 지우는 판정(Local이 폴더인 `local_deletes`, Remote가 폴더인 `remote_trash_moves`, R11의 Base가 폴더인 타입 변경)에만 적용하고, `base_removals`는 바꾸지 않는다. 단, `excluded_keys`에만 있는 하위 항목 때문에 조상 폴더를 지우지 않을 때는 로컬·원격에 이미 없는 조상 폴더를 새로 `uploads`로 만들지 않는다(원격에 있는 조상 폴더의 삭제·타입 변경만 막는다).
 * **R7 폴더 휴지통:** `TrashEntry.blob_hash`가 필수이므로 폴더는 휴지통에 들어가지 않는다. 폴더의 `TrashOp`는 원격 활성 목록에서 빼기만 한다.
 * **R8 적용 순서:** 같은 키에 삭제류(`local_deletes`·`remote_trash_moves`)와 생성류(`uploads`·`downloads`)가 함께 나오면 삭제류를 먼저 적용한다.
 * **R9 수정 대 삭제:** 한쪽이 파일을 수정하고 다른 쪽이 삭제했으면 충돌로 분리하지 않고 수정본을 원래 경로로 복구한다(`uploads` 또는 `downloads`).
@@ -93,6 +96,7 @@ pub trait SyncPlanner: Send + Sync {
   * 양쪽 다 바뀜: Local 파일 vs Remote 폴더는 `conflicts`(로컬 파일을 사본 이름으로 분리)로, Local 폴더 vs Remote 파일은 그 키와 하위 전체의 판정을 보류한다(아무 동작도 내지 않고 사용자가 해결한다).
   * Base가 폴더인 한쪽 타입 변경에서 R6이 폴더 쪽 삭제를 막으면(그 폴더 아래 살아남는 항목이 있으면), 양쪽이 모두 바뀐 것으로 보고 바로 위 규칙을 적용한다. 예: 로컬 폴더에 새 파일이 있는데 원격이 그 폴더를 파일로 바꿨으면 하위 전체를 보류한다. Base가 파일인 타입 변경은 지워지는 쪽이 파일이라 R6 대상이 아니다.
 * **R12 판정 보류의 전파:** 판정을 보류한 키(R4, R11)의 하위 키는 모두 판정을 보류한다. 보류된 키는 R6에서 살아남는 항목으로 친다.
+* **R13 안전 브레이크 `summary_path` (M7):** `Hold` 판정의 `summary_path`는 영향 항목의 `parent_dir`가 아니라 **영향 항목 자신의 상대 경로(`join_rel_path(parent_dir, name)`)들의 공통 경로 접두어**로 계산한다(경로 구성 요소 단위). 예: 루트 직속 새 폴더 `build_out/`과 하위 파일들은 `"build_out"`, 기존 `project/` 아래 새 폴더 `project/build_out/`은 `"project/build_out"`, 단일 파일 `docs/huge.iso`는 `"docs/huge.iso"`, 루트 직속 서로 다른 두 경로는 `""`다.
 
 ---
 

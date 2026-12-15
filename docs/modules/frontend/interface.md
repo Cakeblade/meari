@@ -12,13 +12,14 @@
   * **화면 (`/`, `/vaults/...`, `/inbox/...`, `/login`, `/logout`, `/assets/...`):** 브라우저가 쓴다. 세션 쿠키로 인증한다(§3③). HTML 페이지와 HTMX 조각을 준다.
 * **CLI와의 관계 (W4):**
   * CLI 명령(`status`, `inbox`, `vault`, `trash`)은 지금처럼 `state.db`와 엔진을 직접 쓴다. 데몬이 꺼져 있어도 동작해야 하기 때문이다.
-    * 예외는 `vault remove`다(M6). 데몬이 켜져 있으면 해제를 감독자가 맡아야 하므로 API를 부른다(§5②).
-  * HTTP를 부르는 CLI 명령은 `meari dashboard`(§8①)와, 데몬이 켜져 있을 때의 `meari vault remove`(§5②)다.
+    * 예외는 `vault remove`(M6), 그리고 데몬이 켜져 있을 때의 `vault exclude <id> add|remove|default-filter`와 `inbox exclude <id>`(M7)다. 데몬이 켜져 있으면 감시자 캐시 갱신과 라운드 깨우기를 함께 처리하도록 API를 부르고, 꺼져 있으면 DB를 직접 고친다.
+  * HTTP를 부르는 CLI 명령은 `meari dashboard`(§8①), 데몬이 켜져 있을 때의 `meari vault remove`(§5②), `meari vault exclude` 쓰기(§5②), `meari inbox exclude`(§7②)다.
   * **규칙은 한 벌만 둔다:** 아래 규칙은 `meari` 크레이트 안의 공용 함수로 두고 CLI와 HTTP 처리기가 같이 부른다.
     * `available_actions` 도출(§7①의 표)
     * 결재·확인의 오류 매핑(§7②의 표)
     * 볼트 등록 검증(§5②)
     * 원격 볼트 목록 만들기(§5②, M6). CLI `meari vault remote`는 데몬을 거치지 않고 같은 함수로 직접 나열한다.
+    * 사용자 제외 규칙 검증·정규화 및 보류 경로 → 규칙 변환(§5②·§7②, M7).
 * **목록이 보여 주는 것:** 디렉터리 목록과 검색은 이 기기의 Base(마지막으로 원격과 합의한 항목, daemon §2 3번)만 보여 준다. 아직 올리지 않은 로컬 새 파일은 나오지 않는다. 엔진은 `Conflict`·`Blocked` 상태를 기록하지 않으므로 `status`는 사실상 늘 `synced`다.
 * **화면 언어:** 영어로 시작한다(CLI와 같음). 다국어는 나중이다.
 
@@ -151,7 +152,7 @@
 
 | 상태 | `error` (`ApiErrorCode`) | 언제 |
 |---|---|---|
-| 400 | `bad_request` | 본문·쿼리 해석 실패, 잘못된 볼트 id·경로·`dir`, `use_default_filter: false`, 빈 검색어, 복원 항목 0개나 1,000개 초과 |
+| 400 | `bad_request` | 본문·쿼리 해석 실패, 잘못된 볼트 id·경로·`dir`·제외 규칙, 볼트당 제외 규칙 500개 상한 초과(M7), 빈 검색어, 복원 항목 0개나 1,000개 초과 |
 | 401 | `unauthorized` | 토큰 없음·틀림 |
 | 403 | `forbidden` | `Host` 검사 실패 |
 | 404 | `not_found` | 없는 경로, 등록되지 않은 볼트, 없는 이슈, 없는 폴더 |
@@ -218,14 +219,13 @@
 * **연결:** `POST /api/v1/vaults`
   * **입력 (`ConnectVaultRequest`):** `{ "vault_id": "papers", "local_path": "D:\\Workspace\\Papers", "use_default_filter": true }`
   * **검증(CLI `vault add`와 같은 함수):**
-    1. `use_default_filter`가 거짓이면 `400`이다. 사용자 제외 규칙은 M5다.
-    2. 볼트 id 문자 집합(`[a-z0-9_-]`)과 길이.
-    3. 로컬 경로: 입력이 절대 경로이고(`Path::is_absolute`. Windows의 `C:foo`·`\foo`는 아니다), 있는 폴더, 정규화, UTF-8. 절대 경로 요구는 HTTP만이다. 데몬의 작업 폴더는 클라이언트와 상관없기 때문이다. CLI `vault add`는 상대 경로를 셸 위치 기준으로 받는다.
-    4. 상태 폴더가 볼트 안에 있지 않음.
-    5. 데몬의 원격 설정으로 `register_vault`. `VaultAlreadyExists`·`OverlappingVaultPath`는 `409 vault_conflict`, `InvalidVaultPath`는 `400`이다.
-    * 1~4의 실패는 `400 bad_request`다.
+    1. 볼트 id 문자 집합(`[a-z0-9_-]`)과 길이.
+    2. 로컬 경로: 입력이 절대 경로이고(`Path::is_absolute`. Windows의 `C:foo`·`\foo`는 아니다), 있는 폴더, 정규화, UTF-8. 절대 경로 요구는 HTTP만이다. 데몬의 작업 폴더는 클라이언트와 상관없기 때문이다. CLI `vault add`는 상대 경로를 셸 위치 기준으로 받는다.
+    3. 상태 폴더가 볼트 안에 있지 않음.
+    4. 데몬의 원격 설정과 `use_default_filter`로 `register_vault`(한 트랜잭션, M7에서 `use_default_filter: false` 허용). `VaultAlreadyExists`·`OverlappingVaultPath`는 `409 vault_conflict`, `InvalidVaultPath`는 `400`이다.
+    * 1~3의 실패는 `400 bad_request`다.
   * **출력:** `201`과 새 볼트의 `VaultStatusDto`.
-  * 감독자가 다음 볼트 목록 읽기(5초 안)에 그 볼트의 루프를 띄운다.
+  * 감독자가 다음 볼트 목록 읽기(5초 안)에 그 볼트의 루프를 띄운다. (최초부터 제외해야 하는 경로가 있으면 데몬이 꺼진 상태에서 등록·규칙 추가 뒤 띄우거나, 등록 전 폴더 정리를 권장한다.)
 * **원격 볼트 목록 (M6):** `GET /api/v1/remote-vaults` → `RemoteVaultListResponse { vaults }`. 결정 근거는 plans/M6.md Y1.
   * 데몬의 원격에서 `list("vaults/")`를 끝까지 나열한다. 장부 키(`parse_manifest_object_key`가 볼트 id를 돌려주는 키)만 고르고, 그 밖의 키(예약 키 `vaults/index.json` 포함)는 조용히 건너뛴다. 장부 내용은 읽지 않는다.
   * **항목 (`RemoteVaultDto`):** `vault_id`, `manifest_size`와 `last_modified_ms`(나열 결과 그대로), `local_path`. `local_path`는 같은 id의 볼트가 이 기기에 **데몬의 원격으로** 등록돼 있을 때만 있다. 다른 원격으로 등록돼 있으면 `null`이고, 그 id로 연결하면 `409 vault_conflict`다.
@@ -241,6 +241,16 @@
     * 데몬이 켜져 있으면(데몬 잠금) 발견 파일로 이 경로를 부른다. HTTP 시한은 60초다(감독자의 해제 대기 30초에 잠금·임시 파일 정리·SQLite 대기가 더해지므로, M6-b). 시간 초과 문구는 `meari vault list`로 확인하라고 안내한다.
     * 데몬 잠금이 잡혀 있는데 발견 파일이 없거나(기동·종료 사이) API에 닿지 못하면, 지우지 않고 종료 코드 1이다.
     * 데몬이 꺼져 있으면 daemon §6 "볼트 해제"의 4번(잠금, 임시 파일 정리, 행 삭제)을 직접 한다.
+* **볼트별 제외 규칙 (M7):** 결정 근거는 plans/M7.md W1~W7.
+  * **조회:** `GET /api/v1/vaults/{vault_id}/exclusions` (`.head(method_not_allowed)` 명시) → `200 VaultExclusionsResponse { vault_id, use_default_filter, rules }` (`rules`는 사전순 정렬). 미등록 볼트는 `404`.
+  * **원자적 단건 변경 (TOCTOU 방지를 위해 URL 경로 인자 대신 JSON 본문 사용):**
+    * `POST /api/v1/vaults/{vault_id}/exclusions/add`: 본문 `ExclusionPatternRequest { pattern }` → 규칙 검증·정규화 후 추가(이미 있으면 500개 상한에서도 멱등 성공) → 감시자 캐시 갱신 + 해당 볼트 즉시 라운드 깨우기 → `200 VaultExclusionsResponse`.
+    * `POST /api/v1/vaults/{vault_id}/exclusions/remove`: 본문 `ExclusionPatternRequest { pattern }` → 규칙 검증·정규화 후 제거(없어도 멱등 성공, 재합류 대상 `local_hash` 무효화) → 감시자 캐시 갱신 + 즉시 라운드 깨우기 → `200 VaultExclusionsResponse`.
+    * `POST /api/v1/vaults/{vault_id}/exclusions/default-filter`: 본문 `DefaultFilterRequest { use_default_filter }` → `filter_preset` 갱신(`false`로 바꿀 때 `local_hash` 무효화) → 감시자 캐시 갱신 + 즉시 라운드 깨우기 → `200 VaultExclusionsResponse`.
+    * **오류:** 잘못된 규칙·500개 상한 초과 `400 bad_request`, 미등록 볼트 `404 not_found`, 상태 DB 오류 `500 internal`.
+  * **CLI `meari vault exclude <id>`:**
+    * 읽기(`meari vault exclude <id>`): 항상 `state.db`를 직접 읽는다(원격 설정 불필요).
+    * 쓰기(`add <pattern>`, `remove <pattern>`, `default-filter <on|off>`): `discover`로 데몬이 켜져 있으면 위 API를 호출하고, `discover` 실패인데 `daemon_running`이면 기동·종료 과도기 오류로 종료 코드 1이며, 데몬이 꺼져 있으면 `state.db`를 직접 수정한다(원격 설정 불필요).
 
 ---
 
@@ -369,29 +379,33 @@
 
   | 이슈 | 상태 | `available_actions` |
   |---|---|---|
-  | `mass_change_hold` | 열림, 결재 요청 없음 | `["approve_sync"]` |
+  | `mass_change_hold` | 열림, 결재 요청 없음, `excludable == true` | `["approve_sync", "exclude_path"]` (M7) |
+  | `mass_change_hold` | 열림, 결재 요청 없음, `excludable == false` | `["approve_sync"]` |
   | `mass_change_hold` | 열림, 결재 요청됨 | `[]` (라운드가 실행하기를 기다림) |
   | `trash_threshold` | 열림, 결재 요청 없음 | `["approve_gc", "acknowledge"]` (M5) |
   | `trash_threshold` | 열림, 결재 요청됨 | `[]` (데몬이 휴지통을 비우기를 기다림, M5) |
   | `conflict`·`blocked` | 열림 | `["acknowledge"]` |
   | 모든 종류 | 닫힘 | `[]` |
 
-  * `exclude_path`는 어떤 이슈에도 나오지 않는다(M6 이후).
+  * `exclude_path`는 단일 사유 `Hold`(`MassCreate`·`MassUploadBytes`)이고 `target_path`가 비어 있지 않으며 `*`·규칙 오류가 없을 때만(`excludable == true`) 나온다(M7). `MassDelete`와 복합 보류에서는 나오지 않는다.
 
 ### ② 결재·확인
 * **입력:** `POST /api/v1/inbox/{issue_id}/resolve`, 본문 `{ "action": "approve_sync | exclude_path | acknowledge | approve_gc" }`
 * **처리와 결과 (공용 함수, CLI `inbox approve`·`ack`와 같음):** 검사 순서는 없음 → 닫힘 → 허용되지 않음이다(daemon §2 8번).
-  * **허용 검사는 동작표가 아니라 종류로 한다(M5):** 보류는 `approve_sync`, 휴지통 한도는 `approve_gc`·`acknowledge`, 그 밖은 `acknowledge`다. 그래서 결재가 요청된 휴지통 이슈에도 `approve_gc`(멱등)와 `acknowledge`(요청을 거둠)가 된다. 화면은 요청 중에 버튼을 숨기므로, 거두기는 API와 CLI `ack`로만 한다.
+  * **허용 검사는 동작표가 아니라 종류와 상태로 한다(M5, M7):** 보류는 `approve_sync`와(`excludable == true && !approval_requested`일 때만) `exclude_path`, 휴지통 한도는 `approve_gc`·`acknowledge`, 그 밖은 `acknowledge`다.
 
   | 상황 | 결과 |
   |---|---|
   | 이슈 없음 | `404 not_found` |
   | 닫힌 이슈 | `409 issue_closed`(대체됐으면 `replaced_by`) |
   | 열린 보류 + `approve_sync` | `request_approval` → `200 { "issue_id": 14, "resolved": false, "follow_up_triggered": true }`. 이미 요청돼 있어도 같다 |
+  | 열린 보류(`excludable == true`, 결재 요청 없음) + `exclude_path` (M7) | `exclude_hold_issue`(단일 `IMMEDIATE` 트랜잭션: `target_path`를 루트 고정 규칙으로 변환해 추가) → 감시자 캐시 갱신 + 볼트 즉시 라운드 깨우기 → `200 { "issue_id": 14, "resolved": false, "follow_up_triggered": true }`. 500개 상한 초과는 `400 bad_request` |
   | 열린 휴지통 한도 + `approve_gc` (M5) | `request_approval` → `200 { "issue_id": 16, "resolved": false, "follow_up_triggered": true }`. 이미 요청돼 있어도 같다 |
   | 열린 비보류 + `acknowledge` | `acknowledge` → `200 { "issue_id": 15, "resolved": true, "follow_up_triggered": false }`. 휴지통 한도 이슈는 결재 요청 중이어도 되고 요청을 거둔다 |
-  | 보류 + `acknowledge`·`approve_gc`, 비보류 + `approve_sync` | `409 action_not_allowed` |
-  | 휴지통 한도가 아닌 열린 이슈 + `approve_gc`, 열린 이슈 + `exclude_path` | `409 action_not_allowed` |
+  | 보류 + `acknowledge`·`approve_gc`, 비보류 + `approve_sync`·`exclude_path` | `409 action_not_allowed` |
+  | 휴지통 한도가 아닌 열린 이슈 + `approve_gc`, `excludable == false` 또는 결재 요청 중인 보류 + `exclude_path` | `409 action_not_allowed` |
+
+  * `exclude_path` (M7)는 규칙만 원자적으로 추가하고 이슈를 직접 닫지 않는다. 데몬이 즉시 깨운 라운드에서 보류 원인이 사라지면 이슈가 `completed`로 닫히고, 다른 대량 변경이 남았으면 새 토큰으로 `superseded`된다. CLI `meari inbox exclude <id>`는 데몬이 켜져 있으면 API를 부르고, 꺼져 있으면 DB에 규칙만 추가하고 다음 동기화 때 반영된다고 안내한다.
 
   * `approve_sync`는 결재 요청만 기록한다. 이슈는 데몬의 결재 라운드가 끝까지 돌 때 닫힌다(daemon §6 "보류와 결재"). 우편함이 5초 안에 읽는다.
   * `approve_gc`(M5)도 결재 요청만 기록한다. 데몬의 GC 루프가 5초 안에 그 볼트의 휴지통을 비우고 이슈를 `completed`로 닫은 뒤 GC 한 판을 돈다(daemon §6 "`run_gc_loop`"). 데몬이 그 볼트와 다른 원격에 있으면 실행하지 않고 요청이 남는다.
@@ -431,12 +445,16 @@
 |---|---|---|
 | `/` | GET | 볼트 상태 요약과 열린 이슈(결재 버튼) |
 | `/inbox` | GET | 닫힌 것까지 모든 이슈(`?include_resolved=true`와 같음) |
-| `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync|approve_gc|acknowledge` → 바뀐 이슈 행 조각. 휴지통 한도 이슈의 `approve_gc` 버튼 이름은 "Empty trash"다(M5) |
-| `/vaults` | GET | 볼트 목록과 연결 폼 |
-| `/vaults` | POST | 폼 `vault_id`, `local_path` → 결과 조각(§5② 검증, 기본 필터 고정) |
+| `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync\|exclude_path\|approve_gc\|acknowledge` → 바뀐 이슈 행 조각. 휴지통 한도 이슈의 `approve_gc` 버튼 이름은 "Empty trash"(M5), `exclude_path` 버튼은 "Exclude path"이며 `hx-confirm`에 실제 추가 규칙 문자열을 명시한다(M7) |
+| `/vaults` | GET | 볼트 목록(`Exclusions` 링크 포함, M7)과 연결 폼 |
+| `/vaults` | POST | 폼 `vault_id`, `local_path`, 선택 `no_default_filter`(M7, 생략 시 기본 필터 켜짐) → 결과 조각(§5② 검증) |
 | `/vaults/{vault_id}/disconnect` | POST | 해제(M6, §5②) → `200`과 빈 조각(그 볼트의 줄이 사라짐). HTMX 설정이 `204`를 화면에 반영하지 않으므로 `204`를 쓰지 않는다. 버튼은 확인을 받는다 |
+| `/vaults/{vault_id}/exclusions` | GET | 볼트별 제외 규칙과 기본 내장 필터 설정 페이지(M7) |
+| `/vaults/{vault_id}/exclusions/add` | POST | 폼 `pattern` → 갱신된 제외 규칙 영역 조각(M7) |
+| `/vaults/{vault_id}/exclusions/remove` | POST | 폼 `pattern` → 갱신된 제외 규칙 영역 조각(M7) |
+| `/vaults/{vault_id}/exclusions/default-filter` | POST | 폼 `use_default_filter` (`true`\|`false`) → 갱신된 기본 필터 토글 조각(M7) |
 | `/remote-vaults` | GET | 버킷의 볼트 목록(M6, §5②). 이 기기에 없는 볼트마다 연결 폼 |
-| `/remote-vaults/connect` | POST | 폼 `vault_id`, `local_path` → 그 줄의 "이 기기" 칸 조각(M6, `POST /vaults`와 같은 검증) |
+| `/remote-vaults/connect` | POST | 폼 `vault_id`, `local_path`, 선택 `no_default_filter`(M7) → 그 줄의 "이 기기" 칸 조각(M6, `POST /vaults`와 같은 검증) |
 | `/vaults/{vault_id}/browse?dir=` | GET | `Index of /<dir>` 목록 |
 | `/vaults/{vault_id}/search?q=` | GET | 검색 결과 |
 | `/vaults/{vault_id}/trash?dir=` | GET | 휴지통 목록(고르는 칸 포함) |

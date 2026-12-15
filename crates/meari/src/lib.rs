@@ -185,7 +185,10 @@ impl Host for SystemHost {
                 .map_err(|error| format!("could not open log file {}: {error}", path.display()))?;
             subscriber.with_ansi(false).with_writer(file).try_init()
         } else {
-            subscriber.with_writer(io::stderr).try_init()
+            subscriber
+                .with_ansi(io::stderr().is_terminal())
+                .with_writer(io::stderr)
+                .try_init()
         };
         result.map_err(|error| format!("could not start logging: {error}"))
     }

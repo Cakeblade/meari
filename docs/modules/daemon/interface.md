@@ -63,7 +63,14 @@ pub enum RoundRecord {
                 trash: Option<TrashCheck>,     // M5: None이면 휴지통을 재지 않았다(CLI sync). 휴지통 상태를 바꾸지 않는다
                 blocked: Option<Vec<BlockedPath>> },  // M5: 사용자가 고쳐야 풀리는 경로 전부. None이면 재지 않았다(막힘 상태를 바꾸지 않는다)
     /// 승인이 필요해 무변경으로 멈췄다(`SyncOutcome::NeedsApproval`)
-    NeedsApproval { at_ms: i64, token: String, target_path: String, detail: String },
+    NeedsApproval {
+        at_ms: i64,
+        token: String,
+        target_path: String,
+        detail: String,
+        /// M7: 단일 사유 Hold(MassCreate·MassUploadBytes)이고 target_path가 유효한 제외 규칙일 때만 참
+        excludable: bool,
+    },
     /// 오류로 끝났다
     Failed { message: String },
 }
@@ -126,12 +133,13 @@ pub trait StateIndex: Send + Sync {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
 
-    /// [볼트 등록] (M2) 새 볼트를 등록한다
+    /// [볼트 등록] (M2, M7에서 filter_preset 인자 추가) 새 볼트를 한 트랜잭션으로 등록한다
     fn register_vault(
         &self,
         vault_id: &str,
         local_path: &str,
         remote: &RemoteIdentity,
+        filter_preset: bool,
     ) -> Result<(), IndexError>;
 
     /// [볼트 조회] (M2) 미등록이면 Ok(None)
@@ -140,9 +148,25 @@ pub trait StateIndex: Send + Sync {
     /// [볼트 목록] (M2) vault_id 오름차순
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 
-    /// [볼트 해제] (M6) 볼트 행을 한 쓰기 트랜잭션에서 지운다. 딸린 항목·이슈·막힌 경로는
+    /// [볼트 해제] (M6) 볼트 행을 한 쓰기 트랜잭션에서 지운다. 딸린 항목·이슈·막힌 경로·제외 규칙은
     /// 외래 키로 함께 지워진다. 미등록이면 VaultNotFound. 순서는 §6 "볼트 해제"
     fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError>;
+
+    /// [제외 규칙 목록] (M7) 볼트의 사용자 제외 규칙을 사전순으로 반환. 미등록이면 VaultNotFound
+    fn list_exclusions(&self, vault_id: &str) -> Result<Vec<String>, IndexError>;
+
+    /// [제외 규칙 추가] (M7) 정규화된 패턴을 추가한다(이미 있으면 500개 상한에서도 멱등 성공).
+    /// 상한 초과 시 ExclusionLimitExceeded, 미등록이면 VaultNotFound
+    fn add_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
+
+    /// [제외 규칙 제거] (M7) 정규화된 패턴을 지우고(없어도 멱등 성공), 재합류 대상의
+    /// `entries.local_hash`를 비워 다음 스캔에서 내용을 다시 해싱하게 한다. 미등록이면 VaultNotFound
+    fn remove_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
+
+    /// [기본 내장 필터 설정] (M7) `vaults.filter_preset`을 바꾸고, 해제(`false`) 시 기존 기본 필터로
+    /// 제외돼 있던 Base 항목이 안전하게 재합류하도록 해당 볼트 `entries.local_hash`를 비운다.
+    /// 미등록이면 VaultNotFound
+    fn set_filter_preset(&self, vault_id: &str, enabled: bool) -> Result<(), IndexError>;
 
     /// [Base 전체] (M2) 볼트의 모든 항목을 (parent_dir, name) BINARY 오름차순으로 반환
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
@@ -175,6 +199,7 @@ pub struct InboxIssue {
     pub created_at_ms: i64,
     pub approval_token: Option<String>,  // MassChangeHold만
     pub approval_requested: bool,
+    pub excludable: bool,                // M7: MassChangeHold에서 exclude_path 허용 여부
     pub resolution: Option<IssueResolution>,  // None이면 열림
 }
 
@@ -213,13 +238,20 @@ pub trait IssueInbox: Send + Sync {
 
     /// 보류가 아닌 열린 이슈를 확인 처리한다
     fn acknowledge(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
+
+    /// M7: 열린 보류 이슈의 경로를 볼트 제외 규칙에 원자적으로 추가한다(`IMMEDIATE` 트랜잭션).
+    /// 검사 순서: 없음(IssueNotFound) → 닫힘(IssueClosed) → 보류가 아니거나 excludable == false이거나
+    /// 이미 approval_requested == true면(IssueActionNotAllowed) → 500개 상한 초과(ExclusionLimitExceeded,
+    /// 이미 있는 규칙이면 멱등 성공). 이슈 자체는 닫지 않는다(다음 라운드 재판정이 닫는다)
+    fn exclude_hold_issue(&self, issue_id: i64, pattern: &str) -> Result<InboxIssue, IndexError>;
 }
 ```
 
-새 오류(M3):
+새 오류(M3, M7에서 `ExclusionLimitExceeded` 추가):
 - `IndexError::IssueNotFound(i64)`
 - `IndexError::IssueClosed { issue_id, resolution, replaced_by: Option<i64> }`: `replaced_by`는 대체된 보류 이슈일 때 그 볼트에서 지금 열려 있는 보류 이슈의 id다.
-- `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류도 휴지통 한도도 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하거나, 휴지통 한도가 아닌 이슈로 `complete_gc_approval`을 부를 때.
+- `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류도 휴지통 한도도 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하거나, 휴지통 한도가 아닌 이슈로 `complete_gc_approval`을 부르거나, 제외 불가·이미 승인 요청된 보류 이슈에 `exclude_hold_issue`를 부를 때.
+- `IndexError::ExclusionLimitExceeded { vault_id: String, limit: usize }` (M7): 볼트의 사용자 제외 규칙이 상한(500개)을 넘을 때.
 
 이슈 번호 (M6, 결정 근거는 plans/M6.md Y3 "이슈 번호"):
 - 이슈 번호는 다시 쓰지 않고, `issue_counts`의 `latest_issue_id`는 내려가지 않는다. 볼트 해제가 그 볼트의 이슈를 지워도 그대로다. SQLite 구현은 `inbox_issues`의 `sqlite_sequence` 값과 `MAX(issue_id)` 중 큰 것을 읽는다.
@@ -236,13 +268,14 @@ pub trait IssueInbox: Send + Sync {
    * `local_path`가 기존 볼트의 경로와 같거나 서로 포함 관계면 `IndexError::OverlappingVaultPath`. 포함 관계는 문자열 접두어가 아니라 경로 구성 요소 단위로 비교한다(`/data/vault`와 `/data/vault2`는 포함 관계가 아니다). 구분자는 모든 OS에서 `/`와 `\`이고 빈 구성 요소는 무시한다. 비교 전에 Windows 확장 경로 접두어를 벗긴다: `\\?\` 다음이 드라이브 문자면(`\\?\C:\…`) 접두어를 떼고, `\\?\UNC\server\…`는 `\\server\…`로 본다. 그 밖의 `\\?\…`는 그대로 둔다. Windows에서는 구성 요소를 유니코드 소문자로 바꿔 대소문자를 무시하고, 다른 OS에서는 구분한다. 저장하는 값은 받은 그대로다.
    * `vault_id`의 문자 집합 검사(오브젝트 키에 들어가므로 `[a-z0-9_-]`)와 상태 폴더가 볼트 안에 있는지 검사는 호출자(CLI)가 한다.
 5. **미등록 볼트:** `list_entries`·`apply_batch`·`remove_vault`(M6)는 `IndexError::VaultNotFound`. `get_vault`는 `Ok(None)`.
-6. **SQLite 파일 DB (M2, M3에서 v2, M5에서 v3):** `entries`·`inbox_issues`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
+6. **SQLite 파일 DB (M2, M3에서 v2, M5에서 v3, M7에서 v4):** `entries`·`inbox_issues`·`blocked_paths`·`vault_exclusions`의 `vault_id`는 `vaults`를 참조하는 외래 키(`ON DELETE CASCADE`)이고 연결마다 `PRAGMA foreign_keys = ON`. 연결을 열 때 `busy_timeout`(5초)을 명시적으로 건다.
    * **스키마 버전**은 `PRAGMA user_version`으로 관리한다([data-spec.md](../../data-spec.md) §3).
-     * 0(새 DB)이면 v3 스키마를 만들고 3으로 설정한다.
-     * 1이면 v1 백업 → v2 → v2 백업 → v3로 이어 옮긴다.
-     * 2면 v2 백업 뒤 v3로 옮긴다.
-     * 3이면 그대로 연다.
-     * 3보다 크면 "더 새 버전이 만든 DB"로 열기를 거부한다(`IndexError::Backend`).
+     * 0(새 DB)이면 v4 스키마를 만들고 4로 설정한다.
+     * 1이면 v1 백업 → v2 → v2 백업 → v3 → v3 백업 → v4로 이어 옮긴다.
+     * 2면 v2 백업 → v3 → v3 백업 → v4로 이어 옮긴다.
+     * 3이면 v3 백업 뒤 v4로 옮긴다.
+     * 4이면 그대로 연다.
+     * 4보다 크면 "더 새 버전이 만든 DB"로 열기를 거부한다(`IndexError::Backend`).
      * 백업은 단계마다 `VACUUM INTO`로 만든다. 한 단계를 커밋하면 돌아가지 않고 다음 단계로 이어 간다.
    * **쓰기 트랜잭션은 모두 `IMMEDIATE`(M3):** WAL에서 읽기로 시작한 트랜잭션을 쓰기로 올릴 때 다른 프로세스가 먼저 썼으면, `busy_timeout`을 거치지 않고 바로 `SQLITE_BUSY`가 난다. 데몬과 CLI가 같은 DB에 쓰기 때문이다.
 7. **라운드 기록 (`record_round`, M3):** 한 트랜잭션 안에서 아래를 반영한다. 미등록 볼트면 `VaultNotFound`.
@@ -271,9 +304,9 @@ pub trait IssueInbox: Send + Sync {
        * 알 수 없는 `reason` 값이 든 행은 `IndexError::Backend`다.
    * `NeedsApproval`:
      * 상태를 `Hold`로 두고 `last_error`를 지운다(오류가 아니다).
-     * 열린 보류 이슈가 없으면 연다(`approval_token` = 토큰, `created_at_ms` = `at_ms`).
-     * 열린 보류 이슈의 토큰이 같으면 그대로 둔다(결재 요청도 유지).
-     * 토큰이 다르면 옛 이슈를 `Superseded`로 닫고(결재 요청도 함께 사라진다) 새 이슈를 연다.
+     * 열린 보류 이슈가 없으면 연다(`approval_token` = 토큰, `excludable` = 기록값, `created_at_ms` = `at_ms`).
+     * 열린 보류 이슈의 `approval_token`, `target_path`, `excludable`이 모두 같으면 그대로 둔다(결재 요청도 유지).
+     * 하나라도 다르면(토큰 변경, 또는 v3에서 넘어온 기존 보류가 M7 재판정으로 `target_path`나 `excludable`이 달라진 경우) 옛 이슈를 `Superseded`로 닫고(결재 요청도 함께 사라진다) 새 이슈를 연다(이슈 불변성 유지).
    * `Failed`: `last_error`만 바꾼다. 상태와 이슈는 그대로다(결재 요청도 유지되어 다음 시도에서 다시 쓴다).
    * `NeedsApproval`과 `Failed`는 휴지통 상태와 막힌 경로를 바꾸지 않는다(M5).
    * `last_etag`와 `entries`는 건드리지 않는다(`apply_batch`의 몫).
@@ -347,6 +380,19 @@ pub trait PathFilter: Send + Sync {
     fn evaluate(&self, ctx: &FilterContext<'_>) -> FilterDecision;
 }
 ```
+
+### 사용자 제외 규칙과 볼트 필터 (M7)
+`FilterContext`와 `PathFilter` 시그니처는 바꾸지 않는다. 볼트마다 `filter_preset`(기본 내장 필터 활성 여부)과 사용자 제외 규칙 목록(`vault_exclusions`)을 결합한 `VaultPathFilter`가 동작한다.
+* **규칙 검증·정규화 (`meari-core::builtin`):**
+  * 구분자는 `/`만 허용한다(`\` 거부). 빈 문자열, `/` 단독, 끝 `/`, 빈 구성 요소(`a//b`), `.`·`..` 구성 요소, NUL·제어 문자(`\r`, `\n` 포함), `**` 포함 패턴, 선행 `!` 패턴은 거부한다.
+  * 단일 정규형: 다중 구간 경로의 선행 `/`는 떼고 저장한다(`/project/build_out` → `project/build_out`). 단일 구간 루트 고정 경로(`/build_out`)만 선행 `/`를 유지한다. 선행 `!` 검사는 정규화 전후 모두 적용한다(`/!dir/file` 거부).
+  * 상한: 규칙 하나 최대 512바이트, 볼트당 최대 500개(`MAX_EXCLUSION_RULES`).
+* **매칭 규칙 (`IgnoreReason::UserExcluded`):**
+  * 파일·폴더를 구분하지 않는다(`is_dir` 미사용 — 삭제 감시 이벤트 일관성).
+  * 비교는 ASCII 대소문자 무시(`eq_ignore_ascii_case`, SQLite `COLLATE NOCASE`와 일치)이며, 각 구성 요소 안에서 `*`(0개 이상의 `/` 제외 문자)만 와일드카드로 지원한다.
+  * **경로 규칙**(`/` 포함): 선행 `/`를 뗀 상대 경로 구성 요소 배열이 대상 경로(`parent_dir` 구성 요소 + `name`)와 정확히 일치하거나 조상 접두어이면 제외한다.
+  * **이름 규칙**(`/` 없음): `parent_dir`의 모든 조상 구성 요소와 `name` 중 어느 하나라도 일치하면 제외한다.
+* **평가 순서:** 사용자 제외 규칙을 먼저 확인해 맞으면 `Ignore(UserExcluded)`를 반환한다. 아니면 `filter_preset == true`일 때만 내장 필터(`self.path_filter`)에 위임한다. 엔진 임시 파일(`.meari-*.tmp`)은 `PathFilter` 앞에서 항상 제외한다.
 
 ---
 
@@ -457,7 +503,8 @@ impl SyncEngine {
 
 ### 라운드 순서와 불변식
 1. **준비:** 기기 이름 검사(`check_name(device_name, NameRules::Windows)`, 실패하면 `InvalidDeviceName`) → 볼트 조회(없으면 `VaultNotFound`) → 원격 식별자 비교(다르면 `RemoteMismatch`, 아무것도 하지 않음) → 로컬 루트 확인(`RootMissing`).
-2. **세 쪽 수집:** 스캔(Local) → `list_entries`(Base) → 장부 `GET`(Remote, `MAX_MANIFEST_BYTES`로 읽기를 자름). 장부 `NotFound`는 그 볼트의 `last_etag`가 없고 Base도 비었을 때만 빈 장부로 본다. 그 밖의 `NotFound`는 `EmptyRemote` 승인 사유다.
+2. **세 쪽 수집:** 라운드 시작 시 `index`에서 해당 볼트의 `(filter_preset, list_exclusions)`를 한 번 읽어 라운드 스냅샷 필터(`VaultPathFilter`, `filter_preset`이 참일 때만 `self.path_filter`에 위임)를 구성한다(M7). 스캔(Local) → `list_entries`(Base) → 장부 `GET`(Remote, `MAX_MANIFEST_BYTES`로 읽기를 자름). 장부 `NotFound`는 그 볼트의 `last_etag`가 없고 Base도 비었을 때만 빈 장부로 본다. 그 밖의 `NotFound`는 `EmptyRemote` 승인 사유다.
+   * **디렉터리 선평가 (M7):** 로컬 스캐너(`scan.rs`)와 해제 정리(`cleanup.rs`)는 디렉터리 `read_dir` 전에 `marker_files: &[]`로 필터를 먼저 평가한다. 이미 이름·경로 규칙에 걸린 디렉터리는 열지 않고 `Filtered`로 빼므로, 권한이 없는 제외 폴더(`/lost+found` 등)가 `UnreadableDir`로 빠지지 않는다. 통과한 폴더만 `read_dir` 뒤 표식 파일로 한 번 더 평가한다.
    * **남은 엔진 임시 파일 지우기(M3-g):** 스캔 직후, 장부를 읽기 전에 앞선 라운드가 남긴 엔진 임시 파일을 지운다.
      * **대상:** 정확한 모양(`.meari-` + 영숫자 6자 + `.tmp`)의 일반 파일만이다. 심볼릭 링크와 폴더는 지우지 않는다. 조상 폴더가 모두 실제 폴더인지 지우기 직전에 다시 확인한다.
      * **실패와 기록:** 실패해도 라운드는 계속한다(debug 로그). 지운 개수는 info 한 줄이다.
@@ -465,10 +512,11 @@ impl SyncEngine {
      * **승인 라운드:** 판정 전이므로 승인을 기다리는 라운드에서도 지운다.
 3. **제외 집합:** 표식 파일(`pyvenv.cfg` 등)은 세 쪽의 합집합으로 판단한다. 다음 키를 **세 쪽 모두에서** 뺀 뒤 판정한다. 한쪽에서만 빼면 삭제로 판정되기 때문이다.
    * 엔진 임시 파일(이름이 `.meari-`로 시작하고 `.tmp`로 끝남, M3-g). 경로 필터를 묻기 전에 뺀다. 파일이면 해시하지 않고, 폴더면 내려가지 않는다. `skipped`에 넣지 않고 표식 파일로도 보지 않는다.
-   * 제외된 폴더의 하위, 내장 필터에 걸린 키.
-   * 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키.
+   * 제외된 폴더의 하위, 내장 필터·사용자 제외 규칙에 걸린 키(M7).
+   * 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키. 단, 필터로 이미 제외된 원격 키는 `InvalidName`·`CaseCollision` 검사에서 건너뛴다(M7, 제외 규칙으로 `Blocked` 이슈 해소).
    * 읽을 수 없는 폴더의 하위.
-   * `RoundControl.deferred`의 키와 그 하위(M3, `Deferred`로 보고). 미룬 키는 판정기가 보지 못하므로, 충돌 사본 이름이 미룬 키와 같아지는 충돌은 이번 라운드에서 하지 않는다(다음 라운드에서 다시 판정).
+   * `RoundControl.deferred`의 키와 그 하위(M3, `Deferred`로 보고).
+   * **제외된 형제·조상 보호 (M7):** 세 쪽에서 뺀 제외 키(`Exclusions.keys`)는 `SyncPlanInput.excluded_keys`로 판정기에 넘겨 충돌 사본 이름 점유(R5)와 조상 폴더 보호(R6·R11)에 반영한다. 또한 판정기가 만든 충돌 사본 이름이 `Exclusions`나 라운드 필터에 걸리면 그 충돌은 이번 라운드에서 실행하지 않고 보류한다(기존 미룬 키 충돌 보호의 확장).
 4. **판정과 승인:** `SyncPlanner`로 판정한다. Base가 있는데 Local이나 Remote가 0개면 빈 쪽 사유, `Hold`면 Hold 사유. 사유가 하나라도 있으면 토큰(사유 태그들 + 정렬된 영향 `EntryKey` 목록의 BLAKE3 앞 12 hex)을 계산하고, `accept_token`이 그 토큰과 같지 않으면 `NeedsApproval`로 끝낸다(동기화 대상·원격·인덱스 무변경. 2번의 엔진 임시 파일 정리는 예외). 같으면 이번 실행에 한해 모든 사유를 통과한다.
 5. **블롭 선행 업로드:** 업로드·충돌 사본의 블롭을 먼저 올린다. 업로드는
    * **건너뛰기 (M5에서 바꿈):** **이번 커밋 시도가 `If-Match`로 삼는 원격 장부**(그 시도의 `remote.manifest`의 파일 항목 ∪ 휴지통 전체, 장부가 없으면 빈 집합)가 이미 가리키는 해시만 올리지 않는다. 그 밖의 해시는 원격에 같은 블롭이 있어도(`head`로 보지 않고) 다시 올린다.
@@ -530,7 +578,7 @@ impl SyncEngine {
 pub struct SchedulerConfig { /* 아래 기본값 표의 시간들. Default = 표의 값 */ }
 
 pub enum Trigger { Startup, LocalChange, RemoteChange, Approval, HoldReleased,
-                   DeferralExpired, SafetyScan, Retry }
+                   DeferralExpired, SafetyScan, Retry, ExclusionsChanged } // M7: ExclusionsChanged
 
 pub struct RoundRequest {
     pub accept_token: Option<String>,     // 걸려 있는 결재 토큰
@@ -552,6 +600,7 @@ impl VaultScheduler {
     pub fn set_watching(&mut self, now: Instant, watching: bool);
     pub fn resumed(&mut self, now: Instant);                        // 절전에서 재개
     pub fn poll_now(&mut self, now: Instant);                       // M4: 밖에서 장부를 바꿈(휴지통 복원)
+    pub fn exclusions_changed(&mut self, now: Instant);             // M7: 제외 규칙 변경·exclude_path 결재(보류 지연·오류 대기 우회)
     pub fn is_held(&self) -> bool;
 }
 
@@ -594,7 +643,7 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
       * 표현할 수 없는 이름: `this name is not valid UTF-8 and cannot be synced; rename it`
       * `CaseCollision`: `another entry in this folder differs only in letter case; rename one of them`
       * `FileTooLarge`: `this file is larger than the sync limit (<size> bytes, limit <limit> bytes)`
-  * `NeedsApproval`은 `RoundRecord::NeedsApproval`이다. 대상은 첫 `Hold` 사유의 `summary_path`이고, 없으면 `""`(볼트 루트)다. 설명은 사유마다 `describe_approval_reason`을 `"; "`로 잇는다.
+  * `NeedsApproval`은 `RoundRecord::NeedsApproval`이다. 대상은 첫 `Hold` 사유의 `summary_path`이고, 없으면 `""`(볼트 루트)다. 설명은 사유마다 `describe_approval_reason`을 `"; "`로 잇는다. **`excludable` (M7):** `reasons`가 정확히 1개이고 `ApprovalReason::Hold { reason: HoldReason::MassCreate | HoldReason::MassUploadBytes, summary_path, .. }`이며, `summary_path`가 비어 있지 않고 `*`를 포함하지 않으며 W2 규칙 검증을 통과할 때만 `true`다(`MassDelete`·`EmptyLocal`·`EmptyRemote`·복합 사유는 `false`).
   * `Cancelled` 오류는 `None`이다(기록하지 않음).
   * 그 밖의 오류는 `Failed { message: 오류의 Display }`다.
 * **`describe_approval_reason`:** CLI 보고와 같은 문구다.
@@ -649,6 +698,8 @@ pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가
     pub safety_limits: SafetyThresholds,
     pub transfers: TransferLimits,      // 모든 볼트가 나눠 쓰는 전송 허가
     pub poll_requests: PollRequests,    // M4: 밖에서 볼트 루프의 장부 폴링을 깨운다
+    pub sync_requests: SyncRequests,    // M7: 제외 규칙 변경·exclude_path 뒤 볼트 라운드를 즉시 깨운다
+    pub filter_cache: VaultFilterCache, // M7: NotifySource와 HTTP·볼트 루프가 공유하는 볼트별 동적 필터 캐시
     pub removals: VaultRemovals,        // M6: 밖에서 감독자에게 볼트 해제를 맡긴다
     pub config: RuntimeConfig,
 }
@@ -656,6 +707,13 @@ pub struct DaemonContext {              // 한 데몬의 모든 볼트 루프가
 pub struct PollRequests { /* tokio broadcast 송신자 (볼트 id) */ }
 impl PollRequests {
     pub fn new() -> Self;                       // Default도 같다
+    pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
+}
+/// M7: 볼트 루프에 "제외 규칙이 바뀌었으니 지금 라운드를 다시 돌라"를 보낸다. 복제본끼리 같은 통로다
+#[derive(Clone, Debug, Default)]
+pub struct SyncRequests { /* tokio broadcast 송신자 (볼트 id) */ }
+impl SyncRequests {
+    pub fn new() -> Self;
     pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
 }
 /// M6: 감독자에게 보내는 해제 요청. 복제본끼리 같은 자리다. 감독자가 시작할 때 보내는 쪽을 붙이고,
@@ -732,7 +790,9 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
   * **폴링 요청(M4):** 시작할 때 `context.poll_requests`를 구독한다. 자기 볼트 id가 오면 `scheduler.poll_now`다. 놓친 요청이 있으면(`Lagged`) 자기 것일 수 있으므로 `poll_now`다. 통로가 닫히면 그 분기를 끈다.
     * 기다리는 중, 라운드 중, 밀린 기록 중에는 받는다(밀린 기록 중에는 표시만 하고, 폴링은 기록이 끝난 뒤다).
     * 장부 폴링(`HEAD`) 중에는 받지 않는다. 지금처럼 종료만 본다. 그동안 온 요청은 통로에 남았다가 폴링이 끝난 뒤 처리된다. 폴링 중에 받아 표시하면, 복원 전 장부를 읽었을 수 있는 그 폴링의 `poll_finished`가 표시를 지워 요청을 잃는다.
-  * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 폴링 요청 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
+  * **제외 규칙 변경 요청(`sync_requests`, M7):** 시작할 때 `context.sync_requests`를 구독한다. 자기 볼트 id가 오거나(`Lagged` 포함) 수신하면 `scheduler.exclusions_changed(now)`를 부른다. 대기 구간, 라운드 실행 중, 밀린 기록 중 모두 받으므로 라운드가 도는 도중에 규칙이 바뀌어도 끝난 즉시 새 스냅샷으로 한 라운드를 더 돈다.
+  * **감시자 필터 캐시 갱신(M7):** `NotifySource`는 `context.filter_cache`(`RwLock<HashMap<String, VaultFilterRules>>` 기반 `PathFilter`, 캐시에 없는 볼트는 `Allow` 폴백)를 쓴다. 데몬 기동, HTTP API의 규칙 변경·`exclude_path`, `VaultLoop`의 매 라운드 시작 시 캐시를 갱신하고, 볼트 해제 시 캐시에서 제거한다.
+  * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 제외 규칙 변경 요청 → 폴링 요청 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
   * **종료:**
     * 기다리는 중이면 곧바로 돌아온다. 폴링 중이면 버린다.
     * 라운드 중이면 그 라운드가 취소 규칙(engineering-rules §5.4)대로 끝나기를 기다리고, 기록한 뒤 돌아온다.
@@ -842,6 +902,7 @@ M6부터 "바꾸는 곳"의 인자는 상태 폴더의 `config.toml`로도 바�
    * **오류 대기:** 오류(일시·볼트 설정·잠금 바쁨) 뒤 재시도 시각 전에는 로컬 변경·원격 변경·안전 스캔·미룬 키 만료가 라운드를 시작하지 않는다. 그 트리거들은 재시도 라운드에 함께 실린다. 폴링은 오류 대기와 상관없이 계속한다. "곧 다시 시도"와 미룬 직후의 다시 돌기는 오류 대기가 아니다(다른 트리거를 막지 않는다).
    * **대기 시간 진행:** 일시 오류는 5초부터 두 배씩(최대 5분), 곧 다시 시도는 30초부터 두 배씩(최대 5분) 늘어난다. 볼트 설정 오류는 10분 고정이고 일시 오류의 진행을 바꾸지 않는다. `Completed`·`NeedsApproval`은 일시 오류의 진행을 처음으로 되돌린다. 곧 다시 시도는 `retry_soon`이 거짓인 `Completed`에서 처음으로 돌아간다.
    * **결재:** 새 결재(처음 보는 토큰)와 밖에서 풀린 보류는 오류 대기와 보류 간격을 건너뛰고 곧바로 라운드를 부른다. 같은 토큰이 다시 오면 새 트리거가 아니다(우편함이 5초마다 같은 요청을 보여 줘도 라운드가 몰리지 않는다). 걸린 결재 토큰은 그 뒤 모든 라운드의 `accept_token`이 된다. `Completed`나 다른 토큰의 `NeedsApproval`로 끝나면 지운다. 밖에서 풀린 보류(`hold_released`)도 지운다(그 이슈는 이미 닫혔다). 지울 때는 아직 돌지 않은 결재 트리거도 함께 지운다. 라운드가 도는 중에 도착한 결재가 지난 토큰으로 라운드를 부르지 않게 하려는 것이다.
+   * **제외 규칙 변경 (`exclusions_changed`, M7):** `Trigger::ExclusionsChanged`를 표시한다. `round_due_at`에서 `Startup`·`Approval`·`HoldReleased`와 마찬가지로 **`hold_replan_min`(30초)과 `error_retry_at`을 우회해 즉시 `now`를 반환**한다(사용자가 규칙을 바꿔 재판정을 요청했으므로 즉시 1회 실행; 계속 실패하면 오류 대기가 다시 잡힌다). 라운드가 도는 도중에 받은 표시도 유지되어 끝나면 바로 한 라운드 더 돈다.
    * **보류:** 보류 중에는 결재와 밖에서 풀림을 뺀 트리거가 마지막 판정 라운드가 끝난 뒤 30초가 지나야 라운드를 부른다. 결재가 걸려 있으면 그 라운드는 다시 판정이 아니라 결재 실행이므로 이 간격을 적용하지 않는다(오류 대기는 적용한다).
    * **폴링 결과:** 첫 라운드가 `Completed`·`NeedsApproval`로 끝나기 전에는 폴링 결과로 라운드를 부르지 않는다("본 ETag"가 아직 없다).
      * `Found(etag)`가 본 ETag와 다르면 원격 변경이다.
@@ -915,7 +976,7 @@ M6부터 "바꾸는 곳"의 인자는 상태 폴더의 `config.toml`로도 바�
      * 취소는 되돌릴 수 없으므로 그 루프는 결국 끝난다. 실제로 거둘 때까지 그 볼트는 "도는 중"으로 남아 중복 루프가 뜨지 않는다. 거둔 뒤에는 행이 남아 있으므로 다음 목록 읽기가 새 루프를 띄워 복구한다.
   4. 별도 작업에서 아래를 차례로 한다.
      * 볼트 잠금을 얻는다(위 "잠금"의 배타 잠금 규칙).
-     * 볼트 폴더에 남은 엔진 임시 파일(`.meari-*.tmp`)을 지운다. 해제 뒤에는 다음 라운드가 없으므로 여기서 해야 한다. 해싱하는 스캔을 쓰지 않고 이름만 훑으며, 폴더가 없으면 건너뛴다.
+     * 볼트 폴더에 남은 엔진 임시 파일(`.meari-*.tmp`)을 지운다. 해제 뒤에는 다음 라운드가 없으므로 여기서 해야 한다. 해싱하는 스캔을 쓰지 않고 이름만 훑으며, 폴더가 없으면 건너뛴다. `remove_vault` 직전에 해당 볼트의 `(filter_preset, list_exclusions)`로 라운드와 동일한 볼트 필터를 구성해 쓰므로 `filter_preset = false` 볼트의 `.git`·`node_modules` 안 임시 파일도 누락 없이 지우고, 디렉터리 `read_dir` 전에 표식 없는 필터를 먼저 평가한다(M7).
      * `remove_vault`로 행을 지운다.
      * 잠금이 바쁘거나(예: 바깥 `meari sync`) 데몬이 종료 중이면 행을 지우지 않고 실패(`503`)다. 잠금 파일(`locks/<id>.lock`)은 지우지 않는다(data-spec §5).
   5. 표시를 풀고, 원격이 다른 볼트로 기억해 둔 것도 지운 뒤 응답한다. 행을 지우기 전까지는 같은 id의 연결 요청이 `409 vault_conflict`다.

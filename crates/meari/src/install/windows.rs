@@ -43,7 +43,9 @@ pub(super) async fn install(
     .map_err(|error| format!("could not prepare Windows startup files: {error}"))??;
 
     // The tray uses DisplayName to detect registration, so publish the icon first.
+    // IconBackgroundColor = "0" keeps a transparent background behind the multicolor circle.
     set_string(registry, &source_key, "IconUri", icon_uri)?;
+    set_string(registry, &source_key, "IconBackgroundColor", "0")?;
     set_string(registry, &source_key, "DisplayName", APP_NAME)?;
     set_string(registry, RUN, APP_NAME, &command)?;
     let disabled = startup_disabled(registry)?;

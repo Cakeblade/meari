@@ -130,6 +130,10 @@ mod windows {
             Some(path_text(&icon)?)
         );
         assert_eq!(
+            string(registry, AUMID, "IconBackgroundColor")?.as_deref(),
+            Some("0")
+        );
+        assert_eq!(
             std::fs::read(&icon)?,
             icon_bytes()?,
             "the icon is the shipped PNG"
