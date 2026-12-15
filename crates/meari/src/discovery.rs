@@ -1,11 +1,17 @@
-//! Client-side lookup of the running daemon's HTTP port.
+//! Client-side discovery and HTTP setup for the running daemon.
 
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
-use meari_core::api::{DISCOVERY_FILE, HttpDiscovery};
+use meari_core::api::{DISCOVERY_FILE, HttpDiscovery, TOKEN_FILE};
 use meari_engine::lock::daemon_running;
+use reqwest::Client;
+use reqwest::header::HeaderValue;
+
+use crate::CommandResult;
+use crate::web::ApiToken;
 
 /// Reads the daemon's discovery file if it is stable across a daemon lock check.
 /// This performs blocking I/O and creates no files or directories.
@@ -33,4 +39,44 @@ fn read_discovery(path: &Path) -> io::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn read_daemon(state_dir: &Path) -> CommandResult<Option<(u16, ApiToken)>> {
+    let daemon = discover(state_dir).map_err(|error| {
+        format!(
+            "could not discover the daemon from {}: {error}",
+            state_dir.join(DISCOVERY_FILE).display()
+        )
+    })?;
+    let Some(daemon) = daemon else {
+        return Ok(None);
+    };
+
+    let path = state_dir.join(TOKEN_FILE);
+    let text = fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "could not read the API token from {}: {error}",
+            path.display()
+        )
+    })?;
+    let token =
+        ApiToken::parse(&text).map_err(|_| format!("invalid API token in {}", path.display()))?;
+    Ok(Some((daemon.port, token)))
+}
+
+pub(super) fn http_client(timeout: Duration) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        // Sending the token again after a connection error requires fresh discovery.
+        .retry(reqwest::retry::never())
+        .build()
+}
+
+pub(super) fn token_header(token: &ApiToken) -> CommandResult<HeaderValue> {
+    let mut header = HeaderValue::from_str(token.expose())
+        .map_err(|_| "could not encode the API token header".to_owned())?;
+    header.set_sensitive(true);
+    Ok(header)
 }

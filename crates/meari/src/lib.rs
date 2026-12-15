@@ -65,8 +65,9 @@ pub trait Host {
     /// Builds the object store used by commands that access the remote directly.
     fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
 
-    /// Resolves when `meari daemon` or `meari gc` should stop: Ctrl+C or Ctrl+Break on Windows
-    /// (also closing the console, logging off, or shutting down), SIGINT or SIGTERM on Linux.
+    /// Resolves when `meari daemon`, `meari gc`, or a direct `meari vault remove` should stop:
+    /// Ctrl+C or Ctrl+Break on Windows (also closing the console, logging off, or shutting down),
+    /// SIGINT or SIGTERM on Linux.
     /// The default never resolves.
     fn shutdown_signal(&self) -> ShutdownSignal {
         Box::pin(std::future::pending())
@@ -199,6 +200,9 @@ async fn execute(cli: Cli, host: &dyn Host, stdout: &mut dyn Write) -> CommandRe
             VaultCommand::Add(input) => vault::add(host, state_dir, input, stdout).await?,
             VaultCommand::List => vault::list(host, state_dir, stdout).await?,
             VaultCommand::Remote => vault::remote(host, state_dir, stdout).await?,
+            VaultCommand::Remove { vault_id } => {
+                vault::remove(host, state_dir, &vault_id, stdout).await?;
+            }
         },
         Command::Sync { vault_id, accept } => {
             let report = sync::once(host, state_dir, &vault_id, accept).await?;

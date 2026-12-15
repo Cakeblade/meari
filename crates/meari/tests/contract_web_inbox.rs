@@ -12,7 +12,7 @@ use axum::http::{Response, StatusCode};
 use meari_core::api::{
     ApiErrorCode, InboxAction, InboxIssueDto, InboxListResponse, ResolveIssueResponse,
 };
-use meari_core::index::{IssueInbox as _, IssueKind, IssueResolution, StateIndex as _};
+use meari_core::index::{IssueInbox as _, IssueKind, IssueResolution};
 use serde_json::json;
 
 use web_support::{
@@ -424,32 +424,10 @@ async fn other_methods_on_inbox_paths_are_405() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Deferred paths and shutdown (frontend §5③, §2①)
+// Shutdown (frontend §2①)
 
-// M6-b-01a: the remote vault listing is no longer deferred; disconnecting is until M6-b-01b.
-#[tokio::test]
-async fn deferred_paths_are_501() -> TestResult {
-    let web = Web::start()?;
-    web.vault("papers")?;
-    for vault in ["papers", "unknown"] {
-        let response = web
-            .send(request(
-                "DELETE",
-                &format!("/api/v1/vaults/{vault}"),
-                &api(),
-            )?)
-            .await?;
-        expect_error(
-            response,
-            StatusCode::NOT_IMPLEMENTED,
-            ApiErrorCode::NotImplemented,
-        )
-        .await?;
-    }
-    assert!(web.index.get_vault("papers")?.is_some(), "still connected");
-    Ok(())
-}
-
+// M6-b-01b: the paths deferred to M6 (the remote vault listing and disconnecting a vault) are
+// implemented; contract_web_remote_vaults.rs and contract_web_vault_remove.rs cover them.
 #[tokio::test]
 async fn after_shutdown_inbox_writes_are_503_and_reads_still_work() -> TestResult {
     let web = Web::start()?;

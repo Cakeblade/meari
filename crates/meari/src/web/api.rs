@@ -1,4 +1,4 @@
-//! Token-authenticated daemon control and deferred endpoints.
+//! Token-authenticated daemon control.
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use axum::response::{IntoResponse as _, Response};
 use meari_core::api::{ApiErrorCode, SessionCodeResponse};
 
 use super::WebState;
-use super::errors::{self, ApiFailure};
+use super::errors;
 use super::sessions::CODE_LIFETIME;
 
 pub(super) async fn issue_code(State(state): State<Arc<WebState>>) -> Response {
@@ -22,13 +22,6 @@ pub(super) async fn issue_code(State(state): State<Arc<WebState>>) -> Response {
 pub(super) async fn shutdown(State(state): State<Arc<WebState>>) -> StatusCode {
     state.context.shutdown.cancel();
     StatusCode::ACCEPTED
-}
-
-pub(super) async fn disconnect_vault() -> ApiFailure {
-    ApiFailure::new(
-        ApiErrorCode::NotImplemented,
-        "Disconnecting a vault is not implemented.",
-    )
 }
 
 fn session_code(state: &WebState) -> Result<SessionCodeResponse, ApiErrorCode> {

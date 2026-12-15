@@ -256,6 +256,8 @@ pub(super) enum VaultCommand {
     List,
     /// List the vaults in the bucket.
     Remote,
+    #[command(about = "Disconnect a vault from this device (its folder and the remote are kept).")]
+    Remove { vault_id: String },
 }
 
 #[derive(Args)]

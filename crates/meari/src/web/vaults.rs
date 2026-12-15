@@ -13,6 +13,7 @@ use meari_core::api::{
 };
 use meari_core::index::{InboxIssue, IssueKind, VaultRecord, VaultState};
 use meari_core::storage::StorageError;
+use meari_engine::daemon::runtime::RemoveVaultError;
 use meari_engine::lock::vault_locked;
 
 use crate::paths::StatePathError;
@@ -20,7 +21,7 @@ use crate::rules::remote::remote_vaults;
 use crate::rules::vault::{self as rules, RegisterError, VaultPathError};
 
 use super::errors::ApiFailure;
-use super::extract::ApiJson;
+use super::extract::{ApiJson, ApiPath};
 use super::inbox::read_issues;
 use super::{WebContext, WebState};
 
@@ -222,12 +223,7 @@ fn register_vault(
     context: &WebContext,
     request: &ConnectVaultRequest,
 ) -> Result<VaultStatusDto, ApiFailure> {
-    rules::validate_id(&request.vault_id).map_err(|_| {
-        ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "The vault ID must use 1 to 64 characters from a-z, 0-9, _ and -.",
-        )
-    })?;
+    validate_id(&request.vault_id)?;
     let path = Path::new(&request.local_path);
     if !path.is_absolute() {
         return Err(ApiFailure::new(
@@ -296,6 +292,61 @@ fn registration_error(error: &RegisterError) -> ApiFailure {
         RegisterError::Index(_) => (
             ApiErrorCode::Internal,
             "The state database could not register the vault.",
+        ),
+    };
+    ApiFailure::new(code, message)
+}
+
+pub(super) async fn disconnect(
+    State(state): State<Arc<WebState>>,
+    ApiPath(vault_id): ApiPath<String>,
+) -> Result<StatusCode, ApiFailure> {
+    validate_id(&vault_id)?;
+    state
+        .context
+        .daemon
+        .removals
+        .remove(&vault_id)
+        .await
+        .map_err(|error| removal_error(&error))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_id(vault_id: &str) -> Result<(), ApiFailure> {
+    rules::validate_id(vault_id).map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "The vault ID must use 1 to 64 characters from a-z, 0-9, _ and -.",
+        )
+    })
+}
+
+fn removal_error(error: &RemoveVaultError) -> ApiFailure {
+    let (code, message) = match error {
+        RemoveVaultError::NotFound(_) => (ApiErrorCode::NotFound, "The vault is not registered."),
+        RemoveVaultError::LoopDidNotStop(_) => (
+            ApiErrorCode::Unavailable,
+            "The vault's sync did not stop in time. Try again.",
+        ),
+        RemoveVaultError::LockBusy(_) => (
+            ApiErrorCode::Unavailable,
+            "The vault is in use by another meari process. Try again.",
+        ),
+        RemoveVaultError::InProgress(_) => (
+            ApiErrorCode::Unavailable,
+            "The vault is already being disconnected. Try again later.",
+        ),
+        RemoveVaultError::ShuttingDown => (
+            ApiErrorCode::Unavailable,
+            "The daemon is shutting down. Try again after it restarts.",
+        ),
+        RemoveVaultError::Lock(_) => (
+            ApiErrorCode::Internal,
+            "The vault lock could not be acquired.",
+        ),
+        RemoveVaultError::Index(_) => (
+            ApiErrorCode::Internal,
+            "The vault registration could not be removed.",
         ),
     };
     ApiFailure::new(code, message)
