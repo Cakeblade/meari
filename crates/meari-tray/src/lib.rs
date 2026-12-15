@@ -18,6 +18,6 @@ pub use daemon::{
     TrayLock, TrayLockError, daemon_args, daemon_program, daemon_running, discover, lock_tray,
 };
 pub use icon::{ICON_SIZE, icon_rgba};
-pub use model::{TrayModel, TrayState, View, new_issue_message, tray_state};
+pub use model::{TrayModel, TrayState, View, new_issue_message, notification_app_id, tray_state};
 #[cfg(windows)]
 pub use start::{StartOutcome, start_daemon};

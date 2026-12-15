@@ -15,14 +15,18 @@ use meari_storage::s3::{S3Config, S3ObjectStore};
 use tracing_subscriber::EnvFilter;
 
 mod args;
+mod atomic_file;
 mod daemon;
 mod dashboard;
 pub mod discovery;
 mod gc;
 mod inbox;
 mod inspect;
+mod install;
 pub mod log_file;
 mod paths;
+#[cfg(windows)]
+mod registry;
 mod report;
 mod rules;
 mod settings;
@@ -55,6 +59,29 @@ pub type ShutdownSignal = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Resolves once the browser was asked to open an address (`meari dashboard`).
 pub type BrowserOpening = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'static>>;
+
+/// A registry value `meari install` reads or writes (M6-d).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryValue {
+    /// `REG_SZ` (reading also accepts `REG_EXPAND_SZ`, unexpanded).
+    String(String),
+    /// `REG_BINARY`.
+    Binary(Vec<u8>),
+}
+
+/// The current user's registry (`HKCU`). Keys are paths relative to it (`Software\…`), compared
+/// without regard to case as Windows does. Missing keys and values are not errors.
+pub trait UserRegistry {
+    /// The value, or `None` when the key or the value does not exist.
+    fn get(&self, key: &str, name: &str) -> io::Result<Option<RegistryValue>>;
+    /// Writes the value, creating the key and its parents.
+    fn set(&self, key: &str, name: &str, value: &RegistryValue) -> io::Result<()>;
+    /// Deletes the value; succeeds when the key or the value does not exist.
+    fn delete_value(&self, key: &str, name: &str) -> io::Result<()>;
+    /// Deletes the key with everything under it; succeeds when it does not exist. An empty
+    /// path is refused.
+    fn delete_key(&self, key: &str) -> io::Result<()>;
+}
 
 /// What the command line needs from its surroundings: environment variables, a way to reach
 /// the remote store, the stop signal, and logging. Tests substitute them.
@@ -102,6 +129,17 @@ pub trait Host {
     /// `None` is end of input. The default is end of input.
     fn read_stdin_line(&self) -> io::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// The current user's registry (`meari install`). `None` where there is none; the default.
+    fn user_registry(&self) -> Option<&dyn UserRegistry> {
+        None
+    }
+
+    /// The running meari executable (`std::env::current_exe` in the real binary). The default
+    /// is `Unsupported`, for hosts that never install.
+    fn current_exe(&self) -> io::Result<std::path::PathBuf> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Opens `url` in the default browser (`meari dashboard`). The default refuses, so a host
@@ -177,6 +215,15 @@ impl Host for SystemHost {
         let mut line = String::new();
         let bytes = io::stdin().read_line(&mut line)?;
         Ok((bytes != 0).then_some(line))
+    }
+
+    #[cfg(windows)]
+    fn user_registry(&self) -> Option<&dyn UserRegistry> {
+        Some(&registry::CurrentUserRegistry)
+    }
+
+    fn current_exe(&self) -> io::Result<PathBuf> {
+        std::env::current_exe()
     }
 
     fn open_browser(&self, url: String) -> BrowserOpening {
@@ -258,6 +305,8 @@ async fn execute(
         Command::Gc(input) => return gc::run(host, state_dir, &input, stdout).await,
         Command::Setup(input) => settings::setup(host, state_dir, input, stdout).await?,
         Command::Config => settings::show(host, state_dir, stdout).await?,
+        Command::Install => Box::pin(install::install(host, state_dir, stdout)).await?,
+        Command::Uninstall => install::uninstall(host, state_dir, stdout).await?,
         Command::Dashboard { no_open } => dashboard::run(host, state_dir, no_open, stdout).await?,
         Command::Status => status::run(host, state_dir, stdout).await?,
         Command::Inbox(input) => inbox::run(host, state_dir, input, stdout).await?,

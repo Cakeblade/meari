@@ -67,6 +67,9 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.26"
+# HKCU registry for meari install and the tray's notification id (M6-d); 0.6 shares the
+# windows-result and windows-strings already in the tree. Windows only.
+windows-registry = "0.6.1"
 zstd = "0.13"
 
 [workspace.lints.rust]

@@ -25,6 +25,7 @@ open.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }
 tao.workspace = true
 tray-icon.workspace = true
+windows-registry.workspace = true
 
 # The tray's discovery copies the daemon lock check; the tests cross-check it with the engine's
 # own lock (docs/plans/M4.md M4-f). Test-only, so the resident tray never links the engine.

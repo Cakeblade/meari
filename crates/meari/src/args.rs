@@ -73,6 +73,10 @@ pub(super) enum Command {
     Setup(Setup),
     /// Show the effective settings and where they came from.
     Config,
+    #[command(about = "Start Meari at logon and register its notifications.")]
+    Install,
+    #[command(about = "Undo meari install.")]
+    Uninstall,
     /// Start the background sync daemon.
     Daemon(Daemon),
     /// Run one remote garbage collection now (ignores the daily cooldown).

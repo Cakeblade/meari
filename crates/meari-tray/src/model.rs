@@ -1,4 +1,4 @@
-use meari_core::api::{DaemonState, DaemonStatusResponse, VaultStatusDto};
+use meari_core::api::{APP_USER_MODEL_ID, DaemonState, DaemonStatusResponse, VaultStatusDto};
 
 const TOOLTIP_LIMIT: usize = 127;
 const VAULT_ERROR_LIMIT: usize = 2;
@@ -157,4 +157,13 @@ pub fn new_issue_message(count: u64) -> (String, String) {
         format!("Meari: {count} new {noun}"),
         format!("Open the dashboard to review the {noun}."),
     )
+}
+
+/// The app id for a notification, given the registered `DisplayName` (None when absent).
+pub fn notification_app_id(display_name: Option<&str>) -> Option<&'static str> {
+    if display_name?.trim().is_empty() {
+        None
+    } else {
+        Some(APP_USER_MODEL_ID)
+    }
 }

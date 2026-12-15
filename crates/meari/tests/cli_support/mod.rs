@@ -2,13 +2,15 @@
 //! environment and a shared in-memory store, so two "devices" are two state folders and two
 //! vault folders, and helpers that run `meari::run` in-process.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meari::{BrowserOpening, EXIT_ERROR, EXIT_OK, Host, ShutdownSignal};
+use meari::{
+    BrowserOpening, EXIT_ERROR, EXIT_OK, Host, RegistryValue, ShutdownSignal, UserRegistry,
+};
 use meari_core::model::{join_rel_path, manifest_object_key};
 use meari_core::storage::{ManifestCodec as _, ObjectStore, StorageError};
 use meari_index::sqlite::SqliteStateIndex;
@@ -48,6 +50,105 @@ pub struct Input {
     pub secrets: Vec<Option<String>>,
     /// Everything piped to standard input when it is not a terminal.
     pub piped: String,
+    /// The registry `meari install` sees (M6-d); `None` is a host without one.
+    pub registry: Option<Arc<FakeRegistry>>,
+    /// What `Host::current_exe` returns (M6-d); `None` is `Unsupported`.
+    pub exe: Option<PathBuf>,
+}
+
+/// An in-memory `HKCU`: key paths and value names compare without regard to case, as in
+/// Windows, and deleting a key deletes the keys under it (`key\…`) but not its siblings.
+#[derive(Debug, Default)]
+pub struct FakeRegistry {
+    /// `(lower-case key, lower-case name)` -> value.
+    values: Mutex<BTreeMap<(String, String), RegistryValue>>,
+    /// Lower-case paths of keys that exist (with their parents).
+    keys: Mutex<BTreeSet<String>>,
+}
+
+impl FakeRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Every value as `(key, name, value)`, keys and names lower-cased.
+    pub fn dump(&self) -> Vec<(String, String, RegistryValue)> {
+        self.values
+            .lock()
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|((key, name), value)| (key.clone(), name.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn key_exists(&self, key: &str) -> bool {
+        self.keys
+            .lock()
+            .is_ok_and(|keys| keys.contains(&key.to_lowercase()))
+    }
+
+    fn poisoned() -> std::io::Error {
+        std::io::Error::other("poisoned")
+    }
+}
+
+impl UserRegistry for FakeRegistry {
+    fn get(&self, key: &str, name: &str) -> std::io::Result<Option<RegistryValue>> {
+        let values = self.values.lock().map_err(|_| Self::poisoned())?;
+        Ok(values
+            .get(&(key.to_lowercase(), name.to_lowercase()))
+            .cloned())
+    }
+
+    fn set(&self, key: &str, name: &str, value: &RegistryValue) -> std::io::Result<()> {
+        if key.is_empty() {
+            return Err(std::io::Error::other("empty key path"));
+        }
+        let key = key.to_lowercase();
+        let mut keys = self.keys.lock().map_err(|_| Self::poisoned())?;
+        let mut path = String::new();
+        for part in key.split('\\') {
+            if !path.is_empty() {
+                path.push('\\');
+            }
+            path.push_str(part);
+            keys.insert(path.clone());
+        }
+        self.values
+            .lock()
+            .map_err(|_| Self::poisoned())?
+            .insert((key, name.to_lowercase()), value.clone());
+        Ok(())
+    }
+
+    fn delete_value(&self, key: &str, name: &str) -> std::io::Result<()> {
+        self.values
+            .lock()
+            .map_err(|_| Self::poisoned())?
+            .remove(&(key.to_lowercase(), name.to_lowercase()));
+        Ok(())
+    }
+
+    fn delete_key(&self, key: &str) -> std::io::Result<()> {
+        if key.is_empty() {
+            return Err(std::io::Error::other("refusing to delete HKCU itself"));
+        }
+        let key = key.to_lowercase();
+        let below = format!("{key}\\");
+        let inside = |path: &str| path == key || path.starts_with(&below);
+        self.keys
+            .lock()
+            .map_err(|_| Self::poisoned())?
+            .retain(|path| !inside(path));
+        self.values
+            .lock()
+            .map_err(|_| Self::poisoned())?
+            .retain(|(path, _), _| !inside(path));
+        Ok(())
+    }
 }
 
 impl Input {
@@ -65,7 +166,7 @@ impl Input {
             terminal: true,
             lines: lines.iter().map(|line| line.map(str::to_owned)).collect(),
             secrets: secrets.iter().map(|line| line.map(str::to_owned)).collect(),
-            piped: String::new(),
+            ..Self::default()
         }
     }
 }
@@ -89,6 +190,8 @@ pub struct FakeHost {
     pub piped: Mutex<VecDeque<String>>,
     /// Every prompt shown, as `line: <text>` or `secret: <text>`, in order.
     pub prompts: Mutex<Vec<String>>,
+    pub registry: Option<Arc<FakeRegistry>>,
+    pub exe: Option<PathBuf>,
 }
 
 impl FakeHost {
@@ -148,6 +251,18 @@ impl Host for FakeHost {
 
     fn stdin_is_terminal(&self) -> bool {
         self.terminal
+    }
+
+    fn user_registry(&self) -> Option<&dyn UserRegistry> {
+        self.registry
+            .as_deref()
+            .map(|registry| registry as &dyn UserRegistry)
+    }
+
+    fn current_exe(&self) -> std::io::Result<PathBuf> {
+        self.exe
+            .clone()
+            .ok_or_else(|| std::io::ErrorKind::Unsupported.into())
     }
 
     fn prompt_line(&self, prompt: &str) -> std::io::Result<Option<String>> {
@@ -298,6 +413,8 @@ async fn run_host(
         secrets: Mutex::new(input.secrets.into()),
         piped: Mutex::new(piped),
         prompts: Mutex::new(Vec::new()),
+        registry: input.registry,
+        exe: input.exe,
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -409,6 +526,8 @@ pub struct Device {
     pub vault: tempfile::TempDir,
     pub store: Arc<InMemoryObjectStore>,
     pub vars: HashMap<String, OsString>,
+    /// This device's registry for `meari install` (M6-d).
+    pub registry: Arc<FakeRegistry>,
 }
 
 impl Device {
@@ -418,7 +537,23 @@ impl Device {
             vault: tempfile::tempdir()?,
             store: Arc::clone(store),
             vars: sync_vars(name),
+            registry: FakeRegistry::new(),
         })
+    }
+
+    /// Runs with this device's registry and `exe` as the running meari executable.
+    pub async fn run_installed(
+        &self,
+        changes: &[(&str, Option<&str>)],
+        args: &[&str],
+        exe: &Path,
+    ) -> TestResult<Output> {
+        let input = Input {
+            registry: Some(Arc::clone(&self.registry)),
+            exe: Some(exe.to_owned()),
+            ..Input::default()
+        };
+        self.run_input(changes, args, input).await
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -471,7 +606,14 @@ impl Device {
                 }
             }
         }
-        run_meari_input(&self.store, vars, state_args(self.state_dir(), args), input).await
+        // Boxed: the command future is large and the callers await it inside other futures.
+        Box::pin(run_meari_input(
+            &self.store,
+            vars,
+            state_args(self.state_dir(), args),
+            input,
+        ))
+        .await
     }
 
     pub async fn add(&self) -> TestResult {

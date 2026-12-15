@@ -245,6 +245,7 @@ GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에�
 ├── api.token                              로컬 제어 API 토큰 (M4)
 ├── config.toml                            설정 (M6, 사람이 고침, 없어도 됨)
 ├── credentials                            원격 접근 키 한 쌍 (M6, 비밀값)
+├── meari.png                              Windows 알림 아이콘 (M6, `meari install`이 씀, `uninstall`이 지움)
 ├── http.json                              데몬의 HTTP 발견 파일 (M4, 데몬이 도는 동안)
 └── daemon.log                             트레이가 띄운 데몬의 로그 (M4)
 ```

@@ -144,6 +144,8 @@
      * [완료] M6-c 설정: 설계 v2 승인(2026-12-15, Z1: `setup`은 `toml`의 값 바이트 위치로 `config.toml`을 고침). c-01 읽기·합치기·`meari config`(`high`), c-02 `meari setup`(`high`).
        * c-01 완료: `settings` 모듈, 일곱 명령 연결, clap 기본값 제거, 로그 순서, `meari config`. 시험 788개(Windows). 개발 빌드 디버그 정보를 `line-tables-only`로 줄임(사용자 결정, 캐시 33 → 7 GB). 결과는 plans/M6.md "M6-c-01 진행 결과".
        * c-02 완료: `meari setup`(대본 입력, 연결 시험, 원자적 저장, Z1 주석 보존 고치기, 알림 셋). 시험 Windows 803개, WSL 798개. usage.md §1·§2, data-spec §5 고침. 결과는 plans/M6.md "M6-c-02 진행 결과". **M6-c 완료.**
+     * [완료] M6-d 설치와 알림 출처: 설계 v2 승인(2026-12-15, Z2 아이콘 PNG를 저장소에, Z3 `meari-core::api::APP_USER_MODEL_ID` 계약 추가). d-01 `meari install`·`uninstall`(`high`), d-02 트레이 앱 id.
+       * d-01·d-02 완료: `meari install`·`uninstall`(Windows Run 값·알림 출처 키·아이콘, Linux systemd 유닛), 트레이는 등록이 있을 때만 앱 id. 시험 Windows 813개, WSL 804개, `systemd-analyze verify` 통과. usage.md §2·§6 고침. 결과는 plans/M6.md "M6-d 진행 결과". **M6-d 완료.**
 
 ---
 

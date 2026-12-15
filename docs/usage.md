@@ -1,4 +1,4 @@
-# Meari 사용 안내 (M6-c 기준: 웹 대시보드, Windows 트레이, 원격 정리, 원격 볼트 목록과 해제, 설정 파일)
+# Meari 사용 안내 (M6-d 기준: 웹 대시보드, Windows 트레이, 원격 정리, 원격 볼트 목록과 해제, 설정 파일, 설치 등록)
 
 `meari` 명령줄 하나로 볼트를 등록하고, 한 번 동기화하거나, 데몬으로 계속 동기화한다. 데몬이 돌 때는 브라우저 대시보드로 이슈를 결재하고, 볼트를 둘러보고, 원격 휴지통에서 되살린다. 이 문서는 사용자용이다. 설계 규칙은 [modules/daemon/interface.md](./modules/daemon/interface.md)에 있다.
 
@@ -42,6 +42,8 @@ meari setup
 |---|---|
 | `meari setup [--device-name] [--endpoint] [--bucket] [--access-key-id] [--region] [--allow-http] [--no-check]` | 원격·기기 이름·접근 키를 상태 폴더의 `config.toml`·`credentials`에 저장한다(§1) |
 | `meari config` | 키마다 지금 쓰일 값과 출처(§1) |
+| `meari install` | 로그온 자동 시작과 알림 출처를 등록한다(Windows 레지스트리, Linux systemd 사용자 유닛, §6) |
+| `meari uninstall` | `meari install`이 쓴 것만 지운다(§6) |
 | `meari vault add <id> <폴더> [--endpoint] [--bucket]` | 폴더를 볼트로 등록한다. id는 `a-z 0-9 _ -` 1~64자 |
 | `meari vault list` | 등록된 볼트 |
 | `meari vault remote` | 버킷에 있는 볼트(id, 마지막 변경 UTC, 장부 크기, 이 기기 폴더 또는 `-`). 데몬 없이 원격을 바로 읽는다 |
@@ -156,31 +158,19 @@ meari setup
 데몬은 앞에서 도는 프로그램이다. 서비스 관리자로 띄운다.
 
 ### Linux (systemd 사용자 유닛)
-`~/.config/meari/env`(권한 600)에 환경 변수를 `이름=값` 줄로 적는다. 그다음 `~/.config/systemd/user/meari.service`를 만든다.
-```ini
-[Unit]
-Description=Meari sync daemon
-After=network-online.target
-
-[Service]
-EnvironmentFile=%h/.config/meari/env
-# glibc 할당기가 라운드 뒤 메모리를 OS에 돌려주게 한다(§3 메모리)
-Environment=MALLOC_ARENA_MAX=2
-Environment=MALLOC_MMAP_THRESHOLD_=131072
-Environment=MALLOC_TRIM_THRESHOLD_=131072
-ExecStart=%h/.cargo/bin/meari daemon
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=default.target
-```
+먼저 `meari setup`으로 설정을 저장한 뒤:
 ```sh
+meari install                       # ~/.config/systemd/user/meari.service를 쓴다
 systemctl --user daemon-reload
 systemctl --user enable --now meari
 journalctl --user -u meari -f      # 로그
 loginctl enable-linger "$USER"     # 로그인하지 않아도 돌게 하려면
 ```
+- 유닛에는 지금 `meari`의 경로, 기본값이 아닌 상태 폴더(`--state-dir`, `MEARI_STATE_DIR`), 아래 할당기 설정이 들어간다. 비밀값은 넣지 않는다. 설정은 상태 폴더의 `config.toml`·`credentials`에서 읽는다(§1).
+- `meari install`은 자기가 쓴 표시(`# Written by meari install …`)가 있는 유닛만 덮어쓴다. 직접 쓴 유닛이나 `systemctl --user mask`로 막은 유닛은 건드리지 않는다.
+- 끄고 지우기: `systemctl --user disable --now meari` 다음 `meari uninstall`.
+- **옛 방법에서 옮길 때:** 손으로 쓴 `meari.service`와 `~/.config/meari/env`는 지우고(`EnvironmentFile`은 더 쓰지 않는다), `meari setup`으로 값을 옮긴다.
+
 `systemctl --user stop meari`는 SIGTERM을 보낸다. 데몬은 도는 라운드를 안전한 지점에서 멈춘다. 받는 중인 파일도 중간에서 멈추고 반쯤 받은 임시 파일을 지운다. 보통 몇 초, 늦어도 30초 안에 끝난다.
 
 **할당기 설정:**
@@ -194,23 +184,28 @@ loginctl enable-linger "$USER"     # 로그인하지 않아도 돌게 하려면
 - **설정이 없을 때:** 동작은 같지만, 큰 볼트의 라운드 뒤에도 메모리를 쥐고 있다(§3).
 - **Windows:** 할당기가 스스로 돌려주므로 따로 할 것이 없다.
 
-### Windows (트레이와 작업 스케줄러)
+### Windows (트레이)
 `meari-tray`는 알림 영역의 아이콘이다. 데몬을 콘솔 창 없이 띄우고 끄며, 상태와 새 이슈를 보이고, 대시보드를 연다.
 - **설치:** `cargo install --path crates/meari-tray`로 `meari.exe`와 같은 폴더(`%USERPROFILE%\.cargo\bin`)에 둔다. 트레이는 자기 옆의 `meari.exe`를, 없으면 PATH의 `meari`를 띄운다.
 - **인자:** `--state-dir <폴더>`(CLI와 같은 규칙), `--start-daemon`(뜰 때 데몬이 꺼져 있으면 띄운다). 트레이는 상태 폴더마다 하나만 뜬다. 두 번째는 조용히 끝난다.
 
-**로그온 때 띄우기.** 비밀값은 사용자 환경 변수로 둔다. 로그온할 때 트레이를 `--start-daemon`으로 띄우는 작업을 만든다. 트레이가 데몬을 콘솔 창 없이 띄운다.
+**로그온 때 띄우기.** `meari setup`으로 설정을 저장한 뒤:
 ```powershell
-$tray     = "$env:USERPROFILE\.cargo\bin\meari-tray.exe"
-$me       = "$env:USERDOMAIN\$env:USERNAME"
-$action   = New-ScheduledTaskAction -Execute $tray -Argument "--start-daemon"
-$logon    = New-ScheduledTaskTrigger -AtLogOn -User $me
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$user     = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName "Meari tray" -Action $action -Trigger $logon -Settings $settings -Principal $user
+meari install
 ```
-- **설정을 꼭 준다.** 설정이 없으면 작업 스케줄러가 작업을 72시간 뒤에 끝내고, 배터리로는 시작하지 않으며, 배터리로 바뀌면 멈춘다.
-- **옛 데몬 작업이 있으면 먼저 지운다:** `Unregister-ScheduledTask -TaskName "Meari daemon"`. 둘이 함께 뜨면 늦은 쪽 데몬이 잠금 때문에 끝나고, 트레이가 시작 실패 알림을 띄운다(먼저 뜬 데몬은 그대로 돈다).
+- 사용자 레지스트리(관리자 권한 필요 없음)에 두 가지를 쓴다.
+  - 로그온 자동 시작: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`의 `Meari` = `"…\meari-tray.exe" --start-daemon`(기본값이 아닌 상태 폴더면 `--state-dir`도).
+  - 알림 출처: 알림이 "Meari"와 초록 아이콘으로 보인다(아이콘은 상태 폴더의 `meari.png`).
+- 다음 로그온부터 뜬다. 지금 띄우려면 `meari install`이 알려 주는 명령(`meari-tray --start-daemon`)을 실행한다.
+- Windows 설정 > 앱 > 시작 앱에서 Meari를 끄고 켤 수 있다. 꺼 두었으면 `meari install`은 그대로 두고 알려 준다.
+- 상태 폴더가 여럿이어도 자동 시작은 하나다. 마지막 `meari install`이 이기고, 바뀌면 옛 명령을 알려 준다.
+- 지우기: `meari uninstall`(돌고 있는 트레이와 데몬은 끄지 않는다. 트레이 메뉴로 끈다). 알림 출처는 바로 "Windows PowerShell"로 돌아간다.
+- **옛 작업 스케줄러 작업에서 옮길 때:** 예전에 만든 작업이 있으면 지운다.
+  ```powershell
+  Unregister-ScheduledTask -TaskName "Meari tray"
+  Unregister-ScheduledTask -TaskName "Meari daemon"
+  ```
+  함께 떠도 트레이는 하나만 남지만, 늦게 뜬 데몬은 잠금 때문에 끝나고 시작 실패 알림이 뜬다.
 - 데몬 로그는 상태 폴더의 `daemon.log`다.
 
 **트레이 쓰기.**
@@ -218,21 +213,15 @@ Register-ScheduledTask -TaskName "Meari tray" -Action $action -Trigger $logon -S
   - 처음에는 작업 표시줄의 숨겨진 아이콘(`^`) 안에 있을 수 있다. 끌어내 두면 보기 쉽다.
 - **왼쪽 클릭**은 대시보드를 연다. **오른쪽 클릭** 메뉴는 `Open dashboard`, `Start daemon`, `Stop daemon`, `Quit tray`다.
 - **`Quit tray`는 트레이만 끝낸다.** 데몬은 계속 돈다. 데몬을 끄려면 `Stop daemon`을 누른다(안전하게 멈춘다).
-- **알림:** 새 이슈는 조회 한 번에 묶어서 알린다(`Meari: 2 new issues`). 트레이가 뜰 때 이미 있던 이슈는 알리지 않는다. 데몬을 띄우지 못하면 `Meari: daemon failed to start` 알림과 툴팁으로 이유를 알린다. 흔한 원인은 사용자 환경 변수에 자격 증명이 없는 것이다.
-  - 지금은 알림의 출처가 "Windows PowerShell"로 보인다(설치 프로그램과 함께 고칠 예정). 설정에서 "Windows PowerShell" 알림을 끄면 Meari 알림도 보이지 않고 툴팁만 남는다.
-- **작업 스케줄러에서 작업을 "끝내기"하지 않는다.** 트레이가 띄운 데몬까지 신호 없이 함께 끝날 수 있다. 메뉴로 끈다.
+- **알림:** 새 이슈는 조회 한 번에 묶어서 알린다(`Meari: 2 new issues`). 트레이가 뜰 때 이미 있던 이슈는 알리지 않는다. 데몬을 띄우지 못하면 `Meari: daemon failed to start` 알림과 툴팁으로 이유를 알린다. 흔한 원인은 설정이 없는 것이다. `meari config`로 확인하고 `meari setup`으로 저장한다.
+  - 알림의 출처는 `meari install` 뒤에는 "Meari", 그 전에는 "Windows PowerShell"이다. 출처가 "Windows PowerShell"일 때 설정에서 그 알림을 끄면 Meari 알림도 보이지 않고 툴팁만 남는다.
+- **작업 관리자로 트레이나 데몬을 "작업 끝내기"하지 않는다.** 데몬이 신호 없이 끝난다. 메뉴로 끈다.
 - **로그오프·시스템 종료:** 트레이가 띄운 데몬은 종료 신호를 받지 못하고 OS가 끝낸다(2026-12-11 확인). 비정상 종료에 대비한 설계라 손상은 없다. 다시 로그온하면 트레이가 새 데몬을 띄워 따라잡고, 받다 만 임시 파일(`.meari-xxxxxx.tmp`)은 다음 라운드가 지운다.
 
-**트레이 없이 데몬만 띄우려면** 같은 설정으로 데몬 작업을 만든다. 콘솔 창이 함께 뜬다.
-```powershell
-$meari  = "$env:USERPROFILE\.cargo\bin\meari.exe"
-$log    = "$env:LOCALAPPDATA\meari\daemon.log"
-$action = New-ScheduledTaskAction -Execute $meari -Argument "daemon --log-file `"$log`""
-Register-ScheduledTask -TaskName "Meari daemon" -Action $action -Trigger $logon -Settings $settings -Principal $user
-```
+**트레이 없이 데몬만 띄우려면** 콘솔에서 `meari daemon`을 실행한다(로그를 파일로 남기려면 `--log-file`).
 - 창에서 Ctrl+C나 Ctrl+Break를 누르면 안전하게 멈춘다.
   - Git Bash 같은 셸에서 백그라운드로 띄운 데몬은 Ctrl+C를 받지 못할 수 있다(Windows가 셸의 "Ctrl+C 무시"를 자식 프로세스에 물려준다). 그때는 Ctrl+Break나 트레이의 `Stop daemon`으로 끈다(M5-g에서 확인).
-- 창 닫기·로그오프·시스템 종료와 작업 "끝내기"는 OS가 기다려 주는 시간이 짧거나 없다. 이때도 위처럼 다시 켜면 손상 없이 따라잡는다.
+- 창 닫기·로그오프·시스템 종료와 "작업 끝내기"는 OS가 기다려 주는 시간이 짧거나 없다. 이때도 위처럼 다시 켜면 손상 없이 따라잡는다.
 
 ## 7. 그 밖의 안내
 - **CLI와 데몬을 같이 쓸 때:** 데몬 라운드가 도는 동안 `meari sync`는 잠금 때문에 거부될 수 있다(1초 동안 다시 시도). 반대로 `meari sync`가 도는 동안 데몬은 5초 뒤 다시 시도한다.

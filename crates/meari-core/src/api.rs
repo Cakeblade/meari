@@ -18,6 +18,11 @@ pub const DISCOVERY_FILE: &str = "http.json";
 /// API token file in the state folder (`docs/data-spec.md` §5).
 pub const TOKEN_FILE: &str = "api.token";
 
+/// Windows app id of Meari's notifications. `meari install` registers it under
+/// `HKCU\Software\Classes\AppUserModelId`; the tray uses it only while that registration exists,
+/// because Windows drops toasts from an unregistered id (docs/plans/M6.md M6-0, M6-d).
+pub const APP_USER_MODEL_ID: &str = "Meari.Tray";
+
 /// Contents of the discovery file the daemon writes after binding its port and removes on a
 /// clean shutdown. A stale file is told apart by the daemon lock, not by these fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

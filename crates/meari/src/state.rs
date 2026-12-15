@@ -69,7 +69,7 @@ fn default_dir(host: &dyn Host) -> Option<PathBuf> {
         })
 }
 
-fn absolute_var(host: &dyn Host, name: &str) -> Option<PathBuf> {
+pub(super) fn absolute_var(host: &dyn Host, name: &str) -> Option<PathBuf> {
     nonempty_var(host, name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

@@ -32,6 +32,9 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-registry.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 meari-storage = { workspace = true, features = ["test-utils"] }
