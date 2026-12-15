@@ -160,6 +160,7 @@ fn skips_that_may_clear_soon_ask_for_an_early_retry() {
         (SkipReason::CaseCollision, false),
         (SkipReason::FileTooLarge { size: 2, limit: 1 }, false),
         (SkipReason::Deferred, false),
+        (SkipReason::ConflictCopyExcluded, false),
     ];
     for (reason, retry_soon) in table {
         let skipped = vec![
@@ -323,5 +324,75 @@ fn approval_reasons_read_like_the_cli_report() {
     ];
     for (reason, text) in table {
         assert_eq!(describe_approval_reason(&reason), text, "{reason:?}");
+    }
+}
+
+#[test]
+fn conflict_copy_excluded_is_not_a_blocked_issue() {
+    let done = report(
+        SyncOutcome::Completed,
+        vec![SkippedEntry {
+            key: key("docs", "notes.txt"),
+            reason: SkipReason::ConflictCopyExcluded,
+        }],
+    );
+    assert_eq!(
+        round_record(&Ok(done), 12, None),
+        Some(RoundRecord::Completed {
+            at_ms: 12,
+            conflict_copies: Vec::new(),
+            trash: None,
+            blocked: Some(Vec::new()),
+        })
+    );
+}
+
+#[test]
+fn excludable_flag_only_allows_single_valid_create_or_upload_hold() {
+    let cases = [
+        (
+            vec![hold(HoldReason::MassCreate, "project/build_out")],
+            true,
+        ),
+        (vec![hold(HoldReason::MassUploadBytes, "big.bin")], true),
+        (vec![hold(HoldReason::MassCreate, "")], false),
+        (vec![hold(HoldReason::MassUploadBytes, "")], false),
+        (vec![hold(HoldReason::MassCreate, "project/*")], false),
+        (vec![hold(HoldReason::MassCreate, "!dir")], false),
+        (vec![hold(HoldReason::MassCreate, "a//b")], false),
+        (vec![hold(HoldReason::MassDelete, "docs/old")], false),
+        (vec![ApprovalReason::EmptyLocal { base_count: 3 }], false),
+        (vec![ApprovalReason::EmptyRemote { base_count: 3 }], false),
+        (
+            vec![
+                hold(HoldReason::MassCreate, "project/build_out"),
+                ApprovalReason::EmptyLocal { base_count: 3 },
+            ],
+            false,
+        ),
+        (
+            vec![
+                hold(HoldReason::MassCreate, "a"),
+                hold(HoldReason::MassUploadBytes, "b"),
+            ],
+            false,
+        ),
+    ];
+    for (reasons, expected) in cases {
+        let held = report(
+            SyncOutcome::NeedsApproval {
+                reasons: reasons.clone(),
+                token: "0123456789ab".to_owned(),
+            },
+            Vec::new(),
+        );
+        let record = round_record(&Ok(held), 15, None);
+        assert!(
+            matches!(
+                record,
+                Some(RoundRecord::NeedsApproval { excludable, .. }) if excludable == expected
+            ),
+            "unexpected excludable flag for {reasons:?}: {record:?}"
+        );
     }
 }

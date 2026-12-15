@@ -198,6 +198,19 @@ async fn scan_directory(
     path: &Path,
     result: &mut ScanResult,
 ) -> Option<PendingDirectory> {
+    if let FilterDecision::Ignore(reason) = input.filter.evaluate(&FilterContext {
+        vault_id: input.vault_id,
+        parent_dir: &key.parent_dir,
+        name: &key.name,
+        is_dir: true,
+        marker_files: &[],
+    }) {
+        result.excluded.push(ExcludedEntry {
+            key,
+            reason: ExcludeReason::Filtered(reason),
+        });
+        return None;
+    }
     let Ok(entries) = read_directory(path).await else {
         result.excluded.push(ExcludedEntry {
             key,

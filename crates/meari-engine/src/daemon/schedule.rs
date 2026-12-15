@@ -85,6 +85,8 @@ pub enum Trigger {
     Approval,
     /// Another process resolved the hold.
     HoldReleased,
+    /// Exclusion rules or the default filter changed.
+    ExclusionsChanged,
     /// An excluded key is ready to be tried again.
     DeferralExpired,
     /// The periodic full scan is due.
@@ -194,9 +196,14 @@ impl VaultScheduler {
     }
 
     fn round_due_at(&self, now: Instant) -> Instant {
-        if [Trigger::Startup, Trigger::Approval, Trigger::HoldReleased]
-            .iter()
-            .any(|trigger| self.marked.contains(trigger))
+        if [
+            Trigger::Startup,
+            Trigger::Approval,
+            Trigger::HoldReleased,
+            Trigger::ExclusionsChanged,
+        ]
+        .iter()
+        .any(|trigger| self.marked.contains(trigger))
         {
             return now;
         }
@@ -301,6 +308,11 @@ impl VaultScheduler {
         self.judged_at = None;
         self.drop_approval();
         self.marked.insert(Trigger::HoldReleased);
+    }
+
+    /// Exclusion rules or the default filter changed; replan at once.
+    pub fn exclusions_changed(&mut self, _now: Instant) {
+        self.marked.insert(Trigger::ExclusionsChanged);
     }
 
     /// Forgets the pending approval, including an `Approval` trigger that has not run yet (it

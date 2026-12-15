@@ -9,14 +9,17 @@ mod supervisor;
 mod vault;
 mod watching;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::pending;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use meari_core::index::{IndexError, IssueInbox, RemoteIdentity, VaultRecord};
+use meari_core::builtin::{DefaultPathFilter, ExclusionRule, VaultPathFilter};
+use meari_core::daemon::{FilterContext, FilterDecision, PathFilter};
+use meari_core::index::{IndexError, IssueInbox, RemoteIdentity, StateIndex, VaultRecord};
 use meari_core::policy::SafetyThresholds;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -59,6 +62,157 @@ impl PollRequests {
 impl Default for PollRequests {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+const SYNC_REQUEST_CAPACITY: usize = 64;
+
+/// Sends immediate replan requests to vault loops after exclusion changes. Clones share the
+/// same channel.
+#[derive(Clone, Debug)]
+pub struct SyncRequests(broadcast::Sender<String>);
+
+impl SyncRequests {
+    /// Creates a new sync request channel.
+    pub fn new() -> Self {
+        let (sender, _) = broadcast::channel(SYNC_REQUEST_CAPACITY);
+        Self(sender)
+    }
+
+    /// Requests an immediate replan for `vault_id` if a loop is listening.
+    pub fn request(&self, vault_id: &str) {
+        let _sent = self.0.send(vault_id.to_owned());
+    }
+
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for SyncRequests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-vault dynamic [`PathFilter`] cache shared by [`NotifySource`](crate::daemon::watch::NotifySource),
+/// the supervisor, vault loops, and HTTP handlers (M7).
+/// Vaults not yet loaded fall back to [`FilterDecision::Allow`] so no watcher event is dropped.
+#[derive(Clone)]
+pub struct VaultFilterCache {
+    default_filter: Arc<dyn PathFilter>,
+    entries: Arc<RwLock<HashMap<String, Arc<VaultPathFilter>>>>,
+    /// Serializes index-read -> cache-write refreshes and removals so a stale refresh
+    /// cannot resurrect a removed vault's cache entry. Always called inside `spawn_blocking`.
+    refresh_lock: Arc<Mutex<()>>,
+}
+
+impl VaultFilterCache {
+    /// Creates an empty cache that delegates preset filtering to `default_filter`.
+    pub fn new(default_filter: Arc<dyn PathFilter>) -> Self {
+        Self {
+            default_filter,
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Reads `(vault.filter_preset, list_exclusions)` from `index` in one transaction and updates
+    /// the cache. Removes the cache entry when the vault is missing (`Ok(())`) or when reading or
+    /// rule parsing fails (returns `Err`, falling back to `Allow` so newly allowed events are never
+    /// dropped).
+    pub fn refresh_from_index(
+        &self,
+        index: &dyn StateIndex,
+        vault_id: &str,
+    ) -> Result<(), IndexError> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (vault, raw_rules) = match index.vault_filter(vault_id) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => {
+                self.remove_entry(vault_id);
+                return Ok(());
+            }
+            Err(error) => {
+                self.remove_entry(vault_id);
+                return Err(error);
+            }
+        };
+        let rules = match raw_rules
+            .iter()
+            .map(|raw| ExclusionRule::parse(raw))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(rules) => rules,
+            Err(error) => {
+                self.remove_entry(vault_id);
+                return Err(error.into());
+            }
+        };
+        let filter = Arc::new(VaultPathFilter::with_default(
+            vault.filter_preset,
+            rules,
+            Arc::clone(&self.default_filter),
+        ));
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vault_id.to_owned(), filter);
+        Ok(())
+    }
+
+    /// Serializes with [`Self::refresh_from_index`] and removes `vault_id` from the cache.
+    pub fn remove(&self, vault_id: &str) {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.remove_entry(vault_id);
+    }
+
+    fn remove_entry(&self, vault_id: &str) {
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vault_id);
+    }
+}
+
+impl Default for VaultFilterCache {
+    fn default() -> Self {
+        Self::new(Arc::new(DefaultPathFilter))
+    }
+}
+
+impl fmt::Debug for VaultFilterCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cached_vaults = self
+            .entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        formatter
+            .debug_struct("VaultFilterCache")
+            .field("cached_vaults", &cached_vaults)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PathFilter for VaultFilterCache {
+    fn evaluate(&self, ctx: &FilterContext<'_>) -> FilterDecision {
+        let filter = self
+            .entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ctx.vault_id)
+            .map(Arc::clone);
+        match filter {
+            Some(filter) => filter.evaluate(ctx),
+            None => FilterDecision::Allow,
+        }
     }
 }
 
@@ -169,6 +323,10 @@ pub struct DaemonContext {
     pub transfers: TransferLimits,
     /// Requests from outside the vault loops to poll a changed manifest.
     pub poll_requests: PollRequests,
+    /// Requests from outside the vault loops to re-evaluate after exclusion changes.
+    pub sync_requests: SyncRequests,
+    /// Per-vault dynamic path filter cache shared with the watcher.
+    pub filter_cache: VaultFilterCache,
     /// Requests from outside the supervisor to disconnect a vault.
     pub removals: VaultRemovals,
     pub config: RuntimeConfig,

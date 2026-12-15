@@ -299,6 +299,22 @@ pub trait StateIndex: Send + Sync {
     /// Looks up a registered vault; `Ok(None)` when it is not registered.
     fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError>;
 
+    /// Returns `(vault, exclusions)` for a registered vault, or `Ok(None)` if missing.
+    #[expect(
+        clippy::type_complexity,
+        reason = "signature is fixed by docs/modules/daemon/interface.md §2"
+    )]
+    fn vault_filter(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<(VaultRecord, Vec<String>)>, IndexError> {
+        let Some(vault) = self.get_vault(vault_id)? else {
+            return Ok(None);
+        };
+        let rules = self.list_exclusions(vault_id)?;
+        Ok(Some((vault, rules)))
+    }
+
     /// Lists registered vaults ordered by `vault_id`.
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 

@@ -71,6 +71,19 @@ impl SqliteStateIndex {
         f(&guard)
     }
 
+    fn with_read_transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        let mut guard = self.lock_connection()?;
+        let transaction = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(backend)?;
+        let result = f(&transaction)?;
+        transaction.commit().map_err(backend)?;
+        Ok(result)
+    }
+
     fn with_write_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, IndexError>,
@@ -264,6 +277,23 @@ impl StateIndex for SqliteStateIndex {
         self.with_connection(|conn| {
             let vaults = query_vaults(conn, &sql, [vault_id])?;
             Ok(vaults.into_iter().next())
+        })
+    }
+
+    fn vault_filter(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<(VaultRecord, Vec<String>)>, IndexError> {
+        let sql = format!("SELECT {VAULT_COLUMNS} FROM vaults WHERE vault_id = ?1");
+        self.with_read_transaction(|transaction| {
+            let Some(vault) = query_vaults(transaction, &sql, [vault_id])?
+                .into_iter()
+                .next()
+            else {
+                return Ok(None);
+            };
+            let rules = exclusions::list(transaction, vault_id)?;
+            Ok(Some((vault, rules)))
         })
     }
 

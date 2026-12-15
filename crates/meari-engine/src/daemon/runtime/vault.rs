@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 
-use super::record::{RoundWrite, read_mailbox, wall_time_ms};
+use super::record::{RoundWrite, index_task_error, read_mailbox, wall_time_ms};
 use super::watching::VaultWatch;
 use super::{DaemonContext, VaultExit, now, resume_changed, sleep_until};
 use crate::daemon::outcome::{ErrorClass, RoundOutcome, round_outcome, round_record};
@@ -25,6 +25,7 @@ pub(super) struct VaultLoop<'a> {
     vault: &'a VaultRecord,
     shutdown: &'a CancellationToken,
     resumed: Option<watch::Receiver<u64>>,
+    sync_requests: Option<broadcast::Receiver<String>>,
     poll_requests: Option<broadcast::Receiver<String>>,
     scheduler: VaultScheduler,
     watcher: VaultWatch,
@@ -50,6 +51,7 @@ impl<'a> VaultLoop<'a> {
             vault,
             shutdown,
             resumed: Some(resumed),
+            sync_requests: Some(context.sync_requests.subscribe()),
             poll_requests: Some(context.poll_requests.subscribe()),
             scheduler: VaultScheduler::new(context.config.schedule.clone(), now()),
             watcher: VaultWatch::default(),
@@ -89,6 +91,10 @@ impl<'a> VaultLoop<'a> {
 
     async fn run_round(&mut self, request: RoundRequest) -> ControlFlow<VaultExit> {
         let vault_id = &self.vault.vault_id;
+        refresh_filter_cache(self.context, vault_id).await;
+        if self.shutdown.is_cancelled() {
+            return ControlFlow::Break(VaultExit::Shutdown);
+        }
         if self.watcher.needs_restart() || request.triggers.contains(&Trigger::SafetyScan) {
             self.watcher
                 .restart(self.context, self.vault, &mut self.scheduler)
@@ -155,7 +161,10 @@ impl<'a> VaultLoop<'a> {
                 biased;
                 () = self.watcher.changed(&mut self.scheduler) => {}
                 () = resume_changed(&mut self.resumed) => self.scheduler.resumed(now()),
-                () = poll_requested(&mut self.poll_requests, &self.vault.vault_id) => {
+                () = vault_requested(&mut self.sync_requests, &self.vault.vault_id) => {
+                    self.scheduler.exclusions_changed(now());
+                }
+                () = vault_requested(&mut self.poll_requests, &self.vault.vault_id) => {
                     self.scheduler.poll_now(now());
                 }
                 result = &mut round => return result,
@@ -258,7 +267,11 @@ impl<'a> VaultLoop<'a> {
                 self.scheduler.resumed(now());
                 Wake::Signal
             }
-            () = poll_requested(&mut self.poll_requests, &self.vault.vault_id) => {
+            () = vault_requested(&mut self.sync_requests, &self.vault.vault_id) => {
+                self.scheduler.exclusions_changed(now());
+                Wake::Signal
+            }
+            () = vault_requested(&mut self.poll_requests, &self.vault.vault_id) => {
                 self.scheduler.poll_now(now());
                 Wake::Signal
             }
@@ -316,7 +329,21 @@ async fn take_lock(context: &DaemonContext, vault_id: &str) -> Result<LockGuard,
         .map_err(io::Error::other)?
 }
 
-async fn poll_requested(requests: &mut Option<broadcast::Receiver<String>>, vault_id: &str) {
+async fn refresh_filter_cache(context: &DaemonContext, vault_id: &str) {
+    let index = Arc::clone(&context.engine.index);
+    let filter_cache = context.filter_cache.clone();
+    let id = vault_id.to_owned();
+    let result =
+        tokio::task::spawn_blocking(move || filter_cache.refresh_from_index(index.as_ref(), &id))
+            .await
+            .map_err(|error| index_task_error(&error))
+            .and_then(std::convert::identity);
+    if let Err(error) = result {
+        tracing::debug!(vault_id, %error, "could not refresh vault filter cache");
+    }
+}
+
+async fn vault_requested(requests: &mut Option<broadcast::Receiver<String>>, vault_id: &str) {
     while let Some(receiver) = requests {
         match receiver.recv().await {
             Ok(requested) if requested == vault_id => return,

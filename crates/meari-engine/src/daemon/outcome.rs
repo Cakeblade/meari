@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use meari_core::builtin::ExclusionRule;
 use meari_core::index::{
     BlockedPath, BlockedReason, ConflictCopyRecord, IndexError, RoundRecord, TrashCheck,
 };
@@ -152,7 +153,8 @@ fn may_clear_soon(reason: &SkipReason) -> bool {
         | SkipReason::InvalidName(..)
         | SkipReason::CaseCollision
         | SkipReason::FileTooLarge { .. }
-        | SkipReason::Deferred => false,
+        | SkipReason::Deferred
+        | SkipReason::ConflictCopyExcluded => false,
     }
 }
 
@@ -198,7 +200,7 @@ pub fn round_record(
                 .map(describe_approval_reason)
                 .collect::<Vec<_>>()
                 .join("; "),
-            excludable: false,
+            excludable: is_excludable_hold(reasons),
         },
     })
 }
@@ -277,7 +279,8 @@ fn describe_blocked_skip(reason: &SkipReason) -> Option<(BlockedReason, String)>
         | SkipReason::ChangedBeforeApply
         | SkipReason::Io(..)
         | SkipReason::Cancelled
-        | SkipReason::Deferred => None,
+        | SkipReason::Deferred
+        | SkipReason::ConflictCopyExcluded => None,
     }
 }
 
@@ -292,6 +295,17 @@ fn describe_name_problem(problem: NameProblem) -> String {
         NameProblem::ReservedDeviceName => "is a reserved device name".to_owned(),
         NameProblem::TrailingDotOrSpace => "ends with a dot or space".to_owned(),
     }
+}
+
+fn is_excludable_hold(reasons: &[ApprovalReason]) -> bool {
+    matches!(
+        reasons,
+        [ApprovalReason::Hold {
+            reason: HoldReason::MassCreate | HoldReason::MassUploadBytes,
+            summary_path,
+            ..
+        }] if ExclusionRule::from_exact_path(summary_path).is_ok()
+    )
 }
 
 fn approval_target(reasons: &[ApprovalReason]) -> String {

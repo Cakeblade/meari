@@ -145,6 +145,15 @@ impl TemporaryCleanup<'_> {
         parent_dir: &str,
         entry: &DirectoryEntry,
     ) -> Option<PendingDirectory> {
+        if let FilterDecision::Ignore(..) = self.filter.evaluate(&FilterContext {
+            vault_id: self.vault_id,
+            parent_dir,
+            name: &entry.name,
+            is_dir: true,
+            marker_files: &[],
+        }) {
+            return None;
+        }
         let entries = self.read_entries(&entry.path)?;
         let marker_files: Vec<&str> = entries
             .iter()

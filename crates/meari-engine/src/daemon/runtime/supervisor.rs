@@ -105,7 +105,7 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
-                Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result).await,
                 Some(result) = self.removal_tasks.join_next_with_id() => self.finalization_exited(result),
                 Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
                 Some(request) = requests.recv() => self.request_removal(request),
@@ -145,10 +145,13 @@ impl Supervisor {
             .min_by_key(|&(_, at)| at)
     }
 
-    fn vault_exited(&mut self, result: Result<(Id, VaultExit), JoinError>) {
+    async fn vault_exited(&mut self, result: Result<(Id, VaultExit), JoinError>) {
         let Some(vault_id) = self.take_task_vault(&result) else {
             return;
         };
+        if matches!(result, Ok((_, VaultExit::Removed))) {
+            remove_filter_cache(&self.context, &vault_id).await;
+        }
         match self.vaults.remove(&vault_id) {
             Some(VaultState::Running { .. }) => self.log_vault_exit(&vault_id, result),
             Some(VaultState::Stopping { reply, .. }) => {
@@ -203,7 +206,7 @@ impl Supervisor {
         let shutdown = self.shutdown.clone();
         let id = vault_id.clone();
         let task = self.removal_tasks.spawn(async move {
-            disconnect_vault(
+            let result = disconnect_vault(
                 Arc::clone(&context.engine.index),
                 Arc::clone(&context.engine.path_filter),
                 &context.state_dir,
@@ -211,7 +214,11 @@ impl Supervisor {
                 context.config.lock_wait,
                 &shutdown,
             )
-            .await
+            .await;
+            if result.is_ok() {
+                remove_filter_cache(&context, &id).await;
+            }
+            result
         });
         self.vaults_by_task.insert(task.id(), vault_id);
     }
@@ -357,7 +364,7 @@ impl Supervisor {
         let drain = async {
             loop {
                 tokio::select! {
-                    Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result),
+                    Some(result) = self.tasks.join_next_with_id() => self.vault_exited(result).await,
                     Some(result) = self.removal_tasks.join_next_with_id() => self.finalization_exited(result),
                     Some(result) = self.gc_tasks.join_next() => self.gc_exited(result),
                     else => break,
@@ -383,9 +390,33 @@ impl Supervisor {
 
 async fn list_vaults(context: &DaemonContext) -> Result<Vec<VaultRecord>, IndexError> {
     let index = Arc::clone(&context.engine.index);
-    spawn_blocking(move || index.list_vaults())
-        .await
-        .map_err(|error| index_task_error(&error))?
+    let filter_cache = context.filter_cache.clone();
+    let expected_remote = context.remote.clone();
+    spawn_blocking(move || {
+        let vaults = index.list_vaults()?;
+        for vault in &vaults {
+            if vault.remote == expected_remote
+                && let Err(error) = filter_cache.refresh_from_index(index.as_ref(), &vault.vault_id)
+            {
+                tracing::debug!(
+                    vault_id = vault.vault_id,
+                    %error,
+                    "could not refresh vault filter cache"
+                );
+            }
+        }
+        Ok(vaults)
+    })
+    .await
+    .map_err(|error| index_task_error(&error))?
+}
+
+async fn remove_filter_cache(context: &DaemonContext, vault_id: &str) {
+    let filter_cache = context.filter_cache.clone();
+    let id = vault_id.to_owned();
+    if let Err(error) = spawn_blocking(move || filter_cache.remove(&id)).await {
+        tracing::warn!(vault_id, %error, "could not clear vault filter cache");
+    }
 }
 
 /// Records why the vault is skipped; `false` when the record could not be written.

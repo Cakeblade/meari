@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use meari_core::daemon::{FilterContext, FilterDecision, PathFilter};
 use meari_core::model::{EntryKey, NodeSnapshot, TaggedHash};
 use meari_core::names::NameRules;
-use meari_core::policy::{SyncPlan, SyncPlanInput, SyncPlanOutput};
+use meari_core::policy::{ConflictOp, SyncPlan, SyncPlanInput, SyncPlanOutput};
 
-use crate::local::scan::ScanResult;
+use crate::local::scan::{ExcludeReason, ScanResult};
+use crate::local::temporary::is_generated_temporary_name;
 use crate::round::{self, ApprovalReason, ExclusionInput, Exclusions, SkipReason, SkippedEntry};
 
 use super::manifest::RemoteManifest;
@@ -19,9 +21,11 @@ pub(super) struct RoundInput<'a> {
     pub(super) root: &'a Path,
     pub(super) options: &'a SyncOptions,
     pub(super) control: &'a RoundControl,
+    pub(super) filter: &'a dyn PathFilter,
     pub(super) scan: &'a mut ScanResult,
     pub(super) local_limits: &'a [SkippedEntry],
     pub(super) base: &'a mut [NodeSnapshot],
+    pub(super) unhashed_base: &'a BTreeSet<EntryKey>,
     pub(super) had_remote: bool,
 }
 
@@ -70,31 +74,53 @@ impl SyncEngine {
             local: &input.scan.entries,
             base: input.base,
             remote: &remote_entries,
-            filter: self.path_filter.as_ref(),
+            filter: input.filter,
             rules: NameRules::for_this_os(),
         });
         let deferred = excluded.add_deferred(
             &input.control.deferred,
             [&input.scan.entries, input.base, &remote_entries],
         );
-        let sides = EligibleSnapshots::filter(
+        let mut excluded_keys = planner_excluded_keys(&excluded, &input.scan.excluded);
+        let mut sides = EligibleSnapshots::filter(
             &excluded,
             &mut input.scan.entries,
             input.base,
             &mut remote_entries,
         );
-        let (mut plan, reasons) = self.plan_with_reasons(
+        let missing_previous_manifest = remote.etag.is_none() && input.had_remote;
+        let (mut plan, mut reasons) = self.plan_with_reasons(
             input.vault_id,
             input.options,
             &sides,
-            remote.etag.is_none() && input.had_remote,
+            &excluded_keys,
+            missing_previous_manifest,
         );
-        if !input.control.deferred.is_empty() {
-            // The planner cannot see a deferred sibling when choosing a conflict copy name.
-            plan.conflicts.retain(|op| {
-                let copy = EntryKey::new(&op.local_entry.parent_dir, &op.conflict_copy_name);
-                !input.control.deferred.contains(&copy)
-            });
+        let held_keys = collect_held_conflict_keys(
+            &plan.conflicts,
+            sides.remote,
+            &excluded,
+            input.vault_id,
+            input.filter,
+        );
+        if !held_keys.is_empty() {
+            excluded.extend_keys(held_keys.iter().cloned());
+            excluded_keys.extend(held_keys.iter().cloned());
+            excluded_keys.sort();
+            excluded_keys.dedup();
+            sides = EligibleSnapshots::filter(
+                &excluded,
+                &mut input.scan.entries,
+                input.base,
+                &mut remote_entries,
+            );
+            (plan, reasons) = self.plan_with_reasons(
+                input.vault_id,
+                input.options,
+                &sides,
+                &excluded_keys,
+                missing_previous_manifest,
+            );
         }
         let mut skipped = Skipped::from_entries(std::mem::take(&mut excluded.skipped));
         for entry in input.local_limits {
@@ -104,6 +130,9 @@ impl SyncEngine {
         }
         for key in deferred {
             skipped.insert(key, SkipReason::Deferred);
+        }
+        for key in held_keys {
+            skipped.insert(key, SkipReason::ConflictCopyExcluded);
         }
         if !reasons.is_empty() {
             let token = round::approval_token(&reasons, &plan);
@@ -125,7 +154,8 @@ impl SyncEngine {
             }
         }
 
-        let ancestor_dirs = sides.finish_plan(&mut plan, &mut skipped);
+        let ancestor_dirs =
+            sides.finish_plan(&mut plan, &mut skipped, &excluded_keys, input.unhashed_base);
         Draft::Ready(PlannedRound {
             plan,
             skipped,
@@ -138,6 +168,7 @@ impl SyncEngine {
         vault_id: &str,
         options: &SyncOptions,
         sides: &EligibleSnapshots<'_>,
+        excluded_keys: &[EntryKey],
         missing_previous_manifest: bool,
     ) -> (SyncPlan, Vec<ApprovalReason>) {
         let output = self.planner.plan(SyncPlanInput {
@@ -147,7 +178,7 @@ impl SyncEngine {
             base_entries: sides.base,
             remote_entries: sides.remote,
             safety_limits: options.safety_limits,
-            excluded_keys: &[],
+            excluded_keys,
         });
         let mut reasons = Vec::new();
         let plan = match output {
@@ -205,9 +236,20 @@ impl<'a> EligibleSnapshots<'a> {
         }
     }
 
-    fn finish_plan(&self, plan: &mut SyncPlan, skipped: &mut Skipped) -> Vec<NodeSnapshot> {
+    fn finish_plan(
+        &self,
+        plan: &mut SyncPlan,
+        skipped: &mut Skipped,
+        excluded_keys: &[EntryKey],
+        unhashed_base: &BTreeSet<EntryKey>,
+    ) -> Vec<NodeSnapshot> {
         let versions_by_key = self.by_key();
         let ancestor_dirs = missing_ancestor_dirs(plan, &versions_by_key);
+        let excluded_ancestors = collect_excluded_ancestors(excluded_keys);
+        let unhashed_keys: BTreeSet<(&str, &str)> = unhashed_base
+            .iter()
+            .map(|key| (key.parent_dir.as_str(), key.name.as_str()))
+            .collect();
         let mut planned = planned_keys(plan);
         planned.extend(ancestor_dirs.iter().map(snapshot_key));
         let mut metadata_updates = Vec::new();
@@ -216,8 +258,14 @@ impl<'a> EligibleSnapshots<'a> {
                 continue;
             }
             if !versions.same_content() {
-                skipped.insert(EntryKey::new(key.0, key.1), SkipReason::Undecidable);
-            } else if let Some(local) = versions.metadata_refresh() {
+                if !(excluded_ancestors.contains(&key) && versions.is_excluded_ancestor_hold()) {
+                    skipped.insert(EntryKey::new(key.0, key.1), SkipReason::Undecidable);
+                }
+            } else if let Some(local) = versions.metadata_refresh().or_else(|| {
+                versions.local.filter(|local| {
+                    !local.is_dir && local.content_hash.is_some() && unhashed_keys.contains(&key)
+                })
+            }) {
                 metadata_updates.push(local);
             }
         }
@@ -318,6 +366,111 @@ impl<'a> Versions<'a> {
             && (local.size != base.size || local.mtime_ns != base.mtime_ns))
             .then_some(local)
     }
+
+    fn is_excluded_ancestor_hold(&self) -> bool {
+        let Some(base) = self.base else {
+            return false;
+        };
+        if !base.is_dir {
+            return false;
+        }
+        matches!(
+            (self.local, self.remote),
+            (Some(local), None) if local.is_dir
+        ) || matches!(
+            (self.local, self.remote),
+            (None, Some(remote)) if remote.is_dir
+        )
+    }
+}
+
+fn planner_excluded_keys(
+    excluded: &Exclusions,
+    local_excluded: &[crate::local::scan::ExcludedEntry],
+) -> Vec<EntryKey> {
+    // Generated engine temporaries were already removed after scanning, so they must not reserve
+    // conflict names or protect parent folders.
+    let cleaned_temporaries: BTreeSet<(&str, &str)> = local_excluded
+        .iter()
+        .filter(|entry| {
+            entry.reason == ExcludeReason::EngineTemporary
+                && is_generated_temporary_name(&entry.key.name)
+        })
+        .map(|entry| (entry.key.parent_dir.as_str(), entry.key.name.as_str()))
+        .collect();
+    excluded
+        .keys()
+        .iter()
+        .filter(|key| !cleaned_temporaries.contains(&(key.parent_dir.as_str(), key.name.as_str())))
+        .cloned()
+        .collect()
+}
+
+fn collect_held_conflict_keys(
+    conflicts: &[ConflictOp],
+    remote: &[NodeSnapshot],
+    excluded: &Exclusions,
+    vault_id: &str,
+    filter: &dyn PathFilter,
+) -> BTreeSet<EntryKey> {
+    let mut held = BTreeSet::new();
+    for op in conflicts {
+        let copy = EntryKey::new(&op.local_entry.parent_dir, &op.conflict_copy_name);
+        if !is_excluded_conflict_copy(&copy, excluded, vault_id, filter) {
+            continue;
+        }
+        held.insert(op.local_entry.key());
+        if op.remote_entry.is_dir {
+            let dir_path = op.remote_entry.key().to_rel_path();
+            for entry in remote {
+                if is_descendant_of(&entry.parent_dir, &dir_path) {
+                    held.insert(entry.key());
+                }
+            }
+        }
+    }
+    held
+}
+
+fn is_excluded_conflict_copy(
+    copy: &EntryKey,
+    excluded: &Exclusions,
+    vault_id: &str,
+    filter: &dyn PathFilter,
+) -> bool {
+    excluded.excludes(copy)
+        || matches!(
+            filter.evaluate(&FilterContext {
+                vault_id,
+                parent_dir: &copy.parent_dir,
+                name: &copy.name,
+                is_dir: false,
+                marker_files: &[],
+            }),
+            FilterDecision::Ignore(_)
+        )
+}
+
+fn is_descendant_of(parent_dir: &str, dir_path: &str) -> bool {
+    parent_dir == dir_path
+        || parent_dir
+            .strip_prefix(dir_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn collect_excluded_ancestors(excluded_keys: &[EntryKey]) -> BTreeSet<(&str, &str)> {
+    let mut ancestors = BTreeSet::new();
+    for key in excluded_keys {
+        let mut ancestor = key.parent_dir.as_str();
+        while !ancestor.is_empty() {
+            let (parent, name) = ancestor.rsplit_once('/').unwrap_or(("", ancestor));
+            if !ancestors.insert((parent, name)) {
+                break;
+            }
+            ancestor = parent;
+        }
+    }
+    ancestors
 }
 
 fn snapshot_content(entry: Option<&NodeSnapshot>) -> Option<(bool, Option<&TaggedHash>)> {

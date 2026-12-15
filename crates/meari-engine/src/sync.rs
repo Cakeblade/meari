@@ -14,8 +14,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use meari_core::api::ActiveTransfers;
+use meari_core::builtin::{ExclusionRule, VaultPathFilter};
 use meari_core::daemon::{ContentHasher, PathFilter};
-use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultRecord};
+use meari_core::index::{IndexError, IndexMutation, RemoteIdentity, StateIndex, VaultRecord};
 use meari_core::model::{EntryKey, EntryRecord, TrashEntry, manifest_object_key};
 use meari_core::names::{NameProblem, NameRules, check_name};
 use meari_core::policy::{ConflictNamer, GcPlanner, SafetyThresholds, SyncPlan, SyncPlanner};
@@ -242,14 +243,14 @@ impl SyncEngine {
                 problem,
             }
         })?;
-        let vault = control
+        let prepared = control
             .wait_before_commit(
                 vault_id,
                 "preparing vault",
                 self.prepare_vault(vault_id, options),
             )
             .await?;
-        let root = Path::new(&vault.local_path);
+        let root = Path::new(&prepared.local_path);
         let previous = control
             .wait_before_commit(vault_id, "reading index", self.read_base(vault_id))
             .await?;
@@ -257,7 +258,7 @@ impl SyncEngine {
             .wait_before_commit(
                 vault_id,
                 "scanning local files",
-                self.scan_local(vault_id, root, &previous),
+                self.scan_local(vault_id, root, &previous, &prepared.filter),
             )
             .await?;
         cleanup_leftover_temporaries(vault_id, root, &scan.excluded).await;
@@ -265,6 +266,7 @@ impl SyncEngine {
             tracing::warn!(vault_id, path = %path, "sync entry skipped due to non-UTF-8 name");
         }
         let local_limits = plan::limit_local_files(&mut scan.entries);
+        let unhashed_base = collect_unhashed_base(&previous);
         let mut base = manifest::into_base_snapshots(previous);
         let manifest_key = manifest_object_key(vault_id);
         let remote = control
@@ -275,28 +277,28 @@ impl SyncEngine {
             )
             .await?;
 
-        let had_remote = vault.last_etag.is_some() || !base.is_empty();
+        let had_remote = prepared.has_last_etag || !base.is_empty();
         let mut input = plan::RoundInput {
             vault_id,
             root,
             options,
             control,
+            filter: &prepared.filter,
             scan: &mut scan,
             local_limits: &local_limits,
             base: &mut base,
+            unhashed_base: &unhashed_base,
             had_remote,
         };
-        let (mut planned, etag, trash) = match self
-            .prepare_round(&mut input, &manifest_key, remote)
-            .await?
-        {
-            PreparedRound::NeedsApproval(report) => return Ok(report),
-            PreparedRound::Ready {
-                planned,
-                etag,
-                trash,
-            } => (planned, etag, trash),
-        };
+        let (mut planned, etag, trash) =
+            match Box::pin(self.prepare_round(&mut input, &manifest_key, remote)).await? {
+                PreparedRound::NeedsApproval(report) => return Ok(report),
+                PreparedRound::Ready {
+                    planned,
+                    etag,
+                    trash,
+                } => (planned, etag, trash),
+            };
         // Release the complete snapshots after all commit retries, before local transfers (M3-h).
         drop(base);
         drop(scan.excluded);
@@ -316,8 +318,14 @@ impl SyncEngine {
                 .into_iter()
                 .filter(|entry| applied.downloads.get(&entry.key()) == Some(&LocalResult::Done)),
         );
-        self.update_index(vault_id, &planned.plan, &applied, &report)
-            .await?;
+        self.update_index(
+            vault_id,
+            &planned.plan,
+            &applied,
+            &report,
+            prepared.snapshot,
+        )
+        .await?;
         log_report(vault_id, &report);
         Ok(report)
     }
@@ -326,9 +334,10 @@ impl SyncEngine {
         &self,
         vault_id: &str,
         options: &SyncOptions,
-    ) -> Result<VaultRecord, EngineError> {
-        let vault = self
-            .lookup_vault(vault_id)
+    ) -> Result<PreparedVault, EngineError> {
+        let index = Arc::clone(&self.index);
+        let id = vault_id.to_owned();
+        let (vault, raw_rules) = tokio::task::spawn_blocking(move || index.vault_filter(&id))
             .await
             .map_err(io::Error::other)??
             .ok_or_else(|| EngineError::VaultNotFound(vault_id.to_owned()))?;
@@ -338,7 +347,26 @@ impl SyncEngine {
                 configured: options.remote.clone(),
             });
         }
-        Ok(vault)
+        let rules = raw_rules
+            .iter()
+            .map(|raw| ExclusionRule::parse(raw))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(IndexError::from)?;
+        let snapshot = FilterSnapshot {
+            filter_preset: vault.filter_preset,
+            raw_rules,
+        };
+        let filter = VaultPathFilter::with_default(
+            vault.filter_preset,
+            rules,
+            Arc::clone(&self.path_filter),
+        );
+        Ok(PreparedVault {
+            local_path: vault.local_path,
+            has_last_etag: vault.last_etag.is_some(),
+            snapshot,
+            filter,
+        })
     }
 
     pub(crate) fn lookup_vault(
@@ -363,12 +391,13 @@ impl SyncEngine {
         vault_id: &str,
         root: &Path,
         previous: &[EntryRecord],
+        filter: &dyn PathFilter,
     ) -> Result<ScanResult, EngineError> {
         scan_vault(ScanInput {
             vault_id,
             root,
             previous,
-            filter: self.path_filter.as_ref(),
+            filter,
             hasher: self.hasher.as_ref(),
         })
         .await
@@ -384,6 +413,7 @@ impl SyncEngine {
         plan: &SyncPlan,
         applied: &Applied,
         report: &SyncReport,
+        filter_snapshot: FilterSnapshot,
     ) -> Result<(), EngineError> {
         let mut mutations = round::index_mutations(plan, applied);
         report::retain_applied_mutations(&mut mutations, &report.skipped);
@@ -409,12 +439,49 @@ impl SyncEngine {
         let id = vault_id.to_owned();
         tokio::task::spawn_blocking(move || {
             report::invalidate_local_hashes(index.as_ref(), &id, &mut mutations, &changed)?;
+            let filter_changed = match index.vault_filter(&id)? {
+                Some((current_vault, current_rules)) => {
+                    current_vault.filter_preset != filter_snapshot.filter_preset
+                        || current_rules != filter_snapshot.raw_rules
+                }
+                None => true,
+            };
+            if filter_changed {
+                // Mid-round rule or preset changes may have invalidated Base local_hash values;
+                // do not restore stale hashes from this in-flight snapshot.
+                for mutation in &mut mutations {
+                    if let IndexMutation::Upsert(entry) = mutation {
+                        entry.local_hash = None;
+                    }
+                }
+            }
             index.apply_batch(&id, &mutations, etag.as_ref().map(|value| value.0.as_str()))
         })
         .await
         .map_err(io::Error::other)??;
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilterSnapshot {
+    filter_preset: bool,
+    raw_rules: Vec<String>,
+}
+
+struct PreparedVault {
+    local_path: String,
+    has_last_etag: bool,
+    snapshot: FilterSnapshot,
+    filter: VaultPathFilter,
+}
+
+fn collect_unhashed_base(previous: &[EntryRecord]) -> BTreeSet<EntryKey> {
+    previous
+        .iter()
+        .filter(|entry| !entry.is_dir && entry.local_hash.is_none())
+        .map(|entry| EntryKey::new(&entry.parent_dir, &entry.name))
+        .collect()
 }
 
 fn log_report(vault_id: &str, report: &SyncReport) {

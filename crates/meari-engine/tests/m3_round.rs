@@ -437,7 +437,7 @@ async fn a_deferred_folder_keeps_everything_under_it() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_conflict_copy_named_like_a_deferred_file_waits_a_round() -> TestResult {
+async fn a_conflict_copy_avoids_a_deferred_sibling_immediately() -> TestResult {
     let store = memory();
     let a = Device::new("win-desktop", Arc::clone(&store))?;
     let b = Device::new("linux-laptop", Arc::clone(&store))?;
@@ -447,8 +447,9 @@ async fn a_conflict_copy_named_like_a_deferred_file_waits_a_round() -> TestResul
     a.write("notes.txt", b"from A")?;
     a.sync().await?;
     b.write("notes.txt", b"from B")?;
-    // A file with the name the conflict copy would get is still being written, so it is deferred
-    // and the planner cannot see it.
+    // A file with the default conflict copy name is still being written, so it is deferred;
+    // the round passes deferred keys in `excluded_keys` (R5, M7), so the planner reserves that
+    // name immediately and chooses the next numbered copy name without waiting a round.
     b.write(
         "notes (linux-laptop).txt",
         b"unrelated, still being written",
@@ -458,19 +459,27 @@ async fn a_conflict_copy_named_like_a_deferred_file_waits_a_round() -> TestResul
         ..limits(8, 2)
     };
     let report = b.sync_controlled(&control).await?;
-    assert_eq!(report.conflicts, 0, "the conflict waits for the next round");
-    assert_eq!(b.read("notes.txt")?, b"from B");
+    assert_eq!(report.conflicts, 1, "conflict resolves immediately");
+    assert_eq!(
+        report.conflict_copies,
+        vec![EntryKey::new("", "notes (linux-laptop 2).txt")]
+    );
+    assert_eq!(
+        skipped_with(&report, &SkipReason::Deferred),
+        ["notes (linux-laptop).txt"]
+    );
+    assert_eq!(b.read("notes (linux-laptop 2).txt")?, b"from B");
+    assert_eq!(b.read("notes.txt")?, b"from A");
     assert_eq!(
         b.read("notes (linux-laptop).txt")?,
         b"unrelated, still being written"
     );
 
-    // Without the deferral the copy gets a name that does not collide.
+    // Without the deferral the previously deferred file syncs normally.
     let next = b.sync().await?;
-    assert_eq!(next.conflicts, 1);
-    let copy = next.conflict_copies.first().ok_or("conflict copy")?;
-    assert_ne!(copy.name, "notes (linux-laptop).txt");
-    assert_eq!(b.read(&copy.to_rel_path())?, b"from B");
+    assert_eq!(next.conflicts, 0);
+    assert_eq!(next.uploaded, 1);
+    assert_eq!(b.read("notes (linux-laptop 2).txt")?, b"from B");
     assert_eq!(b.read("notes.txt")?, b"from A");
     assert_eq!(
         b.read("notes (linux-laptop).txt")?,

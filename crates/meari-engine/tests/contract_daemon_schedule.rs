@@ -880,3 +880,52 @@ fn a_poll_request_while_held_keeps_the_replan_spacing() -> TestResult {
     assert!(round.triggers.contains(&Trigger::RemoteChange));
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Exclusion rule changes (M7)
+
+#[test]
+fn exclusion_change_bypasses_hold_replan_spacing() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, held("t1"))?;
+    let now = start + secs(1);
+    assert!(scheduler.is_held());
+
+    scheduler.exclusions_changed(now);
+    let round = run(scheduler.next_action(now))?;
+    assert_eq!(round.accept_token, None);
+    assert_eq!(round.triggers, triggers(&[Trigger::ExclusionsChanged]));
+    Ok(())
+}
+
+#[test]
+fn exclusion_change_bypasses_error_backoff_once_and_re_arms_on_failure() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, transient())?;
+    assert_eq!(scheduler.next_action(start), Action::Wait(start + secs(5)));
+
+    let now = start + secs(1);
+    scheduler.exclusions_changed(now);
+    let round = run(scheduler.next_action(now))?;
+    assert_eq!(round.triggers, triggers(&[Trigger::ExclusionsChanged]));
+
+    // Failing again schedules a fresh error retry wait rather than looping immediately.
+    scheduler.round_finished(now, transient());
+    assert_eq!(scheduler.next_action(now), Action::Wait(now + secs(10)));
+    Ok(())
+}
+
+#[test]
+fn exclusion_change_during_a_round_runs_immediately_after_it() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, completed("e1"))?;
+    scheduler.local_change(start, Some(file("a.txt")));
+    let now = start + secs(2);
+    run(scheduler.next_action(now))?;
+
+    scheduler.exclusions_changed(now + secs(1));
+    scheduler.round_finished(now + secs(2), completed("e2"));
+    let round = run(scheduler.next_action(now + secs(2)))?;
+    assert_eq!(round.triggers, triggers(&[Trigger::ExclusionsChanged]));
+    Ok(())
+}

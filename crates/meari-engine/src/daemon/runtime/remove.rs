@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use meari_core::builtin::{ExclusionRule, VaultPathFilter};
 use meari_core::daemon::PathFilter;
 use meari_core::index::{IndexError, StateIndex, VaultRecord};
 use thiserror::Error;
@@ -50,11 +51,17 @@ pub async fn disconnect_vault(
             LockError::Busy => RemoveVaultError::LockBusy(vault_id.clone()),
             LockError::Io(error) => RemoveVaultError::Lock(error),
         })?;
-        let vault = registered_vault(index.as_ref(), &vault_id, &cancel)?;
+        let (vault, raw_rules) = registered_vault_filter(index.as_ref(), &vault_id, &cancel)?;
+        let rules = raw_rules
+            .iter()
+            .map(|raw| ExclusionRule::parse(raw))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| RemoveVaultError::Index(error.into()))?;
+        let vault_filter = VaultPathFilter::with_default(vault.filter_preset, rules, filter);
         cleanup_vault_temporaries(
             &vault_id,
             Path::new(&vault.local_path),
-            filter.as_ref(),
+            &vault_filter,
             &cancel,
         )
         .map_err(|_cancelled| RemoveVaultError::ShuttingDown)?;
@@ -73,6 +80,18 @@ fn registered_vault(
     check_cancelled(cancel)?;
     index
         .get_vault(vault_id)
+        .map_err(remove_index_error)?
+        .ok_or_else(|| RemoveVaultError::NotFound(vault_id.to_owned()))
+}
+
+fn registered_vault_filter(
+    index: &dyn StateIndex,
+    vault_id: &str,
+    cancel: &CancellationToken,
+) -> Result<(VaultRecord, Vec<String>), RemoveVaultError> {
+    check_cancelled(cancel)?;
+    index
+        .vault_filter(vault_id)
         .map_err(remove_index_error)?
         .ok_or_else(|| RemoveVaultError::NotFound(vault_id.to_owned()))
 }

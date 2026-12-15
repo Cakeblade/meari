@@ -25,6 +25,8 @@ pub enum SkipReason {
     Cancelled,
     /// A key the caller left out of this round with `RoundControl::deferred` (M3).
     Deferred,
+    /// A conflict copy name matched an exclusion rule or built-in filter, so the conflict is held.
+    ConflictCopyExcluded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,14 @@ impl fmt::Debug for Exclusions {
 }
 
 impl Exclusions {
+    pub(crate) fn keys(&self) -> &BTreeSet<EntryKey> {
+        &self.keys
+    }
+
+    pub(crate) fn extend_keys(&mut self, extra: impl IntoIterator<Item = EntryKey>) {
+        self.keys.extend(extra);
+    }
+
     /// Checks the key and each ancestor directory against the shared exclusion set.
     pub fn excludes(&self, key: &EntryKey) -> bool {
         contains_key_or_ancestor(&self.keys, key)
@@ -143,17 +153,29 @@ fn ancestors(parent_dir: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// Collects exclusions to apply to all three sides before planning.
 pub fn exclusions(input: ExclusionInput<'_>) -> Exclusions {
+    let mut filtered_keys = input
+        .local_excluded
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.reason,
+                ExcludeReason::Filtered(_) | ExcludeReason::EngineTemporary
+            )
+        })
+        .map(|entry| entry.key.clone())
+        .collect::<BTreeSet<_>>();
+    let mut skipped = local_skips(input.local_excluded);
+    collect_filtered_keys(input, &mut filtered_keys);
+    collect_invalid_names(input.remote, input.rules, &filtered_keys, &mut skipped);
+    if input.rules == NameRules::Windows {
+        collect_case_collisions(input.remote, &filtered_keys, &mut skipped);
+    }
     let mut keys = input
         .local_excluded
         .iter()
         .map(|entry| entry.key.clone())
         .collect::<BTreeSet<_>>();
-    let mut skipped = local_skips(input.local_excluded);
-    collect_filtered_keys(input, &mut keys);
-    collect_invalid_names(input.remote, input.rules, &mut skipped);
-    if input.rules == NameRules::Windows {
-        collect_case_collisions(input.remote, &mut skipped);
-    }
+    keys.extend(filtered_keys);
     keys.extend(skipped.keys().cloned());
     Exclusions {
         keys,
@@ -177,7 +199,7 @@ fn local_skips(entries: &[ExcludedEntry]) -> BTreeMap<EntryKey, SkipReason> {
     skipped
 }
 
-fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey>) {
+fn collect_filtered_keys(input: ExclusionInput<'_>, filtered_keys: &mut BTreeSet<EntryKey>) {
     let mut files_by_parent = BTreeMap::<&str, Vec<&str>>::new();
     for entry in [input.local, input.base, input.remote]
         .into_iter()
@@ -193,6 +215,7 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
         files.sort_unstable();
         files.dedup();
     }
+    let mut evaluated_dirs = BTreeSet::<(&str, &str)>::new();
     for entry in input
         .base
         .iter()
@@ -200,7 +223,10 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
         .chain(input.local.iter().filter(|entry| entry.is_dir))
     {
         if is_engine_temporary_name(&entry.name) {
-            keys.insert(entry.key());
+            filtered_keys.insert(entry.key());
+            continue;
+        }
+        if entry.is_dir && !evaluated_dirs.insert((&entry.parent_dir, &entry.name)) {
             continue;
         }
         let marker_files: &[&str] = if entry.is_dir {
@@ -219,7 +245,34 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
             marker_files,
         });
         if matches!(decision, FilterDecision::Ignore(_)) {
-            keys.insert(entry.key());
+            filtered_keys.insert(entry.key());
+        }
+    }
+    // Evaluate virtual ancestor directories so manifests that omit folder entries still filter
+    // excluded subtrees before InvalidName/CaseCollision checks.
+    for entry in input.base.iter().chain(input.remote) {
+        for (parent, name) in ancestors(&entry.parent_dir) {
+            if !evaluated_dirs.insert((parent, name)) {
+                continue;
+            }
+            if is_engine_temporary_name(name) {
+                filtered_keys.insert(EntryKey::new(parent, name));
+                continue;
+            }
+            let path = join_rel_path(parent, name);
+            let marker_files: &[&str] = files_by_parent
+                .get(path.as_str())
+                .map_or(&[], Vec::as_slice);
+            let decision = input.filter.evaluate(&FilterContext {
+                vault_id: input.vault_id,
+                parent_dir: parent,
+                name,
+                is_dir: true,
+                marker_files,
+            });
+            if matches!(decision, FilterDecision::Ignore(_)) {
+                filtered_keys.insert(EntryKey::new(parent, name));
+            }
         }
     }
 }
@@ -227,9 +280,14 @@ fn collect_filtered_keys(input: ExclusionInput<'_>, keys: &mut BTreeSet<EntryKey
 fn collect_invalid_names(
     remote: &[NodeSnapshot],
     rules: NameRules,
+    filtered_keys: &BTreeSet<EntryKey>,
     skipped: &mut BTreeMap<EntryKey, SkipReason>,
 ) {
+    let filtered = borrowed_keys(filtered_keys);
     for entry in remote {
+        if contains_snapshot_or_ancestor(&filtered, entry) {
+            continue;
+        }
         let key = (entry.parent_dir.as_str(), entry.name.as_str());
         for (parent, name) in std::iter::once(key).chain(ancestors(&entry.parent_dir)) {
             if is_engine_temporary_name(name) {
@@ -244,9 +302,17 @@ fn collect_invalid_names(
     }
 }
 
-fn collect_case_collisions(remote: &[NodeSnapshot], skipped: &mut BTreeMap<EntryKey, SkipReason>) {
+fn collect_case_collisions(
+    remote: &[NodeSnapshot],
+    filtered_keys: &BTreeSet<EntryKey>,
+    skipped: &mut BTreeMap<EntryKey, SkipReason>,
+) {
+    let filtered = borrowed_keys(filtered_keys);
     let mut names_by_case = BTreeMap::new();
     for entry in remote {
+        if contains_snapshot_or_ancestor(&filtered, entry) {
+            continue;
+        }
         let parent = entry.parent_dir.as_str();
         let name = entry.name.as_str();
         if is_engine_temporary_name(name) {

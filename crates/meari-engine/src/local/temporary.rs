@@ -6,7 +6,7 @@ pub(crate) fn is_engine_temporary_name(name: &str) -> bool {
     temporary_name_middle(name).is_some()
 }
 
-pub(super) fn is_generated_temporary_name(name: &str) -> bool {
+pub(crate) fn is_generated_temporary_name(name: &str) -> bool {
     temporary_name_middle(name).is_some_and(|middle| {
         middle.len() == RANDOM_LENGTH && middle.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })

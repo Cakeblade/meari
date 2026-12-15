@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -35,7 +36,9 @@ fn timestamps_preserve_sign_and_saturate_at_signed_limits() {
     assert_eq!(system_time_ns(UNIX_EPOCH - beyond_limit), i64::MIN);
 }
 
-struct CustomMarkerFilter;
+struct CustomMarkerFilter {
+    calls: AtomicUsize,
+}
 
 impl PathFilter for CustomMarkerFilter {
     fn evaluate(&self, ctx: &FilterContext<'_>) -> FilterDecision {
@@ -43,10 +46,18 @@ impl PathFilter for CustomMarkerFilter {
         if ctx.is_dir {
             assert_eq!(ctx.parent_dir, "");
             assert_eq!(ctx.name, "folder");
-            let mut names = ctx.marker_files.to_vec();
-            names.sort_unstable();
-            assert_eq!(names, ["Thumbs.db", "custom.marker", "ordinary.txt"]);
-            FilterDecision::Ignore(IgnoreReason::UserExcluded)
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                let empty: &[&str] = &[];
+                assert_eq!(ctx.marker_files, empty);
+                FilterDecision::Allow
+            } else {
+                assert_eq!(call, 1);
+                let mut names = ctx.marker_files.to_vec();
+                names.sort_unstable();
+                assert_eq!(names, ["Thumbs.db", "custom.marker", "ordinary.txt"]);
+                FilterDecision::Ignore(IgnoreReason::UserExcluded)
+            }
         } else {
             FilterDecision::Allow
         }
@@ -68,15 +79,19 @@ async fn directory_filter_receives_all_direct_file_names() -> Result<(), Box<dyn
         tokio::fs::write(folder.join(name), b"content").await?;
     }
 
+    let filter = CustomMarkerFilter {
+        calls: AtomicUsize::new(0),
+    };
     let result = scan_vault(ScanInput {
         vault_id: "custom",
         root: temp.path(),
         previous: &[],
-        filter: &CustomMarkerFilter,
+        filter: &filter,
         hasher: &Blake3Hasher::default(),
     })
     .await?;
 
+    assert_eq!(filter.calls.load(Ordering::SeqCst), 2);
     assert_eq!(result.entries, Vec::<NodeSnapshot>::new());
     assert_eq!(
         result.excluded,

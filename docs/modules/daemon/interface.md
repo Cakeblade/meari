@@ -156,6 +156,20 @@ pub trait StateIndex: Send + Sync {
     /// [볼트 조회] (M2) 미등록이면 Ok(None)
     fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError>;
 
+    /// [볼트·제외 규칙 단일 조회] (M7) `filter_preset`과 사용자 제외 규칙 목록을 함께 읽는다.
+    /// 기본 구현은 `get_vault` + `list_exclusions`이며, `SqliteStateIndex`는 단일 `DEFERRED`
+    /// 읽기 트랜잭션으로 오버라이드해 2조회 경합을 제거한다. 미등록이면 Ok(None).
+    fn vault_filter(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<(VaultRecord, Vec<String>)>, IndexError> {
+        let Some(vault) = self.get_vault(vault_id)? else {
+            return Ok(None);
+        };
+        let rules = self.list_exclusions(vault_id)?;
+        Ok(Some((vault, rules)))
+    }
+
     /// [볼트 목록] (M2) vault_id 오름차순
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 
@@ -486,6 +500,7 @@ pub enum SkipReason {
     Io(String),                           // 그 키 하나의 I/O 실패(블롭 없음, 해시 불일치 등)
     Cancelled,                            // M3: 커밋 뒤 취소로 받지 못한 다운로드
     Deferred,                             // M3: RoundControl.deferred로 이번 라운드에서 뺀 키
+    ConflictCopyExcluded,                 // M7: 충돌 사본 이름이 사용자 제외 규칙이나 내장 필터에 걸려 보류함
 }
 
 pub enum EngineError {
@@ -532,7 +547,7 @@ impl SyncEngine {
    * 이 OS에서 쓸 수 없는 원격 이름, Windows 대소문자 충돌 키. 단, 필터로 이미 제외된 원격 키는 `InvalidName`·`CaseCollision` 검사에서 건너뛴다(M7, 제외 규칙으로 `Blocked` 이슈 해소).
    * 읽을 수 없는 폴더의 하위.
    * `RoundControl.deferred`의 키와 그 하위(M3, `Deferred`로 보고).
-   * **제외된 형제·조상 보호 (M7):** 세 쪽에서 뺀 제외 키(`Exclusions.keys`)는 `SyncPlanInput.excluded_keys`로 판정기에 넘겨 충돌 사본 이름 점유(R5)와 조상 폴더 보호(R6·R11)에 반영한다. 또한 판정기가 만든 충돌 사본 이름이 `Exclusions`나 라운드 필터에 걸리면 그 충돌은 이번 라운드에서 실행하지 않고 보류한다(기존 미룬 키 충돌 보호의 확장).
+   * **제외된 형제·조상 보호 (M7):** 세 쪽에서 뺀 제외 키(`Exclusions.keys`)는 `SyncPlanInput.excluded_keys`로 판정기에 넘겨 충돌 사본 이름 점유(R5)와 조상 폴더 보호(R6·R11)에 반영한다. 또한 판정기가 만든 충돌 사본 이름이 `Exclusions`나 라운드 필터에 걸리면 그 충돌(R11 원격 폴더 충돌이면 그 하위 항목 포함)을 `sides`에서 빼고 `excluded_keys`에 포함한 뒤 판정을 1회 재실행해 안전 브레이크·하위 다운로드를 최종 계획과 일치시키고, 보류된 키는 `SkipReason::ConflictCopyExcluded`로 보고한다.
 4. **판정과 승인:** `SyncPlanner`로 판정한다. Base가 있는데 Local이나 Remote가 0개면 빈 쪽 사유, `Hold`면 Hold 사유. 사유가 하나라도 있으면 토큰(사유 태그들 + 정렬된 영향 `EntryKey` 목록의 BLAKE3 앞 12 hex)을 계산하고, `accept_token`이 그 토큰과 같지 않으면 `NeedsApproval`로 끝낸다(동기화 대상·원격·인덱스 무변경. 2번의 엔진 임시 파일 정리는 예외). 같으면 이번 실행에 한해 모든 사유를 통과한다.
 5. **블롭 선행 업로드:** 업로드·충돌 사본의 블롭을 먼저 올린다. 업로드는
    * **건너뛰기 (M5에서 바꿈):** **이번 커밋 시도가 `If-Match`로 삼는 원격 장부**(그 시도의 `remote.manifest`의 파일 항목 ∪ 휴지통 전체, 장부가 없으면 빈 집합)가 이미 가리키는 해시만 올리지 않는다. 그 밖의 해시는 원격에 같은 블롭이 있어도(`head`로 보지 않고) 다시 올린다.
@@ -559,7 +574,7 @@ impl SyncEngine {
      * **바로 멈추는 다운로드(M3-g):** 블롭 요청을 기다리거나 본문을 받고 `sync_all`·해시 확인을 하는 중이면 바로 멈추고 임시 파일을 지운다. 지우기를 기다리되, 진행 중인 블로킹 쓰기는 기다리지 않는다.
      * **교체까지 가는 다운로드:** 검증을 마친 파일은 수정 시각 설정과 교체까지 한다.
      * **보고:** 멈추거나 시작하지 않은 다운로드는 `Cancelled`로 건너뛴다. 원래 파일은 건드리지 않는다. 사본 이름을 바꾼 뒤 원격본 다운로드만 취소됐으면, 다음 라운드는 Base=옛것·Local=없음·Remote=수정본으로 보고 R9로 복구 다운로드한다.
-8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 단 재확인에서 `ChangedBeforeApply`가 나온 키에 Base 행이 있으면, 그 행의 `local_hash`만 비워(`None`) 다음 스캔이 크기·시각이 같아도 파일을 다시 읽게 한다(해시 캐시 무효화). 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 이번 라운드에 반영하지 못한 원격 변경이 있을 수 있는 사유(`ChangedBeforeApply`, `Io`, `Undecidable`, M3의 `Cancelled`·`Deferred`)로 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다. 매 라운드 그대로 반복되는 제외 사유(`Symlink`, `Unreadable`, `InvalidName`, `CaseCollision`, `FileTooLarge`)는 막지 않는다(막으면 `last_etag`가 영영 오르지 않는다).
+8. **인덱스 갱신:** 끝난 키만 `apply_batch`로 반영한다. 업로드·`base_only_updates`는 스캔 때(해시와 같은 시점)의 크기·시각, 다운로드는 7에서 기록한 값. 지운 키·`base_removals`는 `Remove`. 건너뛴 키와 판정 보류 키는 건드리지 않는다. 단 재확인에서 `ChangedBeforeApply`가 나온 키에 Base 행이 있으면, 그 행의 `local_hash`만 비워(`None`) 다음 스캔이 크기·시각이 같아도 파일을 다시 읽게 한다(해시 캐시 무효화). 내용은 같고 시각만 바뀐 파일은 `base_hash`를 그대로 두고 크기·시각·`local_hash`만 갱신한다. 해시 없는 파일은 넣지 않는다. 이번 라운드에 반영하지 못한 원격 변경이 있을 수 있는 사유(`ChangedBeforeApply`, `Io`, `Undecidable`, M3의 `Cancelled`·`Deferred`)로 건너뛴 키가 하나라도 있으면 새 ETag 인자를 `None`으로 둬 `last_etag`를 올리지 않는다. 매 라운드 그대로 반복되는 제외 사유(`Symlink`, `Unreadable`, `InvalidName`, `CaseCollision`, `FileTooLarge`, `ConflictCopyExcluded`)는 막지 않는다(막으면 `last_etag`가 영영 오르지 않는다).
 9. **보고:** `skipped`에는 다음을 담는다.
    * 7의 건너뛴 키.
    * op가 없는데 Local·Base·Remote가 같지 않은 키(`Undecidable`).
@@ -653,7 +668,7 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String;
     * **그 밖에는 `Some(목록)`:** 아래 대상을 경로 순으로 넣는다. `skipped`를 먼저, `unrepresentable`을 뒤에 넣고, 같은 경로는 처음 것만 남긴다. 막힌 것이 없으면 빈 목록이다.
       * `skipped`의 `InvalidName(문제)` → `InvalidName`, `CaseCollision` → `CaseCollision`, `FileTooLarge { size, limit }` → `FileTooLarge`. 경로는 키의 상대 경로다.
       * `unrepresentable`의 손실 변환한 경로 → `InvalidName`.
-      * 그 밖의 건너뛰기(`Symlink`, `Deferred`, 곧 풀리는 이유)는 넣지 않는다.
+      * 그 밖의 건너뛰기(`Symlink`, `Deferred`, `ConflictCopyExcluded`, 곧 풀리는 이유)는 넣지 않는다.
     * **설명 (`detail`, 고정 문구):**
       * `InvalidName`: `this name cannot be used on this device (<문제>); rename it on the device that created it`. `<문제>`는 `NameProblem`마다 다음과 같다: `Empty` → `is empty`, `DotOrDotDot` → `is . or ..`, `Separator` → `contains a path separator`, `Nul` → `contains a NUL character`, `ReservedCharacter(c)` → `contains '<c>'`, `ControlCharacter` → `contains a control character`, `ReservedDeviceName` → `is a reserved device name`, `TrailingDotOrSpace` → `ends with a dot or space`.
       * 표현할 수 없는 이름: `this name is not valid UTF-8 and cannot be synced; rename it`
@@ -732,6 +747,17 @@ impl SyncRequests {
     pub fn new() -> Self;
     pub fn request(&self, vault_id: &str);      // 듣는 루프가 없으면 아무 일도 없다
 }
+/// M7: NotifySource·감독자·볼트 루프·HTTP 계층이 공유하는 볼트별 동적 PathFilter 캐시.
+/// 미등록 볼트는 `FilterDecision::Allow`로 폴백하며, 갱신과 제거는 내부 `refresh_lock`으로
+/// 직렬화한다(`async` 함수에서는 반드시 `spawn_blocking` 안에서만 호출).
+#[derive(Clone, Debug, Default)]
+pub struct VaultFilterCache { /* default_filter + RwLock<HashMap<String, Arc<VaultPathFilter>>> + refresh_lock */ }
+impl VaultFilterCache {
+    pub fn new(default_filter: Arc<dyn PathFilter>) -> Self;
+    pub fn refresh_from_index(&self, index: &dyn StateIndex, vault_id: &str) -> Result<(), IndexError>;
+    pub fn remove(&self, vault_id: &str);
+}
+impl PathFilter for VaultFilterCache { ... }
 /// M6: 감독자에게 보내는 해제 요청. 복제본끼리 같은 자리다. 감독자가 시작할 때 보내는 쪽을 붙이고,
 /// 종료가 시작되면 뗀다. 붙은 감독자가 없으면 요청은 곧바로 ShuttingDown이다
 #[derive(Clone, Debug, Default)]
@@ -807,7 +833,7 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
     * 기다리는 중, 라운드 중, 밀린 기록 중에는 받는다(밀린 기록 중에는 표시만 하고, 폴링은 기록이 끝난 뒤다).
     * 장부 폴링(`HEAD`) 중에는 받지 않는다. 지금처럼 종료만 본다. 그동안 온 요청은 통로에 남았다가 폴링이 끝난 뒤 처리된다. 폴링 중에 받아 표시하면, 복원 전 장부를 읽었을 수 있는 그 폴링의 `poll_finished`가 표시를 지워 요청을 잃는다.
   * **제외 규칙 변경 요청(`sync_requests`, M7):** 시작할 때 `context.sync_requests`를 구독한다. 자기 볼트 id가 오거나(`Lagged` 포함) 수신하면 `scheduler.exclusions_changed(now)`를 부른다. 대기 구간, 라운드 실행 중, 밀린 기록 중 모두 받으므로 라운드가 도는 도중에 규칙이 바뀌어도 끝난 즉시 새 스냅샷으로 한 라운드를 더 돈다.
-  * **감시자 필터 캐시 갱신(M7):** `NotifySource`는 `context.filter_cache`(`RwLock<HashMap<String, VaultFilterRules>>` 기반 `PathFilter`, 캐시에 없는 볼트는 `Allow` 폴백)를 쓴다. 데몬 기동, HTTP API의 규칙 변경·`exclude_path`, `VaultLoop`의 매 라운드 시작 시 캐시를 갱신하고, 볼트 해제 시 캐시에서 제거한다.
+  * **감시자 필터 캐시 갱신(M7):** `NotifySource`는 `context.filter_cache`(`VaultFilterCache`, `Arc<VaultPathFilter>` 맵, 캐시에 없는 볼트와 갱신 실패는 `Allow` 폴백)를 쓴다. 데몬 기동, HTTP API의 규칙 변경·`exclude_path`, `VaultLoop`의 라운드 시작(`watcher.restart` 직전) 시 `spawn_blocking` 안에서 캐시를 갱신하고, 볼트 해제 마무리 및 `VaultExit::Removed` 시 `spawn_blocking` 안에서 캐시에서 제거한다.
   * **기다리기:** `tokio::select!`는 `biased;`로 순서를 고정한다: 종료 → 로컬 변경 → 재개 → 제외 규칙 변경 요청 → 폴링 요청 → 밀린 기록·우편함 시각 → 스케줄러의 깨어날 시각. 멈춘 시간에서는 여러 시각이 자주 겹치므로 무작위로 고르면 테스트가 흔들린다.
   * **종료:**
     * 기다리는 중이면 곧바로 돌아온다. 폴링 중이면 버린다.

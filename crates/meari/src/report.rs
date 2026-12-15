@@ -80,6 +80,9 @@ impl Display for SkipMessage<'_> {
                 f.write_str("download stopped before it finished; next round retries")
             }
             SkipReason::Deferred => f.write_str("left for a later round while it keeps changing"),
+            SkipReason::ConflictCopyExcluded => {
+                f.write_str("conflict copy name matches an exclusion rule")
+            }
         }
     }
 }
@@ -140,6 +143,10 @@ mod tests {
             (
                 SkipReason::Io("blob is missing".to_owned()),
                 "I/O error: blob is missing",
+            ),
+            (
+                SkipReason::ConflictCopyExcluded,
+                "conflict copy name matches an exclusion rule",
             ),
         ] {
             assert_eq!(SkipMessage(&reason).to_string(), text);

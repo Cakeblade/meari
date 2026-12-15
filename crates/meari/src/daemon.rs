@@ -12,7 +12,8 @@ use meari_core::policy::SafetyThresholds;
 use meari_engine::daemon::gc_schedule::GcSchedule;
 use meari_engine::daemon::outcome::TrashLimits;
 use meari_engine::daemon::runtime::{
-    DaemonContext, PollRequests, RuntimeConfig, VaultRemovals, run_daemon_with_lock,
+    DaemonContext, PollRequests, RuntimeConfig, SyncRequests, VaultFilterCache, VaultRemovals,
+    run_daemon_with_lock,
 };
 use meari_engine::daemon::watch::NotifySource;
 use meari_engine::lock::{LOCK_WAIT, LockError, LockGuard, lock_daemon};
@@ -41,17 +42,20 @@ pub(super) async fn run(
         .open_store(settings)
         .map_err(|error| format!("could not open remote store: {error}"))?;
     let index = Arc::new(open_index(state_dir.clone()).await?);
+    let filter_cache = VaultFilterCache::new(Arc::new(DefaultPathFilter));
 
     let context = Arc::new(DaemonContext {
         engine: Arc::new(sync::engine(Arc::clone(&index), store)),
         inbox: index,
-        events: Arc::new(NotifySource::new(Arc::new(DefaultPathFilter))),
+        events: Arc::new(NotifySource::new(Arc::new(filter_cache.clone()))),
         state_dir,
         device_name,
         remote,
         safety_limits: SafetyThresholds::default(),
         transfers: TransferLimits::new(8, 2),
         poll_requests: PollRequests::new(),
+        sync_requests: SyncRequests::new(),
+        filter_cache,
         removals: VaultRemovals::new(),
         config: runtime_config(input),
     });

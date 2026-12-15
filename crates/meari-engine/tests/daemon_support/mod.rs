@@ -28,8 +28,8 @@ use meari_core::storage::{
     WriteCondition,
 };
 use meari_engine::daemon::runtime::{
-    DaemonContext, DaemonError, PollRequests, RuntimeConfig, VaultExit, VaultRemovals, run_daemon,
-    run_vault,
+    DaemonContext, DaemonError, PollRequests, RuntimeConfig, SyncRequests, VaultExit,
+    VaultFilterCache, VaultRemovals, run_daemon, run_vault,
 };
 use meari_engine::daemon::watch::{ChangeSender, EventSource, WatchError, Watching};
 use meari_engine::hasher::Blake3Hasher;
@@ -615,6 +615,10 @@ pub struct VaultLoop {
     pub state: tempfile::TempDir,
     /// The loop's context's poll requests (M4).
     pub poll_requests: PollRequests,
+    /// The loop's context's sync requests (M7).
+    pub sync_requests: SyncRequests,
+    /// The loop's context's dynamic path filter cache (M7).
+    pub filter_cache: VaultFilterCache,
     shutdown: CancellationToken,
     resumed: watch::Sender<u64>,
     task: JoinHandle<VaultExit>,
@@ -659,6 +663,8 @@ pub fn daemon_context(
         safety_limits: options.limits,
         transfers: TransferLimits::new(8, 2),
         poll_requests: PollRequests::new(),
+        sync_requests: SyncRequests::new(),
+        filter_cache: VaultFilterCache::new(Arc::new(DefaultPathFilter)),
         removals: VaultRemovals::new(),
         config: options.config,
     })
@@ -676,6 +682,8 @@ impl VaultLoop {
         let events = Arc::clone(&options.events);
         let context = daemon_context(&device.index, &probe, state.path(), options);
         let poll_requests = context.poll_requests.clone();
+        let sync_requests = context.sync_requests.clone();
+        let filter_cache = context.filter_cache.clone();
         let vault = device
             .index
             .get_vault(VAULT)?
@@ -695,6 +703,8 @@ impl VaultLoop {
             events,
             state,
             poll_requests,
+            sync_requests,
+            filter_cache,
             shutdown,
             resumed,
             task,
