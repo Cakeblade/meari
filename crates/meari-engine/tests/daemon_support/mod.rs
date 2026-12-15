@@ -517,13 +517,15 @@ impl StateIndex for FlakyIndex {
         self.inner.apply_batch(vault_id, mutations, new_remote_etag)
     }
 
-    fn register_vault(
+    fn register_vault_with_filter(
         &self,
         vault_id: &str,
         local_path: &str,
         remote: &RemoteIdentity,
+        filter_preset: bool,
     ) -> Result<(), IndexError> {
-        self.inner.register_vault(vault_id, local_path, remote)
+        self.inner
+            .register_vault_with_filter(vault_id, local_path, remote, filter_preset)
     }
 
     fn get_vault(&self, vault_id: &str) -> Result<Option<VaultRecord>, IndexError> {
@@ -536,6 +538,22 @@ impl StateIndex for FlakyIndex {
 
     fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError> {
         self.inner.remove_vault(vault_id)
+    }
+
+    fn list_exclusions(&self, vault_id: &str) -> Result<Vec<String>, IndexError> {
+        self.inner.list_exclusions(vault_id)
+    }
+
+    fn add_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError> {
+        self.inner.add_exclusion(vault_id, pattern)
+    }
+
+    fn remove_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError> {
+        self.inner.remove_exclusion(vault_id, pattern)
+    }
+
+    fn set_filter_preset(&self, vault_id: &str, enabled: bool) -> Result<(), IndexError> {
+        self.inner.set_filter_preset(vault_id, enabled)
     }
 
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError> {

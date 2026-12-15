@@ -80,6 +80,7 @@ pub struct SyncPlanInput<'a> {
     pub base_entries: &'a [NodeSnapshot],
     pub remote_entries: &'a [NodeSnapshot],
     pub safety_limits: SafetyThresholds,
+    pub excluded_keys: &'a [EntryKey],
 }
 
 /// Fixed output of 3-way synchronization planning.

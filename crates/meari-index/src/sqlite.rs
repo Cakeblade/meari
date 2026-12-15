@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use meari_core::builtin::ExclusionRule;
 use meari_core::index::{
     BlockedPath, ConflictCopyRecord, IndexError, IndexMutation, IssueResolution, RemoteIdentity,
     RoundRecord, SearchQuery, StateIndex, TrashCheck, VaultRecord, VaultState,
@@ -17,12 +18,13 @@ use rusqlite::{
     Connection, Params, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
 
-use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL};
+use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL, MIGRATE_V3_SQL};
 
 mod blocked;
+mod exclusions;
 mod inbox;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const ENTRY_COLUMNS: &str =
     "parent_dir, name, is_dir, base_hash, local_hash, size, mtime_ns, sync_status";
@@ -95,7 +97,8 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), IndexError> {
         let (next_version, sql) = match version {
             0 => (SCHEMA_VERSION, INITIAL_SCHEMA_SQL),
             1 => (2, MIGRATE_V1_SQL),
-            2 => (SCHEMA_VERSION, MIGRATE_V2_SQL),
+            2 => (3, MIGRATE_V2_SQL),
+            3 => (SCHEMA_VERSION, MIGRATE_V3_SQL),
             SCHEMA_VERSION => return Ok(()),
             value => return Err(unsupported_schema_version(value)),
         };
@@ -243,15 +246,16 @@ impl StateIndex for SqliteStateIndex {
         })
     }
 
-    fn register_vault(
+    fn register_vault_with_filter(
         &self,
         vault_id: &str,
         local_path: &str,
         remote: &RemoteIdentity,
+        filter_preset: bool,
     ) -> Result<(), IndexError> {
         validate_vault_path(local_path)?;
         self.with_write_transaction(|transaction| {
-            register_vault_transaction(transaction, vault_id, local_path, remote)
+            register_vault_transaction(transaction, vault_id, local_path, remote, filter_preset)
         })
     }
 
@@ -277,6 +281,26 @@ impl StateIndex for SqliteStateIndex {
                 return Err(IndexError::VaultNotFound(vault_id.to_owned()));
             }
             Ok(())
+        })
+    }
+
+    fn list_exclusions(&self, vault_id: &str) -> Result<Vec<String>, IndexError> {
+        self.with_connection(|conn| exclusions::list(conn, vault_id))
+    }
+
+    fn add_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError> {
+        let rule = ExclusionRule::parse(pattern)?;
+        self.with_write_transaction(|transaction| exclusions::add(transaction, vault_id, &rule))
+    }
+
+    fn remove_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError> {
+        let rule = ExclusionRule::parse(pattern)?;
+        self.with_write_transaction(|transaction| exclusions::remove(transaction, vault_id, &rule))
+    }
+
+    fn set_filter_preset(&self, vault_id: &str, enabled: bool) -> Result<(), IndexError> {
+        self.with_write_transaction(|transaction| {
+            exclusions::set_filter_preset(transaction, vault_id, enabled)
         })
     }
 
@@ -312,9 +336,16 @@ impl StateIndex for SqliteStateIndex {
                     token,
                     target_path,
                     detail,
-                } => {
-                    record_needs_approval(transaction, vault_id, *at_ms, token, target_path, detail)
-                }
+                    excludable,
+                } => record_needs_approval(
+                    transaction,
+                    vault_id,
+                    *at_ms,
+                    token,
+                    target_path,
+                    detail,
+                    *excludable,
+                ),
                 RoundRecord::Failed { message } => {
                     transaction
                         .execute(
@@ -414,6 +445,7 @@ fn record_needs_approval(
     token: &str,
     target_path: &str,
     detail: &str,
+    excludable: bool,
 ) -> Result<(), IndexError> {
     transaction
         .execute(
@@ -422,12 +454,23 @@ fn record_needs_approval(
         )
         .map_err(backend)?;
     if let Some(issue) = inbox::open_hold(transaction, vault_id)? {
-        if issue.approval_token.as_deref() == Some(token) {
+        if issue.approval_token.as_deref() == Some(token)
+            && issue.target_path == target_path
+            && issue.excludable == excludable
+        {
             return Ok(());
         }
         inbox::close_issue(transaction, issue.issue_id, IssueResolution::Superseded)?;
     }
-    inbox::insert_hold(transaction, vault_id, at_ms, token, target_path, detail)
+    inbox::insert_hold(
+        transaction,
+        vault_id,
+        at_ms,
+        token,
+        target_path,
+        detail,
+        excludable,
+    )
 }
 
 fn query_entries(
@@ -511,6 +554,7 @@ fn register_vault_transaction(
     vault_id: &str,
     local_path: &str,
     remote: &RemoteIdentity,
+    filter_preset: bool,
 ) -> Result<(), IndexError> {
     if vault_exists(transaction, vault_id)? {
         return Err(IndexError::VaultAlreadyExists(vault_id.to_owned()));
@@ -529,9 +573,15 @@ fn register_vault_transaction(
     }
     transaction
         .execute(
-            "INSERT INTO vaults (vault_id, local_path, remote_endpoint, remote_bucket)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![vault_id, local_path, remote.endpoint(), remote.bucket()],
+            "INSERT INTO vaults (vault_id, local_path, remote_endpoint, remote_bucket, filter_preset)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                vault_id,
+                local_path,
+                remote.endpoint(),
+                remote.bucket(),
+                i64::from(filter_preset),
+            ],
         )
         .map_err(backend)?;
     Ok(())
@@ -889,7 +939,7 @@ mod tests {
                 .map_err(backend)
             })
             .expect("table count");
-        assert_eq!(tables, 0, "opening version 3 must leave its schema intact");
+        assert_eq!(tables, 0, "opening version 4 must leave its schema intact");
     }
 
     #[test]
@@ -952,8 +1002,8 @@ mod tests {
             second.expect("second open");
         });
 
-        assert_eq!(schema_version(&v1).expect("migrated version"), 3);
-        for (version, expected_state) in [(1, 1), (2, 0)] {
+        assert_eq!(schema_version(&v1).expect("migrated version"), 4);
+        for (version, expected_state) in [(1, 1), (2, 0), (3, 0)] {
             let backup = Connection::open(dir.path().join(format!("state.db.v{version}-backup")))
                 .expect("backup");
             assert_eq!(schema_version(&backup).expect("backup version"), version);

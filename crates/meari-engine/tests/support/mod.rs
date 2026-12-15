@@ -330,6 +330,7 @@ impl Device {
                 max_batch_upload_bytes: u64::MAX,
                 max_batch_delete_count: usize::MAX,
             },
+            excluded_keys: &[],
         }) {
             SyncPlanOutput::Ready(plan) => Ok(plan),
             SyncPlanOutput::Hold { reason, .. } => Err(format!("sync held: {reason:?}").into()),

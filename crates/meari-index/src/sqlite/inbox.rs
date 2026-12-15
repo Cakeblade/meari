@@ -1,12 +1,13 @@
+use meari_core::builtin::ExclusionRule;
 use meari_core::index::{
     ConflictCopyRecord, InboxIssue, IndexError, IssueCounts, IssueInbox, IssueKind, IssueResolution,
 };
 use rusqlite::{Connection, Params, Row, Transaction, params};
 
-use super::{SqliteStateIndex, backend};
+use super::{SqliteStateIndex, backend, exclusions};
 
 const ISSUE_COLUMNS: &str = "issue_id, vault_id, kind, target_path, detail_msg, created_at,
-                            resolved, approval_token, requested_action";
+                            resolved, approval_token, requested_action, excludable";
 // Even an INSERT ignored by ON CONFLICT advances the issue sequence.
 pub(super) const OPEN_ISSUE_SQL: &str = "SELECT 1 FROM inbox_issues
     WHERE vault_id = ?1 AND kind = ?2 AND target_path = ?3 AND resolved = 0";
@@ -122,6 +123,22 @@ impl IssueInbox for SqliteStateIndex {
             require_issue(transaction, issue_id)
         })
     }
+
+    fn exclude_hold_issue(&self, issue_id: i64) -> Result<InboxIssue, IndexError> {
+        self.with_write_transaction(|transaction| {
+            let issue = require_issue(transaction, issue_id)?;
+            require_open(transaction, &issue)?;
+            if issue.kind != IssueKind::MassChangeHold
+                || !issue.excludable
+                || issue.approval_requested
+            {
+                return Err(action_not_allowed(&issue));
+            }
+            let rule = ExclusionRule::from_exact_path(&issue.target_path)?;
+            exclusions::add_in_tx(transaction, &issue.vault_id, rule.as_str())?;
+            Ok(issue)
+        })
+    }
 }
 
 fn query_issues(conn: &Connection, sql: &str) -> Result<Vec<InboxIssue>, IndexError> {
@@ -206,6 +223,7 @@ fn row_to_issue(row: &Row<'_>) -> Result<InboxIssue, IndexError> {
         created_at_ms: row.get("created_at").map_err(backend)?,
         approval_token: row.get("approval_token").map_err(backend)?,
         approval_requested: approval_from_code(row.get("requested_action").map_err(backend)?)?,
+        excludable: excludable_from_code(row.get("excludable").map_err(backend)?)?,
         resolution: resolution_from_code(row.get("resolved").map_err(backend)?)?,
     })
 }
@@ -226,6 +244,16 @@ fn approval_from_code(code: Option<i64>) -> Result<bool, IndexError> {
         Some(1 | 2) => Ok(true),
         Some(value) => Err(IndexError::Backend(format!(
             "invalid requested_action value: {value}"
+        ))),
+    }
+}
+
+fn excludable_from_code(code: i64) -> Result<bool, IndexError> {
+    match code {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(IndexError::Backend(format!(
+            "invalid excludable value: {value}"
         ))),
     }
 }
@@ -324,12 +352,20 @@ pub(super) fn insert_hold(
     token: &str,
     target_path: &str,
     detail: &str,
+    excludable: bool,
 ) -> Result<(), IndexError> {
     transaction
         .execute(
-            "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at, approval_token)
-             VALUES (?1, 3, ?2, ?3, ?4, ?5)",
-            params![vault_id, target_path, detail, at_ms, token],
+            "INSERT INTO inbox_issues (vault_id, kind, target_path, detail_msg, created_at, approval_token, excludable)
+             VALUES (?1, 3, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                vault_id,
+                target_path,
+                detail,
+                at_ms,
+                token,
+                i64::from(excludable)
+            ],
         )
         .map_err(backend)?;
     Ok(())

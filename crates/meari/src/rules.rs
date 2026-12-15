@@ -174,6 +174,8 @@ impl From<IndexError> for ResolveError {
             | IndexError::OverlappingVaultPath(..)
             | IndexError::InvalidVaultPath(..)
             | IndexError::VaultAlreadyExists(..)
+            | IndexError::InvalidExclusionRule(..)
+            | IndexError::ExclusionLimitExceeded { .. }
             | IndexError::Backend(..) => Self::Index(error),
         }
     }

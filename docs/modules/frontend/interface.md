@@ -222,7 +222,7 @@
     1. 볼트 id 문자 집합(`[a-z0-9_-]`)과 길이.
     2. 로컬 경로: 입력이 절대 경로이고(`Path::is_absolute`. Windows의 `C:foo`·`\foo`는 아니다), 있는 폴더, 정규화, UTF-8. 절대 경로 요구는 HTTP만이다. 데몬의 작업 폴더는 클라이언트와 상관없기 때문이다. CLI `vault add`는 상대 경로를 셸 위치 기준으로 받는다.
     3. 상태 폴더가 볼트 안에 있지 않음.
-    4. 데몬의 원격 설정과 `use_default_filter`로 `register_vault`(한 트랜잭션, M7에서 `use_default_filter: false` 허용). `VaultAlreadyExists`·`OverlappingVaultPath`는 `409 vault_conflict`, `InvalidVaultPath`는 `400`이다.
+    4. 데몬의 원격 설정과 `use_default_filter`로 `register_vault_with_filter`(한 트랜잭션, M7에서 `use_default_filter: false` 허용). `VaultAlreadyExists`·`OverlappingVaultPath`는 `409 vault_conflict`, `InvalidVaultPath`는 `400`이다.
     * 1~3의 실패는 `400 bad_request`다.
   * **출력:** `201`과 새 볼트의 `VaultStatusDto`.
   * 감독자가 다음 볼트 목록 읽기(5초 안)에 그 볼트의 루프를 띄운다. (최초부터 제외해야 하는 경로가 있으면 데몬이 꺼진 상태에서 등록·규칙 추가 뒤 띄우거나, 등록 전 폴더 정리를 권장한다.)

@@ -191,6 +191,16 @@ fn plan_output(
     remote: &[NodeSnapshot],
     safety_limits: SafetyThresholds,
 ) -> SyncPlanOutput {
+    plan_output_with_excluded(base, local, remote, safety_limits, &[])
+}
+
+fn plan_output_with_excluded(
+    base: &[NodeSnapshot],
+    local: &[NodeSnapshot],
+    remote: &[NodeSnapshot],
+    safety_limits: SafetyThresholds,
+    excluded_keys: &[EntryKey],
+) -> SyncPlanOutput {
     DefaultSyncPlanner::new(Arc::new(DefaultConflictNamer)).plan(SyncPlanInput {
         vault_id: "vault",
         device_name: "dev",
@@ -198,12 +208,28 @@ fn plan_output(
         base_entries: base,
         remote_entries: remote,
         safety_limits,
+        excluded_keys,
     })
 }
 
-#[expect(clippy::panic, reason = "test helper fails on unexpected Hold")]
 fn plan(base: &[NodeSnapshot], local: &[NodeSnapshot], remote: &[NodeSnapshot]) -> SyncPlan {
-    match plan_output(base, local, remote, limits(UNLIMITED, u64::MAX, UNLIMITED)) {
+    plan_with_excluded(base, local, remote, &[])
+}
+
+#[expect(clippy::panic, reason = "test helper fails on unexpected Hold")]
+fn plan_with_excluded(
+    base: &[NodeSnapshot],
+    local: &[NodeSnapshot],
+    remote: &[NodeSnapshot],
+    excluded_keys: &[EntryKey],
+) -> SyncPlan {
+    match plan_output_with_excluded(
+        base,
+        local,
+        remote,
+        limits(UNLIMITED, u64::MAX, UNLIMITED),
+        excluded_keys,
+    ) {
         SyncPlanOutput::Ready(plan) => plan,
         SyncPlanOutput::Hold { reason, .. } => panic!("unexpected hold: {reason:?}"),
     }
@@ -770,4 +796,190 @@ fn delete_outranks_create_and_create_outranks_bytes() {
         hold_reason(&plan_output(&base_u, &local_u, &remote_u, none)),
         Some(HoldReason::MassCreate)
     );
+}
+
+#[test]
+fn summary_path_uses_entry_paths_for_new_dirs_and_single_files() {
+    // 1. New directory directly under the vault root + children -> "build_out" (not "").
+    let local_root_dir = vec![
+        dir_at("", "build_out", LOCAL_MTIME),
+        file_at("build_out", "a.o", 1, LOCAL_MTIME),
+        file_at("build_out/sub", "b.o", 2, LOCAL_MTIME),
+    ];
+    assert!(matches!(
+        plan_output(&[], &local_root_dir, &[], limits(2, u64::MAX, UNLIMITED)),
+        SyncPlanOutput::Hold {
+            reason: HoldReason::MassCreate,
+            ref summary_path,
+            affected_count: 3,
+            ..
+        } if summary_path == "build_out"
+    ));
+
+    // 2. New subdirectory under an existing folder -> "project/build_out" (not "project").
+    let base_nested = vec![dir_at("", "project", BASE_MTIME)];
+    let local_nested = vec![
+        dir_at("", "project", BASE_MTIME),
+        dir_at("project", "build_out", LOCAL_MTIME),
+        file_at("project/build_out", "a.o", 1, LOCAL_MTIME),
+        file_at("project/build_out", "b.o", 2, LOCAL_MTIME),
+    ];
+    assert!(matches!(
+        plan_output(
+            &base_nested,
+            &local_nested,
+            &base_nested,
+            limits(2, u64::MAX, UNLIMITED),
+        ),
+        SyncPlanOutput::Hold {
+            reason: HoldReason::MassCreate,
+            ref summary_path,
+            ..
+        } if summary_path == "project/build_out"
+    ));
+
+    // 3. Single large file under an existing folder -> "docs/huge.iso" (not "docs").
+    let base_single = vec![dir_at("", "docs", BASE_MTIME)];
+    let local_single = vec![
+        dir_at("", "docs", BASE_MTIME),
+        file_at("docs", "huge.iso", 1, LOCAL_MTIME),
+    ];
+    assert!(matches!(
+        plan_output(
+            &base_single,
+            &local_single,
+            &base_single,
+            limits(UNLIMITED, 50, UNLIMITED),
+        ),
+        SyncPlanOutput::Hold {
+            reason: HoldReason::MassUploadBytes,
+            ref summary_path,
+            ..
+        } if summary_path == "docs/huge.iso"
+    ));
+
+    // 4. Single large conflicting file -> original path "docs/huge.iso" (not conflict copy name).
+    let base_conflict = vec![
+        dir_at("", "docs", BASE_MTIME),
+        file_at("docs", "huge.iso", 1, BASE_MTIME),
+    ];
+    let local_conflict = vec![
+        dir_at("", "docs", BASE_MTIME),
+        file_at("docs", "huge.iso", 2, LOCAL_MTIME),
+    ];
+    let remote_conflict = vec![
+        dir_at("", "docs", BASE_MTIME),
+        file_at("docs", "huge.iso", 3, REMOTE_MTIME),
+    ];
+    assert!(matches!(
+        plan_output(
+            &base_conflict,
+            &local_conflict,
+            &remote_conflict,
+            limits(UNLIMITED, 50, UNLIMITED),
+        ),
+        SyncPlanOutput::Hold {
+            reason: HoldReason::MassUploadBytes,
+            ref summary_path,
+            ..
+        } if summary_path == "docs/huge.iso"
+    ));
+}
+
+#[test]
+fn conflict_naming_avoids_excluded_sibling_names() {
+    let base = vec![file_at("docs", "a.txt", 1, BASE_MTIME)];
+    let local = vec![file_at("docs", "a.txt", 2, LOCAL_MTIME)];
+    let remote = vec![file_at("docs", "a.txt", 3, REMOTE_MTIME)];
+    let excluded = vec![EntryKey::new("docs", "a (dev).txt")];
+
+    let output = plan_with_excluded(&base, &local, &remote, &excluded);
+    assert_eq!(output.conflicts.len(), 1);
+    assert_eq!(
+        output
+            .conflicts
+            .first()
+            .map(|op| op.conflict_copy_name.as_str()),
+        Some("a (dev 2).txt")
+    );
+}
+
+#[test]
+fn excluded_descendants_protect_ancestor_folders_from_delete_and_type_change() {
+    let excluded = vec![EntryKey::new("docs/sub", "keep.txt")];
+    let base = vec![
+        dir_at("", "docs", BASE_MTIME),
+        dir_at("docs", "sub", BASE_MTIME),
+    ];
+
+    // 1. Local deletes docs/ and docs/sub/: remote folders must not be trashed.
+    let local_deleted = plan_with_excluded(&base, &[], &base, &excluded);
+    assert!(
+        local_deleted.remote_trash_moves.is_empty(),
+        "remote ancestor dirs must stay: {local_deleted:?}"
+    );
+    assert!(
+        local_deleted.uploads.is_empty(),
+        "unexpected uploads: {local_deleted:?}"
+    );
+
+    // 2. Remote deletes docs/ and docs/sub/: local folders must not be deleted or re-uploaded.
+    let remote_deleted = plan_with_excluded(&base, &base, &[], &excluded);
+    assert!(
+        remote_deleted.local_deletes.is_empty(),
+        "local ancestor dirs must stay: {remote_deleted:?}"
+    );
+    assert!(
+        remote_deleted.uploads.is_empty(),
+        "excluded-only ancestors must not be uploaded: {remote_deleted:?}"
+    );
+
+    // 3. Remote deletes docs/ while a non-excluded local file docs/new.txt also survives:
+    //    surviving_ancestors wins so docs/ IS uploaded to keep the surviving child's hierarchy.
+    let local_with_survivor = vec![
+        dir_at("", "docs", BASE_MTIME),
+        dir_at("docs", "sub", BASE_MTIME),
+        file_at("docs", "new.txt", 1, LOCAL_MTIME),
+    ];
+    let mixed = plan_with_excluded(&base, &local_with_survivor, &[], &excluded);
+    assert!(
+        mixed
+            .uploads
+            .iter()
+            .any(|op| op.entry.parent_dir.is_empty() && op.entry.name == "docs"),
+        "docs must be uploaded for surviving child: {mixed:?}"
+    );
+    assert!(
+        !mixed
+            .uploads
+            .iter()
+            .any(|op| op.entry.parent_dir == "docs" && op.entry.name == "sub"),
+        "excluded-only docs/sub must not be uploaded: {mixed:?}"
+    );
+
+    // 4. Local replaces docs/ with a file: remote folder preserved via Conflict.
+    let local_file = vec![file_at("", "docs", 2, LOCAL_MTIME)];
+    let local_replaced = plan_with_excluded(&base, &local_file, &base, &excluded);
+    assert_eq!(local_replaced.conflicts.len(), 1);
+    assert_eq!(
+        local_replaced
+            .conflicts
+            .first()
+            .map(|op| op.local_entry.name.as_str()),
+        Some("docs")
+    );
+    assert!(
+        local_replaced.remote_trash_moves.is_empty(),
+        "remote folder must stay: {local_replaced:?}"
+    );
+
+    // 5. Remote replaces docs/ with a file: docs/ and its descendants are skipped (R11 + R12).
+    let remote_file = vec![file_at("", "docs", 3, REMOTE_MTIME)];
+    let local_with_child = vec![
+        dir_at("", "docs", BASE_MTIME),
+        dir_at("docs", "sub", BASE_MTIME),
+        file_at("docs", "other.txt", 1, LOCAL_MTIME),
+    ];
+    let remote_replaced = plan_with_excluded(&base, &local_with_child, &remote_file, &excluded);
+    assert_eq!(remote_replaced, SyncPlan::default());
 }

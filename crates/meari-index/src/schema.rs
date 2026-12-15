@@ -38,6 +38,22 @@ CREATE TABLE blocked_paths (
 
 pub(crate) const MIGRATE_V2_SQL: &str = v3_schema_sql!();
 
+macro_rules! v4_schema_sql {
+    () => {
+        r"
+ALTER TABLE inbox_issues ADD COLUMN excludable INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE vault_exclusions (
+    vault_id TEXT NOT NULL REFERENCES vaults(vault_id) ON DELETE CASCADE,
+    pattern  TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (vault_id, pattern)
+) WITHOUT ROWID;
+"
+    };
+}
+
+pub(crate) const MIGRATE_V3_SQL: &str = v4_schema_sql!();
+
 pub const INITIAL_SCHEMA_SQL: &str = concat!(
     r"
 CREATE TABLE IF NOT EXISTS vaults (
@@ -81,5 +97,6 @@ CREATE TABLE IF NOT EXISTS inbox_issues (
 );
 ",
     v2_schema_sql!(),
-    v3_schema_sql!()
+    v3_schema_sql!(),
+    v4_schema_sql!()
 );

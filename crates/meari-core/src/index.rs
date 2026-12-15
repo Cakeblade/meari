@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::builtin::ExclusionRuleError;
 use crate::model::{EntryRecord, TaggedHash};
 
 /// Errors produced by [`StateIndex`] implementations.
@@ -30,6 +31,10 @@ pub enum IndexError {
     /// trash threshold, acknowledging a hold, or completing a GC approval of another kind.
     #[error("issue #{issue_id} ({kind:?}) does not allow this action")]
     IssueActionNotAllowed { issue_id: i64, kind: IssueKind },
+    #[error("{0}")]
+    InvalidExclusionRule(#[from] ExclusionRuleError),
+    #[error("vault {vault_id} already has {limit} exclusion rules")]
+    ExclusionLimitExceeded { vault_id: String, limit: usize },
     #[error("index backend error: {0}")]
     Backend(String),
 }
@@ -139,6 +144,8 @@ pub enum RoundRecord {
         token: String,
         target_path: String,
         detail: String,
+        /// Whether this hold can be resolved by excluding `target_path`.
+        excludable: bool,
     },
     /// The round ended with an error.
     Failed { message: String },
@@ -216,6 +223,8 @@ pub struct InboxIssue {
     /// Approval token of a `MassChangeHold`; `None` for other kinds.
     pub approval_token: Option<String>,
     pub approval_requested: bool,
+    /// Whether `exclude_path` is allowed on this `MassChangeHold` issue.
+    pub excludable: bool,
     /// `None` while the issue is open.
     pub resolution: Option<IssueResolution>,
 }
@@ -262,16 +271,29 @@ pub trait StateIndex: Send + Sync {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
 
-    /// Registers a vault. Checks run in this order: `InvalidVaultPath` when `local_path` is
-    /// empty, does not start at a root (`/`, `\`, or a drive such as `C:\`), is only a root
-    /// with no components, or has a `.` or `..` component; `VaultAlreadyExists` for a duplicate id; `OverlappingVaultPath` when
-    /// `local_path` equals, contains, or lies inside another vault's path, compared component
-    /// by component with extended-length prefixes ignored (case-insensitive on Windows).
+    /// Registers a vault with `filter_preset` enabled (`true`). Checks run in this order:
+    /// `InvalidVaultPath` when `local_path` is empty, does not start at a root (`/`, `\`, or a
+    /// drive such as `C:\`), is only a root with no components, or has a `.` or `..` component;
+    /// `VaultAlreadyExists` for a duplicate id; `OverlappingVaultPath` when `local_path` equals,
+    /// contains, or lies inside another vault's path, compared component by component with
+    /// extended-length prefixes ignored (case-insensitive on Windows).
     fn register_vault(
         &self,
         vault_id: &str,
         local_path: &str,
         remote: &RemoteIdentity,
+    ) -> Result<(), IndexError> {
+        self.register_vault_with_filter(vault_id, local_path, remote, true)
+    }
+
+    /// Registers a vault with the given `filter_preset` in one transaction. Checks run in the same
+    /// order as [`StateIndex::register_vault`].
+    fn register_vault_with_filter(
+        &self,
+        vault_id: &str,
+        local_path: &str,
+        remote: &RemoteIdentity,
+        filter_preset: bool,
     ) -> Result<(), IndexError>;
 
     /// Looks up a registered vault; `Ok(None)` when it is not registered.
@@ -280,11 +302,28 @@ pub trait StateIndex: Send + Sync {
     /// Lists registered vaults ordered by `vault_id`.
     fn list_vaults(&self) -> Result<Vec<VaultRecord>, IndexError>;
 
-    /// Deletes the vault's registration in one write transaction; its entries, issues, and
-    /// blocked paths go with it through the foreign keys. `VaultNotFound` when it is not
-    /// registered. The daemon's supervisor or the CLI calls it under the vault lock
+    /// Deletes the vault's registration in one write transaction; its entries, issues, blocked
+    /// paths, and exclusion rules go with it through the foreign keys. `VaultNotFound` when it is
+    /// not registered. The daemon's supervisor or the CLI calls it under the vault lock
     /// (`docs/modules/daemon/interface.md` §6 "볼트 해제").
     fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError>;
+
+    /// Lists a vault's user exclusion rules in `COLLATE BINARY` ascending order. Fails with
+    /// `VaultNotFound` for an unregistered vault.
+    fn list_exclusions(&self, vault_id: &str) -> Result<Vec<String>, IndexError>;
+
+    /// Validates and normalizes `pattern` with `ExclusionRule::parse`, then adds it to the vault's
+    /// exclusions. Idempotent when already present (even at the rule limit).
+    fn add_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
+
+    /// Validates and normalizes `pattern` with `ExclusionRule::parse`, removes it from the vault's
+    /// exclusions (idempotent if absent), and clears `entries.local_hash` for matching Base
+    /// entries of that vault so they are rehashed on the next scan.
+    fn remove_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
+
+    /// Updates `vaults.filter_preset`, clearing `entries.local_hash` for the vault when disabling
+    /// (`true -> false`) so previously filtered Base entries rehash safely.
+    fn set_filter_preset(&self, vault_id: &str, enabled: bool) -> Result<(), IndexError>;
 
     /// Lists every entry of a vault (the Base) in binary `(parent_dir, name)` order.
     fn list_entries(&self, vault_id: &str) -> Result<Vec<EntryRecord>, IndexError>;
@@ -333,4 +372,9 @@ pub trait IssueInbox: Send + Sync {
     /// Closes an open issue that is not a hold as acknowledged. A trash threshold issue can be
     /// acknowledged while its approval is requested, which withdraws the request.
     fn acknowledge(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
+
+    /// Atomically derives an exact exclusion rule from an open, excludable `MassChangeHold`
+    /// issue's `target_path` (with `approval_requested == false`) and inserts it without closing
+    /// the issue.
+    fn exclude_hold_issue(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 }

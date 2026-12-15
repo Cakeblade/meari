@@ -93,6 +93,8 @@ fn remove_index_error(error: IndexError) -> RemoveVaultError {
         | IndexError::IssueNotFound(..)
         | IndexError::IssueClosed { .. }
         | IndexError::IssueActionNotAllowed { .. }
+        | IndexError::InvalidExclusionRule(..)
+        | IndexError::ExclusionLimitExceeded { .. }
         | IndexError::Backend(..)) => RemoveVaultError::Index(error),
     }
 }

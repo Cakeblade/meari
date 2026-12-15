@@ -263,6 +263,7 @@ fn round_results_become_index_records() {
             detail: "local folder is empty but 3 entries were synced before; \
                      mass delete: 250 entries, 1048576 bytes under docs/old"
                 .to_owned(),
+            excludable: false,
         })
     );
     let emptied = report(

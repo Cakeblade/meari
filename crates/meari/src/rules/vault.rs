@@ -77,6 +77,8 @@ pub(crate) fn register(
             | IndexError::IssueNotFound(_)
             | IndexError::IssueClosed { .. }
             | IndexError::IssueActionNotAllowed { .. }
+            | IndexError::InvalidExclusionRule(_)
+            | IndexError::ExclusionLimitExceeded { .. }
             | IndexError::Backend(_) => RegisterError::Index(error),
         })
 }

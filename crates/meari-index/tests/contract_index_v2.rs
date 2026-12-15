@@ -84,6 +84,7 @@ fn hold(at_ms: i64, token: &str) -> RoundRecord {
         token: token.to_owned(),
         target_path: "docs".to_owned(),
         detail: format!("mass delete ({token})"),
+        excludable: false,
     }
 }
 
@@ -158,6 +159,7 @@ fn needs_approval_holds_the_vault_and_keeps_one_hold_issue() -> TestResult {
             created_at_ms: 1_000,
             approval_token: Some("aaaaaaaaaaaa".to_owned()),
             approval_requested: false,
+            excludable: false,
             resolution: None,
         }
     );
@@ -609,8 +611,8 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     assert_eq!(old.approval_token, None);
     assert!(!old.approval_requested);
     drop(index);
-    // M5-e: a v1 database goes on to the current version 3 (contract_index_v3.rs).
-    assert_eq!(raw_user_version(&path)?, 3);
+    // M7-a: a v1 database goes on to the current version 4 (contract_index_v4.rs).
+    assert_eq!(raw_user_version(&path)?, 4);
 
     // The backup is a consistent v1 copy, including rows that were still in the WAL.
     assert_eq!(raw_user_version(&backup)?, 1);
@@ -625,7 +627,7 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     let before = std::fs::read(&backup)?;
     drop(SqliteStateIndex::open(&path)?);
     assert_eq!(std::fs::read(&backup)?, before);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     Ok(())
 }
 

@@ -147,6 +147,7 @@ impl SyncEngine {
             base_entries: sides.base,
             remote_entries: sides.remote,
             safety_limits: options.safety_limits,
+            excluded_keys: &[],
         });
         let mut reasons = Vec::new();
         let plan = match output {

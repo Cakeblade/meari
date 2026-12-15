@@ -744,7 +744,7 @@ fn file_database_tracks_its_schema_version() {
     let path = dir.path().join("state.db");
     {
         let index = SqliteStateIndex::open(&path).expect("create");
-        assert_eq!(pragma(&index, "user_version").expect("pragma"), 3);
+        assert_eq!(pragma(&index, "user_version").expect("pragma"), 4);
         assert_eq!(pragma(&index, "foreign_keys").expect("pragma"), 1);
         assert!(pragma(&index, "busy_timeout").expect("pragma") >= 5_000);
         index
@@ -764,7 +764,7 @@ fn file_database_tracks_its_schema_version() {
     // A database written by a newer schema is refused rather than guessed at.
     rusqlite::Connection::open(&path)
         .expect("raw open")
-        .execute_batch("PRAGMA user_version = 4")
+        .execute_batch("PRAGMA user_version = 5")
         .expect("bump version");
     let result = SqliteStateIndex::open(&path);
     assert!(

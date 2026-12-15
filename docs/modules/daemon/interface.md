@@ -133,8 +133,19 @@ pub trait StateIndex: Send + Sync {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
 
-    /// [볼트 등록] (M2, M7에서 filter_preset 인자 추가) 새 볼트를 한 트랜잭션으로 등록한다
+    /// [볼트 등록] (M2) 기본 필터를 켠 채(`filter_preset = true`) 새 볼트를 등록한다.
+    /// 기본 구현이 `register_vault_with_filter(..., true)`에 위임한다.
     fn register_vault(
+        &self,
+        vault_id: &str,
+        local_path: &str,
+        remote: &RemoteIdentity,
+    ) -> Result<(), IndexError> {
+        self.register_vault_with_filter(vault_id, local_path, remote, true)
+    }
+
+    /// [볼트 등록·기본 필터 지정] (M7) `filter_preset`을 한 트랜잭션에 함께 넣어 새 볼트를 등록한다.
+    fn register_vault_with_filter(
         &self,
         vault_id: &str,
         local_path: &str,
@@ -152,15 +163,17 @@ pub trait StateIndex: Send + Sync {
     /// 외래 키로 함께 지워진다. 미등록이면 VaultNotFound. 순서는 §6 "볼트 해제"
     fn remove_vault(&self, vault_id: &str) -> Result<(), IndexError>;
 
-    /// [제외 규칙 목록] (M7) 볼트의 사용자 제외 규칙을 사전순으로 반환. 미등록이면 VaultNotFound
+    /// [제외 규칙 목록] (M7) 볼트의 사용자 제외 규칙을 사전순(`COLLATE BINARY`)으로 반환. 미등록이면 VaultNotFound
     fn list_exclusions(&self, vault_id: &str) -> Result<Vec<String>, IndexError>;
 
-    /// [제외 규칙 추가] (M7) 정규화된 패턴을 추가한다(이미 있으면 500개 상한에서도 멱등 성공).
+    /// [제외 규칙 추가] (M7) 진입부에서 `ExclusionRule::parse`로 검증·정규화한 뒤 추가한다
+    /// (잘못된 규칙이면 InvalidExclusionRule, 이미 있으면 500개 상한에서도 멱등 성공).
     /// 상한 초과 시 ExclusionLimitExceeded, 미등록이면 VaultNotFound
     fn add_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
 
-    /// [제외 규칙 제거] (M7) 정규화된 패턴을 지우고(없어도 멱등 성공), 재합류 대상의
-    /// `entries.local_hash`를 비워 다음 스캔에서 내용을 다시 해싱하게 한다. 미등록이면 VaultNotFound
+    /// [제외 규칙 제거] (M7) 진입부에서 `ExclusionRule::parse`로 검증·정규화한 뒤 지우고
+    /// (없어도 멱등 성공), 지워진 규칙에 매칭되는 Base 행의 `entries.local_hash`를 비워 다음 스캔에서
+    /// 내용을 다시 해싱하게 한다. 미등록이면 VaultNotFound
     fn remove_exclusion(&self, vault_id: &str, pattern: &str) -> Result<(), IndexError>;
 
     /// [기본 내장 필터 설정] (M7) `vaults.filter_preset`을 바꾸고, 해제(`false`) 시 기존 기본 필터로
@@ -239,18 +252,21 @@ pub trait IssueInbox: Send + Sync {
     /// 보류가 아닌 열린 이슈를 확인 처리한다
     fn acknowledge(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 
-    /// M7: 열린 보류 이슈의 경로를 볼트 제외 규칙에 원자적으로 추가한다(`IMMEDIATE` 트랜잭션).
+    /// M7: 열린 보류 이슈의 `target_path`를 볼트 제외 규칙에 원자적으로 추가한다(`IMMEDIATE` 트랜잭션).
     /// 검사 순서: 없음(IssueNotFound) → 닫힘(IssueClosed) → 보류가 아니거나 excludable == false이거나
-    /// 이미 approval_requested == true면(IssueActionNotAllowed) → 500개 상한 초과(ExclusionLimitExceeded,
-    /// 이미 있는 규칙이면 멱등 성공). 이슈 자체는 닫지 않는다(다음 라운드 재판정이 닫는다)
-    fn exclude_hold_issue(&self, issue_id: i64, pattern: &str) -> Result<InboxIssue, IndexError>;
+    /// 이미 approval_requested == true면(IssueActionNotAllowed) → `ExclusionRule::from_exact_path(&issue.target_path)`
+    /// 파생 후 삽입(500개 상한 초과는 ExclusionLimitExceeded, 이미 있는 규칙이면 멱등 성공).
+    /// 이슈 자체는 닫지 않는다(다음 라운드 재판정이 닫는다). 제외가 먼저 성공한 뒤 `approve_sync`가
+    /// 뒤따르더라도 이미 저장된 규칙으로 다음 라운드 계획이 달라지므로 옛 토큰 승인은 실행되지 않는다.
+    fn exclude_hold_issue(&self, issue_id: i64) -> Result<InboxIssue, IndexError>;
 }
 ```
 
-새 오류(M3, M7에서 `ExclusionLimitExceeded` 추가):
+새 오류(M3, M7에서 `InvalidExclusionRule`·`ExclusionLimitExceeded` 추가):
 - `IndexError::IssueNotFound(i64)`
 - `IndexError::IssueClosed { issue_id, resolution, replaced_by: Option<i64> }`: `replaced_by`는 대체된 보류 이슈일 때 그 볼트에서 지금 열려 있는 보류 이슈의 id다.
 - `IndexError::IssueActionNotAllowed { issue_id, kind }`: 보류도 휴지통 한도도 아닌 이슈를 결재하거나, 보류 이슈를 확인 처리하거나, 휴지통 한도가 아닌 이슈로 `complete_gc_approval`을 부르거나, 제외 불가·이미 승인 요청된 보류 이슈에 `exclude_hold_issue`를 부를 때.
+- `IndexError::InvalidExclusionRule(ExclusionRuleError)` (M7): 제외 규칙이 문법·정규화 검증에 어긋날 때.
 - `IndexError::ExclusionLimitExceeded { vault_id: String, limit: usize }` (M7): 볼트의 사용자 제외 규칙이 상한(500개)을 넘을 때.
 
 이슈 번호 (M6, 결정 근거는 plans/M6.md Y3 "이슈 번호"):

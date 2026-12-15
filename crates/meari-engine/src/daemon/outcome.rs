@@ -103,7 +103,9 @@ pub fn classify(error: &EngineError) -> ErrorClass {
             | IndexError::VaultAlreadyExists(..)
             | IndexError::IssueNotFound(..)
             | IndexError::IssueClosed { .. }
-            | IndexError::IssueActionNotAllowed { .. },
+            | IndexError::IssueActionNotAllowed { .. }
+            | IndexError::InvalidExclusionRule(..)
+            | IndexError::ExclusionLimitExceeded { .. },
         )
         | EngineError::RootMissing(..)
         | EngineError::RemoteMismatch { .. }
@@ -196,6 +198,7 @@ pub fn round_record(
                 .map(describe_approval_reason)
                 .collect::<Vec<_>>()
                 .join("; "),
+            excludable: false,
         },
     })
 }

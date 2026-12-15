@@ -36,8 +36,14 @@ impl SyncPlanner for DefaultSyncPlanner {
             input.remote_entries,
         );
         let mut decisions = decide_entries(&entries);
-        enforce_subtree_consistency(&mut decisions);
-        let plan = build_plan(decisions, &entries, self.namer.as_ref(), input.device_name);
+        enforce_subtree_consistency(&mut decisions, input.excluded_keys);
+        let plan = build_plan(
+            decisions,
+            &entries,
+            input.excluded_keys,
+            self.namer.as_ref(),
+            input.device_name,
+        );
         apply_safety_brake(plan, &entries, input.safety_limits)
     }
 }
@@ -184,13 +190,19 @@ fn decide_both_changed<'a>(local: &'a NodeSnapshot, remote: &'a NodeSnapshot) ->
     }
 }
 
-fn enforce_subtree_consistency(decisions: &mut [KeyDecision<'_>]) {
+fn enforce_subtree_consistency(decisions: &mut [KeyDecision<'_>], excluded_keys: &[EntryKey]) {
     skip_descendants(decisions);
     let surviving_ancestors = collect_surviving_ancestors(decisions);
+    let excluded_ancestors = collect_excluded_ancestors(excluded_keys);
     for ((parent_dir, name), decision) in decisions.iter_mut() {
         // Only decisions that would remove a folder need a joined path for this lookup.
-        if let Some(protected) = protect_folder(*decision)
-            && surviving_ancestors.contains(join_rel_path(parent_dir, name).as_str())
+        if protect_folder(*decision, true).is_none() {
+            continue;
+        }
+        let path = join_rel_path(parent_dir, name);
+        let in_surviving = surviving_ancestors.contains(path.as_str());
+        if (in_surviving || excluded_ancestors.contains(path.as_str()))
+            && let Some(protected) = protect_folder(*decision, in_surviving)
         {
             *decision = protected;
         }
@@ -243,9 +255,28 @@ fn collect_surviving_ancestors<'a>(decisions: &[KeyDecision<'a>]) -> BTreeSet<&'
     ancestors
 }
 
-fn protect_folder(decision: EntryDecision<'_>) -> Option<EntryDecision<'_>> {
+fn collect_excluded_ancestors(excluded_keys: &[EntryKey]) -> BTreeSet<&str> {
+    let mut ancestors = BTreeSet::new();
+    for key in excluded_keys {
+        let mut ancestor = key.parent_dir.as_str();
+        while !ancestor.is_empty() {
+            ancestors.insert(ancestor);
+            ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+    ancestors
+}
+
+fn protect_folder(
+    decision: EntryDecision<'_>,
+    upload_on_local_delete: bool,
+) -> Option<EntryDecision<'_>> {
     match decision {
-        EntryDecision::LocalDelete(local) if local.is_dir => Some(EntryDecision::Upload(local)),
+        EntryDecision::LocalDelete(local) if local.is_dir => Some(if upload_on_local_delete {
+            EntryDecision::Upload(local)
+        } else {
+            EntryDecision::Unchanged
+        }),
         EntryDecision::RemoteTrash(remote) if remote.is_dir => Some(EntryDecision::Unchanged),
         EntryDecision::ReplaceLocal { local, remote } if local.is_dir => {
             Some(decide_both_changed(local, remote))
@@ -270,6 +301,7 @@ fn protect_folder(decision: EntryDecision<'_>) -> Option<EntryDecision<'_>> {
 fn build_plan<'a>(
     decisions: Vec<KeyDecision<'a>>,
     entries: &Entries<'a>,
+    excluded_keys: &[EntryKey],
     namer: &dyn ConflictNamer,
     device_name: &str,
 ) -> SyncPlan {
@@ -311,6 +343,7 @@ fn build_plan<'a>(
                 namer,
                 device_name,
                 entries,
+                excluded_keys,
                 &mut sibling_names,
                 local,
                 remote,
@@ -324,6 +357,7 @@ fn name_conflict<'a>(
     namer: &dyn ConflictNamer,
     device_name: &str,
     entries: &Entries<'a>,
+    excluded_keys: &[EntryKey],
     sibling_names: &mut BTreeMap<&'a str, Vec<String>>,
     local: &'a NodeSnapshot,
     remote: &NodeSnapshot,
@@ -331,7 +365,7 @@ fn name_conflict<'a>(
     // Copy names on the first conflict in a folder and keep its planned names for later conflicts.
     let occupied_names = sibling_names
         .entry(&local.parent_dir)
-        .or_insert_with(|| collect_sibling_names(entries, &local.parent_dir));
+        .or_insert_with(|| collect_sibling_names(entries, excluded_keys, &local.parent_dir));
     let conflict_copy_name = namer.resolve_name(ConflictNameInput {
         original_name: &local.name,
         device_name,
@@ -345,7 +379,11 @@ fn name_conflict<'a>(
     }
 }
 
-fn collect_sibling_names<'a>(entries: &Entries<'a>, parent_dir: &'a str) -> Vec<String> {
+fn collect_sibling_names<'a>(
+    entries: &Entries<'a>,
+    excluded_keys: &[EntryKey],
+    parent_dir: &'a str,
+) -> Vec<String> {
     // A folder occupies one contiguous range in key order.
     let mut names = Vec::new();
     for ((parent, name), versions) in entries.range((parent_dir, "")..) {
@@ -354,6 +392,11 @@ fn collect_sibling_names<'a>(entries: &Entries<'a>, parent_dir: &'a str) -> Vec<
         }
         if versions.local.is_some() || versions.remote.is_some() {
             names.push((*name).to_owned());
+        }
+    }
+    for key in excluded_keys {
+        if key.parent_dir == parent_dir {
+            names.push(key.name.clone());
         }
     }
     names
@@ -389,13 +432,19 @@ fn summarize_deletes(plan: &SyncPlan, entries: &Entries<'_>) -> SafetyImpact {
         let base = entries
             .get(&(key.parent_dir.as_str(), key.name.as_str()))
             .and_then(|versions| versions.base);
-        impact.add(&key.parent_dir, base.map_or(0, |entry| entry.size));
+        impact.add(
+            &join_rel_path(&key.parent_dir, &key.name),
+            base.map_or(0, |entry| entry.size),
+        );
     }
     for op in &plan.remote_trash_moves {
         let base = entries
             .get(&entry_key(&op.entry))
             .and_then(|versions| versions.base);
-        impact.add(&op.entry.parent_dir, base.map_or(0, |entry| entry.size));
+        impact.add(
+            &join_rel_path(&op.entry.parent_dir, &op.entry.name),
+            base.map_or(0, |entry| entry.size),
+        );
     }
     impact
 }
@@ -408,11 +457,14 @@ fn summarize_creates(plan: &SyncPlan, entries: &Entries<'_>) -> SafetyImpact {
             .and_then(|versions| versions.base);
         if base.is_none() {
             let bytes = if op.entry.is_dir { 0 } else { op.entry.size };
-            impact.add(&op.entry.parent_dir, bytes);
+            impact.add(&join_rel_path(&op.entry.parent_dir, &op.entry.name), bytes);
         }
     }
     for op in &plan.conflicts {
-        impact.add(&op.local_entry.parent_dir, op.local_entry.size);
+        impact.add(
+            &join_rel_path(&op.local_entry.parent_dir, &op.local_entry.name),
+            op.local_entry.size,
+        );
     }
     impact
 }
@@ -421,11 +473,17 @@ fn summarize_uploads(plan: &SyncPlan) -> SafetyImpact {
     let mut impact = SafetyImpact::default();
     for op in &plan.uploads {
         if !op.entry.is_dir {
-            impact.add(&op.entry.parent_dir, op.entry.size);
+            impact.add(
+                &join_rel_path(&op.entry.parent_dir, &op.entry.name),
+                op.entry.size,
+            );
         }
     }
     for op in &plan.conflicts {
-        impact.add(&op.local_entry.parent_dir, op.local_entry.size);
+        impact.add(
+            &join_rel_path(&op.local_entry.parent_dir, &op.local_entry.name),
+            op.local_entry.size,
+        );
     }
     impact
 }
@@ -438,12 +496,12 @@ struct SafetyImpact {
 }
 
 impl SafetyImpact {
-    fn add(&mut self, parent_dir: &str, bytes: u64) {
+    fn add(&mut self, rel_path: &str, bytes: u64) {
         self.count += 1;
         self.bytes = self.bytes.saturating_add(bytes);
         self.summary_path = Some(match &self.summary_path {
-            Some(current) => common_parent_dir(current, parent_dir),
-            None => parent_dir.to_owned(),
+            Some(current) => common_parent_dir(current, rel_path),
+            None => rel_path.to_owned(),
         });
     }
 
@@ -506,6 +564,7 @@ mod tests {
             local_entries: &snapshots,
             remote_entries: &snapshots,
             safety_limits: SafetyThresholds::default(),
+            excluded_keys: &[],
         });
 
         assert_eq!(output, SyncPlanOutput::Ready(SyncPlan::default()));
@@ -527,7 +586,7 @@ mod tests {
         let entries = collect_entries(&base, &local, &remote);
 
         assert_eq!(
-            collect_sibling_names(&entries, "docs"),
+            collect_sibling_names(&entries, &[], "docs"),
             ["local.txt", "remote.txt", "shared.txt"],
         );
     }

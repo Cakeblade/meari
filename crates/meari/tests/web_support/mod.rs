@@ -292,6 +292,7 @@ impl Web {
                 token: token.to_owned(),
                 target_path: "project/build_out".to_owned(),
                 detail: format!("mass create held ({token})"),
+                excludable: false,
             },
         )?;
         self.newest_open(id, IssueKind::MassChangeHold)

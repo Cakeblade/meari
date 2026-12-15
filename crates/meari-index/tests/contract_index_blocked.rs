@@ -144,6 +144,7 @@ fn newly_blocked_paths_open_one_issue_each() -> TestResult {
             created_at_ms: 1_000,
             approval_token: None,
             approval_requested: false,
+            excludable: false,
             resolution: None,
         }
     );
@@ -269,6 +270,7 @@ fn rounds_that_do_not_measure_leave_blocked_paths_alone() -> TestResult {
             token: "aaaaaaaaaaaa".to_owned(),
             target_path: String::new(),
             detail: "hold".to_owned(),
+            excludable: false,
         },
     )?;
     index.record_round(

@@ -83,6 +83,7 @@ fn hold_record(at_ms: i64, token: &str) -> RoundRecord {
         token: token.to_owned(),
         target_path: "docs".to_owned(),
         detail: "mass delete: 300 entries, 1024 bytes under docs".to_owned(),
+        excludable: false,
     }
 }
 

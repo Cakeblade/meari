@@ -120,6 +120,7 @@ fn hold(at_ms: i64, token: &str) -> RoundRecord {
         token: token.to_owned(),
         target_path: "docs".to_owned(),
         detail: format!("mass delete ({token})"),
+        excludable: false,
     }
 }
 
@@ -207,6 +208,7 @@ fn an_over_limit_trash_opens_one_issue_and_stays_quiet_after_acknowledge() -> Te
             created_at_ms: 1_000,
             approval_token: None,
             approval_requested: false,
+            excludable: false,
             resolution: None,
         }
     );
@@ -710,7 +712,7 @@ fn a_new_database_starts_at_v3_without_backups() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("state.db");
     drop(SqliteStateIndex::open(&path)?);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     assert!(has_column(&path, "vaults", "trash_state")?);
     assert!(has_column(&path, "blocked_paths", "reason")?);
     assert!(!dir.path().join("state.db.v1-backup").exists());
@@ -718,7 +720,7 @@ fn a_new_database_starts_at_v3_without_backups() -> TestResult {
 
     // Opening it again changes nothing.
     drop(SqliteStateIndex::open(&path)?);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     assert!(!dir.path().join("state.db.v2-backup").exists());
     Ok(())
 }
@@ -754,7 +756,7 @@ fn a_v2_database_is_backed_up_and_migrated() -> TestResult {
     assert_eq!(ids(&index.pending_approvals()?), [held.issue_id]);
     assert_eq!(index.list_issues(true)?.len(), 2);
     drop(index);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     assert_eq!(trash_state(&path, VAULT)?, 0, "existing vaults start at 0");
     assert!(!dir.path().join("state.db.v1-backup").exists());
 
@@ -772,7 +774,7 @@ fn a_v2_database_is_backed_up_and_migrated() -> TestResult {
     let before = std::fs::read(&backup)?;
     drop(SqliteStateIndex::open(&path)?);
     assert_eq!(std::fs::read(&backup)?, before);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     Ok(())
 }
 
@@ -788,7 +790,7 @@ fn a_v1_database_goes_on_to_v3_and_keeps_a_backup_of_each_step() -> TestResult {
     assert_eq!(migrated.state, VaultState::Synced);
     drop(index);
 
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     assert_eq!(trash_state(&path, VAULT)?, 0);
     let v1_backup = dir.path().join("state.db.v1-backup");
     let v2_backup = dir.path().join("state.db.v2-backup");
@@ -828,7 +830,7 @@ fn v2_backups_follow_the_v1_backup_rules() -> TestResult {
     assert!(index.get_vault(VAULT)?.is_some());
     assert_eq!(std::fs::read(&backup)?, b"keep me");
     drop(index);
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     Ok(())
 }
 
@@ -853,7 +855,7 @@ fn two_processes_opening_a_v2_database_at_once_both_succeed() -> TestResult {
     for opener in openers {
         opener.join().map_err(|_| "opener thread panicked")??;
     }
-    assert_eq!(raw_user_version(&path)?, 3);
+    assert_eq!(raw_user_version(&path)?, 4);
     assert_eq!(raw_user_version(&dir.path().join("state.db.v2-backup"))?, 2);
     assert!(!dir.path().join("state.db.v2-backup.partial").exists());
     Ok(())

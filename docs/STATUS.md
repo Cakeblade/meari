@@ -153,6 +153,7 @@
      * 운영 변경 (2026-12-15, 사용자 결정): 리드는 Gemini 4 Neon, 어드바이저는 `gemini-4-carbon-high`([scripts/advisor.ps1](../scripts/advisor.ps1)), 독립 리뷰어는 `gpt-6.3-astra`([scripts/reviewer.ps1](../scripts/reviewer.ps1)), 워커는 `agy` CLI `gemini-4-hydrogen-*`([scripts/worker.ps1](../scripts/worker.ps1), 기존 Codex용은 `scripts/worker-codex.ps1`로 보관)로 운영한다.
      * 단계: M7-0 리드 준비(알림 아이콘·stderr ANSI·워커 개편·계약 고정), M7-a 순수 정책·스키마 v4(a-01·a-02), M7-b 엔진·데몬 동적 필터(b-01·b-02), M7-c JSON API·CLI(c-01·c-02), M7-d 대시보드 화면, M7-e 실제 환경 확인.
      * [완료] M7-0 준비(리드): 비터미널 stderr ANSI 색 끄기(`lib.rs`), 64×64 멀티컬러 알림 아이콘·`IconBackgroundColor = "0"`(`install/windows.rs`), 워커 하네스 개편(`worker.ps1` → `agy` `gemini-4-hydrogen-*`, 기존은 `worker-codex.ps1`), 리뷰어 스크립트(`reviewer.ps1` → `gpt-6.3-astra`), 계약 고정(`data-spec` v4·`sync-policy`·`daemon`·`frontend`·`meari-core::api` DTO). 시험 Windows 813개 통과, fmt·clippy 통과. 결과는 plans/M7.md "M7-0 진행 결과".
+     * [완료] M7-a 순수 정책·스키마 v4: 설계 v2 승인(2026-12-16, 계약 미세 조정 3건: `register_vault_with_filter`, `InvalidExclusionRule`, `exclude_hold_issue(issue_id)`). a-01 `meari-core` 제외 규칙·`VaultPathFilter`·`DefaultSyncPlanner`(R5·R6·R11·R13), a-02 `StateIndex`·`IssueInbox` 확장과 SQLite 스키마 v4(`v3-backup`, `vault_exclusions`, `local_hash` 무효화, 원자적 `exclude_hold_issue`, v3 보류 `Superseded`). 시험 Windows 829개, WSL 820개 통과, fmt·clippy 통과. 결과는 plans/M7.md "M7-a-01 진행 결과"·"M7-a-02 진행 결과". **M7-a 완료.**
 
 ---
 
