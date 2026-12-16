@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::error::ErrorKind;
-use clap::{ArgGroup, Args, Error, Parser, Subcommand};
+use clap::{ArgGroup, Args, Error, Parser, Subcommand, ValueEnum};
 
 use crate::rules::trash::{dir as trash_dir, relative_path as trash_relative_path};
 use crate::settings::{
@@ -48,6 +48,22 @@ impl Cli {
             return Err(Error::raw(
                 ErrorKind::ArgumentConflict,
                 "--deleted-at requires exactly one path",
+            ));
+        }
+        if let Command::Vault {
+            command:
+                VaultCommand::Exclude(ExcludeVault {
+                    action: Some(ExcludeAction::DefaultFilter),
+                    value: Some(mode),
+                    ..
+                }),
+        } = &self.command
+            && mode != "on"
+            && mode != "off"
+        {
+            return Err(Error::raw(
+                ErrorKind::InvalidValue,
+                "default-filter expects 'on' or 'off'",
             ));
         }
         Ok(self)
@@ -219,6 +235,11 @@ pub(super) enum InboxCommand {
         #[arg(allow_negative_numbers = true)]
         id: i64,
     },
+    /// Exclude the directory of a held round from synchronization.
+    Exclude {
+        #[arg(allow_negative_numbers = true)]
+        id: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -231,6 +252,23 @@ pub(super) enum VaultCommand {
     Remote,
     #[command(about = "Disconnect a vault from this device (its folder and the remote are kept).")]
     Remove { vault_id: String },
+    /// View or update a vault's exclusion rules.
+    Exclude(ExcludeVault),
+}
+
+#[derive(Args)]
+pub(super) struct ExcludeVault {
+    pub(super) vault_id: String,
+    #[arg(value_enum, requires = "value")]
+    pub(super) action: Option<ExcludeAction>,
+    pub(super) value: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum ExcludeAction {
+    Add,
+    Remove,
+    DefaultFilter,
 }
 
 #[derive(Args)]
@@ -241,6 +279,8 @@ pub(super) struct AddVault {
     pub(super) endpoint: Option<String>,
     #[arg(long, value_name = "NAME")]
     pub(super) bucket: Option<String>,
+    #[arg(long)]
+    pub(super) no_default_filter: bool,
 }
 
 #[derive(Args)]

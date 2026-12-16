@@ -18,6 +18,7 @@ mod api;
 mod browse;
 mod browse_pages;
 mod errors;
+mod exclusions;
 mod extract;
 mod guard;
 mod inbox;
@@ -97,6 +98,22 @@ pub fn router(context: WebContext) -> Router {
         .route(
             "/api/v1/vaults/{vault_id}/trash/restore",
             post(trash::restore),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/exclusions",
+            get(exclusions::list).head(errors::method_not_allowed),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/exclusions/add",
+            post(exclusions::add),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/exclusions/remove",
+            post(exclusions::remove),
+        )
+        .route(
+            "/api/v1/vaults/{vault_id}/exclusions/default-filter",
+            post(exclusions::default_filter),
         )
         .route(
             "/api/v1/inbox",

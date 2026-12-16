@@ -64,6 +64,31 @@ pub(super) fn read_daemon(state_dir: &Path) -> CommandResult<Option<(u16, ApiTok
     Ok(Some((daemon.port, token)))
 }
 
+pub(super) fn running_daemon(state_dir: &Path) -> CommandResult<Option<(u16, ApiToken)>> {
+    let daemon = read_daemon(state_dir)?;
+    if daemon.is_none()
+        && daemon_running(state_dir)
+            .map_err(|error| format!("could not check daemon status: {error}"))?
+    {
+        return Err("the daemon is starting or stopping; try again".to_owned());
+    }
+    Ok(daemon)
+}
+
+pub(super) fn redact_token(message: &str, token: &ApiToken) -> String {
+    let raw = token.expose();
+    let mut redacted = message.replace(raw, "[redacted]");
+    let lower = raw.to_ascii_lowercase();
+    if lower != raw {
+        redacted = redacted.replace(&lower, "[redacted]");
+    }
+    let upper = raw.to_ascii_uppercase();
+    if upper != raw {
+        redacted = redacted.replace(&upper, "[redacted]");
+    }
+    redacted
+}
+
 pub(super) fn http_client(timeout: Duration) -> Result<Client, reqwest::Error> {
     Client::builder()
         .no_proxy()

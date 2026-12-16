@@ -299,10 +299,6 @@ async fn connecting_refuses_bad_vaults_with_400() -> TestResult {
     let body = |vault_id: &str, local_path: &str, filter: bool| json!({ "vault_id": vault_id, "local_path": local_path, "use_default_filter": filter });
 
     let mut cases = vec![
-        (
-            "the default filter turned off",
-            body("papers", &good, false),
-        ),
         ("an upper-case id", body("Papers", &good, true)),
         ("an empty id", body("", &good, true)),
         ("a slash in the id", body("a/b", &good, true)),

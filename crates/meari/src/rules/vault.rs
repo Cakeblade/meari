@@ -60,14 +60,15 @@ pub(crate) fn validate_local_path(path: &Path) -> Result<String, VaultPathError>
         .map_err(VaultPathError::NonUtf8)
 }
 
-pub(crate) fn register(
+pub(crate) fn register_with_filter(
     index: &dyn StateIndex,
     vault_id: &str,
     local_path: &str,
     remote: &RemoteIdentity,
+    filter_preset: bool,
 ) -> Result<(), RegisterError> {
     index
-        .register_vault(vault_id, local_path, remote)
+        .register_vault_with_filter(vault_id, local_path, remote, filter_preset)
         .map_err(|error| match error {
             IndexError::VaultAlreadyExists(_) | IndexError::OverlappingVaultPath(_) => {
                 RegisterError::Conflict(error)

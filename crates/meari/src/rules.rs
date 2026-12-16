@@ -1,6 +1,7 @@
 //! Rules shared by the command line and the HTTP API.
 
 use meari_core::api::{InboxAction, InboxIssueDto, ResolveIssueResponse};
+use meari_core::builtin::ExclusionRuleError;
 use meari_core::index::{InboxIssue, IndexError, IssueInbox, IssueKind, IssueResolution};
 
 pub(crate) mod remote;
@@ -19,6 +20,11 @@ pub(crate) enum ResolveError {
         issue_id: i64,
         kind: IssueKind,
     },
+    ExclusionLimitExceeded {
+        vault_id: String,
+        limit: usize,
+    },
+    InvalidExclusionRule(ExclusionRuleError),
     Index(IndexError),
 }
 
@@ -30,6 +36,7 @@ pub(crate) struct CheckedResolution {
 #[derive(Clone, Copy, Debug)]
 enum ResolutionAction {
     ApproveSync,
+    ExcludePath,
     ApproveGc,
     Acknowledge,
 }
@@ -49,6 +56,13 @@ pub(crate) fn issue_dto(issue: InboxIssue) -> InboxIssueDto {
     }
 }
 
+pub(crate) fn is_excludable_hold(issue: &InboxIssue) -> bool {
+    issue.kind == IssueKind::MassChangeHold
+        && issue.resolution.is_none()
+        && issue.excludable
+        && !issue.approval_requested
+}
+
 pub(crate) fn available_actions(issue: &InboxIssue) -> Vec<InboxAction> {
     if issue.resolution.is_some()
         || (issue.approval_requested
@@ -58,6 +72,9 @@ pub(crate) fn available_actions(issue: &InboxIssue) -> Vec<InboxAction> {
             ))
     {
         return Vec::new();
+    }
+    if is_excludable_hold(issue) {
+        return vec![InboxAction::ApproveSync, InboxAction::ExcludePath];
     }
     ResolutionAction::for_kind(issue.kind)
         .iter()
@@ -83,14 +100,24 @@ pub(crate) fn check_resolution(
         });
     }
     let action = select_action(issue.kind);
-    let action = ResolutionAction::for_kind(issue.kind)
-        .iter()
-        .copied()
-        .find(|allowed| allowed.inbox_action() == action)
-        .ok_or(ResolveError::NotAllowed {
-            issue_id,
-            kind: issue.kind,
-        })?;
+    let action = if action == InboxAction::ExcludePath {
+        if !is_excludable_hold(&issue) {
+            return Err(ResolveError::NotAllowed {
+                issue_id,
+                kind: issue.kind,
+            });
+        }
+        ResolutionAction::ExcludePath
+    } else {
+        ResolutionAction::for_kind(issue.kind)
+            .iter()
+            .copied()
+            .find(|allowed| allowed.inbox_action() == action)
+            .ok_or(ResolveError::NotAllowed {
+                issue_id,
+                kind: issue.kind,
+            })?
+    };
     Ok(CheckedResolution { issue, action })
 }
 
@@ -124,6 +151,14 @@ impl CheckedResolution {
                     follow_up_triggered: true,
                 })
             }
+            ResolutionAction::ExcludePath => {
+                inbox.exclude_hold_issue(issue_id)?;
+                Ok(ResolveIssueResponse {
+                    issue_id,
+                    resolved: false,
+                    follow_up_triggered: true,
+                })
+            }
             ResolutionAction::Acknowledge => {
                 let issue = inbox.acknowledge(issue_id)?;
                 Ok(ResolveIssueResponse {
@@ -148,6 +183,7 @@ impl ResolutionAction {
     fn inbox_action(self) -> InboxAction {
         match self {
             Self::ApproveSync => InboxAction::ApproveSync,
+            Self::ExcludePath => InboxAction::ExcludePath,
             Self::ApproveGc => InboxAction::ApproveGc,
             Self::Acknowledge => InboxAction::Acknowledge,
         }
@@ -170,12 +206,14 @@ impl From<IndexError> for ResolveError {
             IndexError::IssueActionNotAllowed { issue_id, kind } => {
                 Self::NotAllowed { issue_id, kind }
             }
+            IndexError::InvalidExclusionRule(err) => Self::InvalidExclusionRule(err),
+            IndexError::ExclusionLimitExceeded { vault_id, limit } => {
+                Self::ExclusionLimitExceeded { vault_id, limit }
+            }
             IndexError::VaultNotFound(..)
             | IndexError::OverlappingVaultPath(..)
             | IndexError::InvalidVaultPath(..)
             | IndexError::VaultAlreadyExists(..)
-            | IndexError::InvalidExclusionRule(..)
-            | IndexError::ExclusionLimitExceeded { .. }
             | IndexError::Backend(..) => Self::Index(error),
         }
     }

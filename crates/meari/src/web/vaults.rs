@@ -209,12 +209,6 @@ pub(super) async fn connect_vault(
     state: Arc<WebState>,
     request: ConnectVaultRequest,
 ) -> Result<VaultStatusDto, ApiFailure> {
-    if !request.use_default_filter {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "The default filter is required.",
-        ));
-    }
     tokio::task::spawn_blocking(move || register_vault(&state.context, &request))
         .await
         .map_err(|_| {
@@ -241,13 +235,25 @@ fn register_vault(
     let state_dir = &context.daemon.state_dir;
     rules::validate_state_dir(state_dir, Path::new(&local_path))
         .map_err(|error| state_path_error(&error))?;
-    rules::register(
+    rules::register_with_filter(
         context.index.as_ref(),
         &request.vault_id,
         &local_path,
         &context.daemon.remote,
+        request.use_default_filter,
     )
     .map_err(|error| registration_error(&error))?;
+    if let Err(error) = context
+        .daemon
+        .filter_cache
+        .refresh_from_index(context.index.as_ref(), &request.vault_id)
+    {
+        tracing::debug!(
+            vault_id = %request.vault_id,
+            %error,
+            "Could not refresh the filter cache after vault registration"
+        );
+    }
     let vault = context
         .index
         .get_vault(&request.vault_id)

@@ -69,7 +69,24 @@ pub(super) async fn resolve_issue(
     tokio::task::spawn_blocking(move || {
         let inbox = state.context.inbox.as_ref();
         let checked = rules::check_resolution(inbox, issue_id, |_| action)?;
-        checked.apply(inbox)
+        let vault_id = checked.issue.vault_id.clone();
+        let response = checked.apply(inbox)?;
+        if action == InboxAction::ExcludePath {
+            if let Err(error) = state
+                .context
+                .daemon
+                .filter_cache
+                .refresh_from_index(state.context.index.as_ref(), &vault_id)
+            {
+                tracing::debug!(
+                    vault_id = %vault_id,
+                    %error,
+                    "Could not refresh the filter cache after excluding hold path"
+                );
+            }
+            state.context.daemon.sync_requests.request(&vault_id);
+        }
+        Ok(response)
     })
     .await
     .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The issue resolution task failed."))?
@@ -117,6 +134,13 @@ fn resolve_error(error: &ResolveError) -> ApiFailure {
                 kind_name(kind)
             ),
         ),
+        ResolveError::ExclusionLimitExceeded { limit, .. } => ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            format!("At most {limit} exclusion rules are allowed per vault."),
+        ),
+        ResolveError::InvalidExclusionRule(ref err) => {
+            ApiFailure::new(ApiErrorCode::BadRequest, err.to_string())
+        }
         ResolveError::Index(_) => ApiFailure::new(
             ApiErrorCode::Internal,
             "The state database could not resolve the issue.",

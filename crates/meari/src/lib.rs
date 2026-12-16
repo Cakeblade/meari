@@ -293,6 +293,7 @@ async fn execute(
             VaultCommand::Remove { vault_id } => {
                 vault::remove(host, state_dir, &vault_id, stdout).await?;
             }
+            VaultCommand::Exclude(input) => vault::exclude(host, state_dir, input, stdout).await?,
         },
         Command::Sync { vault_id, accept } => {
             let report = sync::once(host, state_dir, &vault_id, accept).await?;
