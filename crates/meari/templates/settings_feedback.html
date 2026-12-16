@@ -1,0 +1,10 @@
+<div class="feedback-ok" role="status">
+  <p>{{ message }}</p>
+  {% if !warnings.is_empty() %}
+  <ul class="feedback-warn">
+    {% for warning in warnings %}
+    <li>{{ warning }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>

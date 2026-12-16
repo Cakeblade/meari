@@ -2,13 +2,29 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
-  <title>Meari</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>로그인 — Meari</title>
+  <link rel="stylesheet" href="/assets/meari.css">
 </head>
 <body>
-  {% if expired %}
-  <p>이 로그인 링크는 만료되었습니다. <code>meari dashboard</code>를 다시 실행하세요.</p>
-  {% else %}
-  <p>로그인하려면 이 컴퓨터에서 <code>meari dashboard</code>를 실행하세요.</p>
-  {% endif %}
+  <main class="standalone-shell">
+    <section class="standalone-panel">
+      <div class="brand standalone-brand">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="5"/>
+          <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">Meari</span>
+      </div>
+      {% if expired %}
+      <h1>로그인 링크 만료</h1>
+      <p>이 로그인 링크는 만료되었습니다. 터미널에서 <code class="mono">meari dashboard</code>를 다시 실행하세요.</p>
+      {% else %}
+      <h1>세션이 필요합니다</h1>
+      <p>로그인하려면 이 컴퓨터에서 <code class="mono">meari dashboard</code>를 실행하세요.</p>
+      {% endif %}
+    </section>
+  </main>
 </body>
 </html>

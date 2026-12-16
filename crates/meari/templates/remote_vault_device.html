@@ -1,14 +1,24 @@
 <td id="device-{{ vault_id }}">
   {% if let Some(path) = local_path %}
-  {{ path }}
-  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">탐색</a>
-  <a href="/vaults/{{ vault_id|urlencode_strict }}/exclusions">제외 규칙</a>
+  <div class="device-connected">
+    <span class="mono">{{ path }}</span>
+    <span class="link-group">
+      <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">탐색</a>
+      <a href="/vaults/{{ vault_id|urlencode_strict }}/exclusions">제외 규칙</a>
+    </span>
+  </div>
   {% else %}
   <form class="connect-form" hx-post="/remote-vaults/connect" hx-target="#device-{{ vault_id }}" hx-swap="outerHTML">
     <input type="hidden" name="vault_id" value="{{ vault_id }}">
-    <label>로컬 절대 경로 <input name="local_path" required></label>
-    <label><input type="checkbox" name="no_default_filter" value="true"> 기본 내장 필터 끄기</label>
-    <button type="submit">연결</button>
+    <label class="field">
+      <span>로컬 절대 경로</span>
+      <input class="mono" name="local_path" required placeholder="예: D:\Workspace\{{ vault_id }}">
+    </label>
+    <label class="checkbox-field">
+      <input type="checkbox" name="no_default_filter" value="true">
+      <span>기본 내장 필터 끄기</span>
+    </label>
+    <button type="submit" class="btn btn-sm btn-primary">연결</button>
   </form>
   {% endif %}
 </td>

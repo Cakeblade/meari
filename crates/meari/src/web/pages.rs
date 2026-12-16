@@ -7,17 +7,24 @@ use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use meari_core::api::{
-    ApiErrorCode, ConnectVaultRequest, InboxAction, RemoteVaultDto, ResolveIssueRequest,
-    VaultStatusDto,
+    ApiErrorCode, ConnectVaultRequest, DirListingResponse, InboxAction, RemoteVaultDto,
+    ResolveIssueRequest, VaultStatusDto,
 };
 use meari_core::builtin::ExclusionRule;
-use meari_core::index::{InboxIssue, IssueKind, IssueResolution, VaultState};
+use meari_core::index::{InboxIssue, IssueKind, IssueResolution};
+use meari_core::model::join_rel_path;
 use serde::{Deserialize, Deserializer};
 
 use crate::rules;
 use crate::timestamp::format_utc_minute;
 
-use super::browse_pages::format_size;
+use super::browse;
+use super::browse_pages::{
+    Breadcrumb, breadcrumbs, entry_mode, entry_status, format_mtime, format_size,
+};
+use super::chrome::{
+    PageChrome, VaultHeader, chrome_from_status, load_chrome, vault_header_from_dto,
+};
 use super::errors::{self, ApiFailure};
 use super::extract::{ScreenForm, ScreenPath, decode_percent};
 use super::sessions::{SessionId, session_cookie};
@@ -29,13 +36,28 @@ const STYLESHEET: &[u8] = include_bytes!("../../assets/meari.css");
 #[derive(Template)]
 #[template(path = "home.html")]
 struct HomePage {
-    vaults: Vec<VaultStatusRow>,
+    chrome: PageChrome,
+    vault_errors: Vec<VaultErrorSummary>,
     issues: Vec<IssueRow>,
+    first_vault: Option<HomeVaultView>,
+}
+
+struct VaultErrorSummary {
+    vault_id: String,
+    last_error: Option<String>,
+    watch_error: Option<String>,
+}
+
+struct HomeVaultView {
+    vault_header: VaultHeader,
+    listing: DirListingResponse,
+    breadcrumbs: Vec<Breadcrumb>,
 }
 
 #[derive(Template)]
 #[template(path = "inbox.html")]
 struct InboxPage {
+    chrome: PageChrome,
     issues: Vec<IssueRow>,
 }
 
@@ -48,6 +70,7 @@ struct IssueRowFragment {
 #[derive(Template)]
 #[template(path = "vaults.html")]
 struct VaultsPage {
+    chrome: PageChrome,
     vaults: Vec<VaultStatusDto>,
 }
 
@@ -59,9 +82,10 @@ struct VaultRowFragment {
 
 #[derive(Template)]
 #[template(path = "remote_vaults.html")]
-struct RemoteVaultsPage<'a> {
-    bucket: &'a str,
-    endpoint: &'a str,
+struct RemoteVaultsPage {
+    chrome: PageChrome,
+    bucket: String,
+    endpoint: String,
     vaults: Vec<RemoteVaultDto>,
 }
 
@@ -110,25 +134,78 @@ struct LoginNotice {
 }
 
 pub(super) async fn home(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
-    let page = vaults::load_status(state)
-        .await
-        .map(|(status, issues)| HomePage {
-            vaults: status
-                .vaults
-                .into_iter()
-                .map(VaultStatusRow::from)
-                .collect(),
-            issues: issues.into_iter().map(IssueRow::from).collect(),
-        });
+    let page = build_home_page(state).await;
     render_page(page, &headers)
 }
 
-pub(super) async fn inbox(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
-    let page = inbox::load_issues(state, true)
+async fn build_home_page(state: Arc<WebState>) -> Result<HomePage, ApiFailure> {
+    let (status, issues) = vaults::load_status(Arc::clone(&state)).await?;
+    let vault_errors = status
+        .vaults
+        .iter()
+        .filter_map(|vault| {
+            let last_error = non_empty_ref(vault.last_error.as_deref());
+            let watch_error = non_empty_ref(vault.watch_error.as_deref());
+            (last_error.is_some() || watch_error.is_some()).then(|| VaultErrorSummary {
+                vault_id: vault.vault_id.clone(),
+                last_error,
+                watch_error,
+            })
+        })
+        .collect();
+    let first_vault = if let Some(first) = status.vaults.first() {
+        let vault_header = vault_header_from_dto(first, "files");
+        let index_state = Arc::clone(&state);
+        let first_id = first.vault_id.clone();
+        let listing = tokio::task::spawn_blocking(move || {
+            browse::list_root_entries(index_state.context.index.as_ref(), first_id)
+        })
         .await
-        .map(|issues| InboxPage {
+        .map_err(|_| {
+            ApiFailure::new(ApiErrorCode::Internal, "The directory listing task failed.")
+        })??;
+        let breadcrumbs = breadcrumbs(&listing.current_dir);
+        Some(HomeVaultView {
+            vault_header,
+            listing,
+            breadcrumbs,
+        })
+    } else {
+        None
+    };
+    let active_vault = first_vault
+        .as_ref()
+        .map(|view| view.vault_header.vault_id.as_str());
+    let chrome = chrome_from_status(
+        &state,
+        &status.vaults,
+        status.unresolved_issue_count,
+        "vault",
+        active_vault,
+        false,
+    )?;
+    Ok(HomePage {
+        chrome,
+        vault_errors,
+        issues: issues.into_iter().map(IssueRow::from).collect(),
+        first_vault,
+    })
+}
+
+fn non_empty_ref(value: Option<&str>) -> Option<String> {
+    value.filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
+pub(super) async fn inbox(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
+    let page = async {
+        let issues = inbox::load_issues(Arc::clone(&state), true).await?;
+        let chrome = load_chrome(&state, "inbox", None).await?;
+        Ok(InboxPage {
+            chrome,
             issues: issues.into_iter().map(IssueRow::from).collect(),
-        });
+        })
+    }
+    .await;
     render_page(page, &headers)
 }
 
@@ -157,9 +234,12 @@ async fn resolve_issue_row(
 }
 
 pub(super) async fn vaults(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
-    let page = vaults::load_vaults(state)
-        .await
-        .map(|vaults| VaultsPage { vaults });
+    let page = async {
+        let vaults = vaults::load_vaults(Arc::clone(&state)).await?;
+        let chrome = load_chrome(&state, "vaults", None).await?;
+        Ok(VaultsPage { chrome, vaults })
+    }
+    .await;
     render_page(page, &headers)
 }
 
@@ -187,14 +267,18 @@ pub(super) async fn remote_vaults(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
 ) -> Response {
-    let remote = &state.context.daemon.remote;
-    let page = vaults::load_remote_vaults(Arc::clone(&state))
-        .await
-        .map(|vaults| RemoteVaultsPage {
-            bucket: remote.bucket(),
-            endpoint: remote.endpoint(),
+    let page = async {
+        let daemon = state.require_daemon()?;
+        let vaults = vaults::load_remote_vaults(Arc::clone(&state)).await?;
+        let chrome = load_chrome(&state, "remote-vaults", None).await?;
+        Ok(RemoteVaultsPage {
+            chrome,
+            bucket: daemon.remote.bucket().to_owned(),
+            endpoint: daemon.remote.endpoint().to_owned(),
             vaults,
-        });
+        })
+    }
+    .await;
     render_page(page, &headers)
 }
 
@@ -239,6 +323,11 @@ pub(super) async fn login(
         return expired_login();
     };
 
+    let target = match state.daemon() {
+        Ok(Some(_)) => "/",
+        Ok(None) => "/settings",
+        Err(error) => return error.into_html(&headers),
+    };
     match state
         .sessions()
         .and_then(|mut sessions| sessions.login(&code, &state.cookie_name))
@@ -246,7 +335,7 @@ pub(super) async fn login(
         Ok(Some(cookie)) => (
             StatusCode::SEE_OTHER,
             [
-                (header::LOCATION, HeaderValue::from_static("/")),
+                (header::LOCATION, HeaderValue::from_static(target)),
                 (header::SET_COOKIE, cookie),
             ],
         )
@@ -312,32 +401,6 @@ fn end_session(state: &WebState, session: &SessionId) -> Result<HeaderValue, Api
     let cookie = session_cookie(&state.cookie_name, None)?;
     state.sessions()?.logout(session);
     Ok(cookie)
-}
-
-struct VaultStatusRow {
-    vault_id: String,
-    state: &'static str,
-    last_synced: String,
-    last_error: String,
-    watch_error: String,
-}
-
-impl From<VaultStatusDto> for VaultStatusRow {
-    fn from(vault: VaultStatusDto) -> Self {
-        Self {
-            vault_id: vault.vault_id,
-            state: match vault.state {
-                VaultState::Hold => "보류",
-                VaultState::Syncing => "동기화 중",
-                VaultState::Synced => "동기화됨",
-            },
-            last_synced: vault
-                .last_synced_at_ms
-                .map_or_else(|| "없음".to_owned(), format_utc_minute),
-            last_error: display_text(vault.last_error.unwrap_or_default()),
-            watch_error: display_text(vault.watch_error.unwrap_or_default()),
-        }
-    }
 }
 
 struct IssueRow {

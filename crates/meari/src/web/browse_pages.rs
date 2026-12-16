@@ -16,6 +16,7 @@ use crate::timestamp::format_utc_minute;
 
 use super::WebState;
 use super::browse::{DirParams, SearchParams, load_entries, load_search};
+use super::chrome::{PageChrome, VaultHeader, load_chrome, load_vault_header};
 use super::errors::{ApiFailure, render_fragment};
 use super::extract::{ScreenForm, ScreenPath, ScreenQuery, decode_percent};
 use super::pages::render_page;
@@ -24,24 +25,30 @@ use super::trash::{ListParams, MAX_RESTORE_ITEMS, load_trash, restore_items};
 #[derive(Template)]
 #[template(path = "browse.html")]
 struct BrowsePage {
+    chrome: PageChrome,
+    vault_header: VaultHeader,
     listing: DirListingResponse,
     breadcrumbs: Vec<Breadcrumb>,
 }
 
-struct Breadcrumb {
-    name: String,
-    dir: String,
+pub(super) struct Breadcrumb {
+    pub name: String,
+    pub dir: String,
 }
 
 #[derive(Template)]
 #[template(path = "search.html")]
 struct SearchPage {
+    chrome: PageChrome,
+    vault_header: VaultHeader,
     results: SearchResponse,
 }
 
 #[derive(Template)]
 #[template(path = "trash.html")]
 struct TrashPage {
+    chrome: PageChrome,
+    vault_header: VaultHeader,
     listing: TrashListResponse,
 }
 
@@ -57,16 +64,24 @@ pub(super) async fn browse(
     ScreenQuery(params): ScreenQuery<DirParams>,
     headers: HeaderMap,
 ) -> Response {
-    let page = load_entries(state, vault_id, params)
-        .await
-        .map(|listing| BrowsePage {
+    let page = async {
+        let listing = load_entries(Arc::clone(&state), vault_id.clone(), params).await?;
+        let (chrome, vault_header) = tokio::try_join!(
+            load_chrome(&state, "vault", Some(&listing.vault_id)),
+            load_vault_header(&state, &listing.vault_id, "files"),
+        )?;
+        Ok(BrowsePage {
+            chrome,
+            vault_header,
             breadcrumbs: breadcrumbs(&listing.current_dir),
             listing,
-        });
+        })
+    }
+    .await;
     render_page(page, &headers)
 }
 
-fn breadcrumbs(dir: &str) -> Vec<Breadcrumb> {
+pub(super) fn breadcrumbs(dir: &str) -> Vec<Breadcrumb> {
     let mut breadcrumbs = Vec::new();
     let mut path = String::new();
     for name in dir.split_terminator('/') {
@@ -85,9 +100,19 @@ pub(super) async fn search(
     ScreenQuery(params): ScreenQuery<SearchParams>,
     headers: HeaderMap,
 ) -> Response {
-    let page = load_search(state, vault_id, params)
-        .await
-        .map(|results| SearchPage { results });
+    let page = async {
+        let results = load_search(Arc::clone(&state), vault_id.clone(), params).await?;
+        let (chrome, vault_header) = tokio::try_join!(
+            load_chrome(&state, "vault", Some(&results.vault_id)),
+            load_vault_header(&state, &results.vault_id, "files"),
+        )?;
+        Ok(SearchPage {
+            chrome,
+            vault_header,
+            results,
+        })
+    }
+    .await;
     render_page(page, &headers)
 }
 
@@ -97,9 +122,19 @@ pub(super) async fn trash(
     ScreenQuery(params): ScreenQuery<ListParams>,
     headers: HeaderMap,
 ) -> Response {
-    let page = load_trash(&state, vault_id, params)
-        .await
-        .map(|listing| TrashPage { listing });
+    let page = async {
+        let listing = load_trash(&state, vault_id.clone(), params).await?;
+        let (chrome, vault_header) = tokio::try_join!(
+            load_chrome(&state, "vault", Some(&listing.vault_id)),
+            load_vault_header(&state, &listing.vault_id, "trash"),
+        )?;
+        Ok(TrashPage {
+            chrome,
+            vault_header,
+            listing,
+        })
+    }
+    .await;
     render_page(page, &headers)
 }
 
@@ -156,11 +191,11 @@ fn restore_status(status: RestoreItemStatus) -> &'static str {
     }
 }
 
-fn entry_mode(is_dir: bool) -> &'static str {
+pub(super) fn entry_mode(is_dir: bool) -> &'static str {
     if is_dir { "[DIR]" } else { "[FILE]" }
 }
 
-fn entry_status(status: SyncStatus) -> &'static str {
+pub(super) fn entry_status(status: SyncStatus) -> &'static str {
     match status {
         SyncStatus::Synced => "[SYNCED]",
         SyncStatus::Dirty => "[DIRTY]",
@@ -169,7 +204,7 @@ fn entry_status(status: SyncStatus) -> &'static str {
     }
 }
 
-fn format_mtime(timestamp_ms: i64) -> String {
+pub(super) fn format_mtime(timestamp_ms: i64) -> String {
     // The DTO retains the millisecond containing a saturated nanosecond timestamp.
     if timestamp_ms <= i64::MIN.div_euclid(1_000_000)
         || timestamp_ms >= i64::MAX.div_euclid(1_000_000)

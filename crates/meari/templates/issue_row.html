@@ -1,17 +1,19 @@
 <tr id="issue-{{ issue.id }}">
-  <th scope="row">{{ issue.id }}</th>
+  <th scope="row" class="mono tabular">{{ issue.id }}</th>
   <td>{{ issue.vault_id }}</td>
   <td>{{ issue.kind }}</td>
-  <td>{{ issue.target_path }}</td>
+  <td class="mono">{{ issue.target_path }}</td>
   <td>{{ issue.detail_msg }}</td>
-  <td class="timestamp">{{ issue.created_at }}</td>
+  <td class="timestamp mono tabular">{{ issue.created_at }}</td>
   <td>{{ issue.status }}</td>
-  <td>
-    {% for action in issue.actions %}
-    <form hx-post="/inbox/{{ issue.id }}/resolve" hx-target="#issue-{{ issue.id }}" hx-swap="outerHTML" hx-sync="#issue-{{ issue.id }}:drop" hx-disabled-elt="find button"{% if let Some(confirm) = action.confirm %} hx-confirm="{{ confirm }}"{% endif %}>
-      <input type="hidden" name="action" value="{{ action.value }}">
-      <button type="submit">{{ action.label }}</button>
-    </form>
-    {% endfor %}
+  <td class="actions-cell">
+    <div class="inline-actions">
+      {% for action in issue.actions %}
+      <form hx-post="/inbox/{{ issue.id }}/resolve" hx-target="#issue-{{ issue.id }}" hx-swap="outerHTML" hx-sync="#issue-{{ issue.id }}:drop" hx-disabled-elt="find button"{% if let Some(confirm) = action.confirm %} hx-confirm="{{ confirm }}"{% endif %}>
+        <input type="hidden" name="action" value="{{ action.value }}">
+        <button type="submit" class="btn btn-sm">{{ action.label }}</button>
+      </form>
+      {% endfor %}
+    </div>
   </td>
 </tr>

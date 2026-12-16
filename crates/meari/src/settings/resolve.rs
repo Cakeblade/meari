@@ -14,15 +14,24 @@ use crate::{CommandResult, Host, report};
 use super::files::{ConfigFile, Credentials, read_config, read_credentials};
 use super::values::{DurationValue, SizeValue, UnitValue, nonempty_text};
 
-pub(super) const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
-pub(super) const BUCKET: &str = "MEARI_S3_BUCKET";
-pub(super) const REGION: &str = "MEARI_S3_REGION";
-pub(super) const ALLOW_HTTP: &str = "MEARI_S3_ALLOW_HTTP";
-pub(super) const ACCESS_KEY_ID: &str = "MEARI_S3_ACCESS_KEY_ID";
-pub(super) const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
-pub(super) const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
-pub(super) const DEFAULT_REGION: &str = "auto";
-pub(super) const ENDPOINT_ERROR: &str = "must be an http:// or https:// URL with a host";
+pub(crate) const ENDPOINT: &str = "MEARI_S3_ENDPOINT";
+pub(crate) const BUCKET: &str = "MEARI_S3_BUCKET";
+pub(crate) const REGION: &str = "MEARI_S3_REGION";
+pub(crate) const ALLOW_HTTP: &str = "MEARI_S3_ALLOW_HTTP";
+pub(crate) const ACCESS_KEY_ID: &str = "MEARI_S3_ACCESS_KEY_ID";
+pub(crate) const SECRET_ACCESS_KEY: &str = "MEARI_S3_SECRET_ACCESS_KEY";
+pub(crate) const DEVICE_NAME: &str = "MEARI_DEVICE_NAME";
+pub(crate) const DEFAULT_REGION: &str = "auto";
+pub(crate) const ENDPOINT_ERROR: &str = "must be an http:// or https:// URL with a host";
+pub(crate) const OVERRIDABLE_ENV_VARS: [(&str, &str); 7] = [
+    (DEVICE_NAME, "device_name"),
+    (ENDPOINT, "remote.endpoint"),
+    (BUCKET, "remote.bucket"),
+    (REGION, "remote.region"),
+    (ALLOW_HTTP, "remote.allow_http"),
+    (ACCESS_KEY_ID, "credentials"),
+    (SECRET_ACCESS_KEY, "credentials"),
+];
 const MISSING_ENDPOINT: &str = "remote.endpoint (MEARI_S3_ENDPOINT or config.toml)";
 const MISSING_BUCKET: &str = "remote.bucket (MEARI_S3_BUCKET or config.toml)";
 const MISSING_DEVICE: &str = "device_name (MEARI_DEVICE_NAME or config.toml)";
@@ -218,19 +227,32 @@ impl RemoteSettings {
         state_dir: Option<&Path>,
         config: ConfigFile,
     ) -> CommandResult<Self> {
-        let credentials = resolve_credentials(host, state_dir).await?;
+        Self::resolve_with_var(|name| host.var_os(name), state_dir, config).await
+    }
+
+    pub(crate) async fn resolve_with_var(
+        var_os: impl Fn(&str) -> Option<OsString>,
+        state_dir: Option<&Path>,
+        config: ConfigFile,
+    ) -> CommandResult<Self> {
+        let device_name = resolve_text_with(&var_os, DEVICE_NAME, config.device_name)?;
+        let endpoint = resolve_text_with(&var_os, ENDPOINT, config.remote.endpoint)?;
+        let bucket = resolve_text_with(&var_os, BUCKET, config.remote.bucket)?;
+        let region = resolve_text_with(&var_os, REGION, config.remote.region)?
+            .or_default(|| DEFAULT_REGION.to_owned());
+        let allow_http = Resolved::select(
+            None,
+            nonempty_var_with(&var_os, ALLOW_HTTP).map(|value| (value == "1", ALLOW_HTTP)),
+            config.remote.allow_http,
+        )
+        .or_default(|| false);
+        let credentials = resolve_credentials_with_var(&var_os, state_dir).await?;
         Ok(Self {
-            device_name: resolve_text(host, DEVICE_NAME, config.device_name)?,
-            endpoint: resolve_text(host, ENDPOINT, config.remote.endpoint)?,
-            bucket: resolve_text(host, BUCKET, config.remote.bucket)?,
-            region: resolve_text(host, REGION, config.remote.region)?
-                .or_default(|| DEFAULT_REGION.to_owned()),
-            allow_http: Resolved::select(
-                None,
-                nonempty_var(host, ALLOW_HTTP).map(|value| (value == "1", ALLOW_HTTP)),
-                config.remote.allow_http,
-            )
-            .or_default(|| false),
+            device_name,
+            endpoint,
+            bucket,
+            region,
+            allow_http,
             credentials,
         })
     }
@@ -249,6 +271,43 @@ impl RemoteSettings {
         validate_device_name(&device_name)
             .map_err(|reason| format!("invalid device name {device_name:?}: {reason}"))?;
         Ok((store, device_name))
+    }
+
+    pub(crate) fn daemon_settings(
+        self,
+        allow_setup: bool,
+    ) -> CommandResult<Option<(S3Config, String)>> {
+        if !allow_setup {
+            return self.sync_settings().map(Some);
+        }
+        if let CredentialSettings::Incomplete(missing) = &self.credentials {
+            return Err(missing_settings(&[&missing_key_variable(missing)]));
+        }
+        if let Some(device_name) = self.device_name.value.as_deref() {
+            validate_device_name(device_name)
+                .map_err(|reason| format!("invalid device name {device_name:?}: {reason}"))?;
+        }
+        if let Some(endpoint) = self.endpoint.value.as_deref() {
+            if !valid_endpoint(endpoint) {
+                return Err(format!(
+                    "{ENDPOINT} or remote.endpoint in config.toml {ENDPOINT_ERROR}"
+                ));
+            }
+            if !endpoint_allows_http(endpoint, self.allow_http.value) {
+                return Err(
+                    "could not open remote store: invalid or disallowed S3 endpoint".to_owned(),
+                );
+            }
+        }
+        if self.device_name.value.is_some()
+            && self.endpoint.value.is_some()
+            && self.bucket.value.is_some()
+            && matches!(self.credentials, CredentialSettings::Configured(..))
+        {
+            self.sync_settings().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     fn into_storage(self, require_device: bool) -> CommandResult<(S3Config, Option<String>)> {
@@ -342,7 +401,7 @@ pub(crate) async fn registration_remote(
     Ok(RemoteIdentity::new(&endpoint, &bucket))
 }
 
-pub(super) fn valid_endpoint(endpoint: &str) -> bool {
+pub(crate) fn valid_endpoint(endpoint: &str) -> bool {
     let Some((scheme, rest)) = endpoint.split_once("://") else {
         return false;
     };
@@ -357,8 +416,42 @@ pub(super) fn valid_endpoint(endpoint: &str) -> bool {
         && reqwest::Url::parse(endpoint).is_ok_and(|url| url.has_host())
 }
 
-pub(super) fn validate_device_name(device_name: &str) -> CommandResult<()> {
+pub(crate) fn endpoint_allows_http(endpoint: &str, allow_http: bool) -> bool {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    if allow_http {
+        return true;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        if authority.eq_ignore_ascii_case(host) {
+            return true;
+        }
+        let Some((name, port)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        name.eq_ignore_ascii_case(host) && port.parse::<u16>().is_ok()
+    })
+}
+
+pub(crate) fn validate_device_name(device_name: &str) -> CommandResult<()> {
     check_name(device_name, NameRules::Windows).map_err(report::name_problem)
+}
+
+pub(crate) fn active_env_overrides(
+    var_os: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, &'static str)> {
+    OVERRIDABLE_ENV_VARS
+        .into_iter()
+        .filter(|(name, _)| nonempty_var_with(&var_os, name).is_some())
+        .collect()
 }
 
 fn registration_value(
@@ -380,24 +473,24 @@ fn registration_value(
     Ok(Resolved::select(None, environment, file))
 }
 
-fn resolve_text(
-    host: &dyn Host,
+fn resolve_text_with(
+    var_os: &impl Fn(&str) -> Option<OsString>,
     variable: &'static str,
     file: Option<String>,
 ) -> CommandResult<Resolved<Option<String>>> {
-    let environment = text_var(host, variable)?.map(|value| (value, variable));
+    let environment = text_var_with(var_os, variable)?.map(|value| (value, variable));
     Ok(Resolved::select(None, environment, file))
 }
 
-async fn resolve_credentials(
-    host: &dyn Host,
+async fn resolve_credentials_with_var(
+    var_os: &impl Fn(&str) -> Option<OsString>,
     state_dir: Option<&Path>,
 ) -> CommandResult<CredentialSettings> {
-    match (
-        nonempty_var(host, ACCESS_KEY_ID),
-        nonempty_var(host, SECRET_ACCESS_KEY),
+    let env_credentials = match (
+        nonempty_var_with(var_os, ACCESS_KEY_ID),
+        nonempty_var_with(var_os, SECRET_ACCESS_KEY),
     ) {
-        (Some(access_key_id), Some(secret_access_key)) => Ok(CredentialSettings::Configured(
+        (Some(access_key_id), Some(secret_access_key)) => Some(CredentialSettings::Configured(
             Credentials {
                 access_key_id: SecretString::new(env_text(access_key_id, ACCESS_KEY_ID)?),
                 secret_access_key: SecretString::new(env_text(
@@ -407,13 +500,17 @@ async fn resolve_credentials(
             },
             Source::Environment(ACCESS_KEY_ID),
         )),
-        (None, None) => Ok(read_credentials(state_dir)
+        (None, Some(_)) => Some(CredentialSettings::Incomplete(ACCESS_KEY_ID)),
+        (Some(_), None) => Some(CredentialSettings::Incomplete(SECRET_ACCESS_KEY)),
+        (None, None) => None,
+    };
+    match env_credentials {
+        Some(settings) => Ok(settings),
+        None => Ok(read_credentials(state_dir)
             .await?
             .map_or(CredentialSettings::Missing, |credentials| {
                 CredentialSettings::Configured(credentials, Source::File)
             })),
-        (None, Some(_)) => Ok(CredentialSettings::Incomplete(ACCESS_KEY_ID)),
-        (Some(_), None) => Ok(CredentialSettings::Incomplete(SECRET_ACCESS_KEY)),
     }
 }
 
@@ -424,11 +521,21 @@ fn missing_key_variable(name: &str) -> String {
 }
 
 fn missing_settings(names: &[&str]) -> String {
-    format!("missing settings: {}; run meari setup", names.join(", "))
+    format!(
+        "missing settings: {}; run meari setup or run 'meari daemon --allow-setup' to configure in the dashboard",
+        names.join(", ")
+    )
 }
 
 fn text_var(host: &dyn Host, name: &str) -> CommandResult<Option<String>> {
-    nonempty_var(host, name)
+    text_var_with(&|key| host.var_os(key), name)
+}
+
+fn text_var_with(
+    var_os: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> CommandResult<Option<String>> {
+    nonempty_var_with(var_os, name)
         .map(|value| env_text(value, name))
         .transpose()
 }
@@ -440,5 +547,12 @@ fn env_text(value: OsString, name: &str) -> CommandResult<String> {
 }
 
 pub(crate) fn nonempty_var(host: &dyn Host, name: &str) -> Option<OsString> {
-    host.var_os(name).filter(|value| !value.is_empty())
+    nonempty_var_with(&|key| host.var_os(key), name)
+}
+
+pub(crate) fn nonempty_var_with(
+    var_os: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Option<OsString> {
+    var_os(name).filter(|value| !value.is_empty())
 }

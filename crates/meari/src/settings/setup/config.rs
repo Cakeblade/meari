@@ -29,7 +29,7 @@ const EXAMPLES: &str = r#"
 # grace = "7d"
 "#;
 
-pub(super) fn expected(
+pub(crate) fn expected(
     mut config: ConfigFile,
     device_name: String,
     remote: &S3Config,
@@ -46,7 +46,7 @@ pub(super) fn expected(
     config
 }
 
-pub(super) fn render(
+pub(crate) fn render(
     path: &Path,
     original: Option<&str>,
     expected: &ConfigFile,

@@ -54,6 +54,7 @@ pub(super) async fn load_exclusions(
     state: Arc<WebState>,
     vault_id: String,
 ) -> Result<VaultExclusionsResponse, ApiFailure> {
+    state.require_daemon()?;
     tokio::task::spawn_blocking(move || read_vault_filter(state.context.index.as_ref(), &vault_id))
         .await
         .map_err(|_| {
@@ -99,11 +100,11 @@ async fn update_exclusions(
     vault_id: String,
     write: impl FnOnce(&dyn StateIndex, &str) -> Result<(), IndexError> + Send + 'static,
 ) -> Result<VaultExclusionsResponse, ApiFailure> {
+    let daemon = state.require_daemon()?;
     tokio::task::spawn_blocking(move || {
         let index = state.context.index.as_ref();
         write(index, &vault_id).map_err(|error| index_error(&error))?;
 
-        let daemon = &state.context.daemon;
         if let Err(error) = daemon.filter_cache.refresh_from_index(index, &vault_id) {
             tracing::debug!(
                 vault_id = %vault_id,

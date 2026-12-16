@@ -3,13 +3,14 @@ mod files;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meari_core::api::{DISCOVERY_FILE, HttpDiscovery};
 use meari_core::builtin::DefaultPathFilter;
-use meari_core::index::{RemoteIdentity, StateIndex as _};
+use meari_core::index::{IssueInbox, RemoteIdentity, StateIndex};
 use meari_core::policy::SafetyThresholds;
+use meari_core::storage::ObjectStore;
 use meari_engine::daemon::gc_schedule::GcSchedule;
 use meari_engine::daemon::outcome::TrashLimits;
 use meari_engine::daemon::runtime::{
@@ -22,13 +23,14 @@ use meari_engine::sync::TransferLimits;
 use meari_index::sqlite::SqliteStateIndex;
 use meari_storage::s3::S3Config;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::settings::DaemonSettings;
-use crate::web::{self, ApiToken, WebContext};
-use crate::{CommandResult, Host, ShutdownSignal, sync, timestamp};
+use crate::web::{self, ApiToken, DaemonActivator, WebContext};
+use crate::{CommandResult, Host, sync, timestamp};
 
 pub(super) async fn run(
     host: &dyn Host,
@@ -43,9 +45,44 @@ pub(super) async fn run(
         .open_store(settings)
         .map_err(|error| format!("could not open remote store: {error}"))?;
     let index = Arc::new(open_index(state_dir.clone()).await?);
-    let filter_cache = VaultFilterCache::new(Arc::new(DefaultPathFilter));
+    let config = runtime_config(input);
+    let context = build_daemon_context(
+        state_dir.clone(),
+        index,
+        store,
+        remote,
+        device_name,
+        config.clone(),
+    );
+    serve(
+        host,
+        state_dir,
+        Some(context),
+        config,
+        input.http_port.value,
+    )
+    .await
+}
 
-    let context = Arc::new(DaemonContext {
+pub(super) async fn run_setup(
+    host: &dyn Host,
+    state_dir: PathBuf,
+    input: &DaemonSettings,
+) -> CommandResult<()> {
+    let config = runtime_config(input);
+    serve(host, state_dir, None, config, input.http_port.value).await
+}
+
+pub(crate) fn build_daemon_context(
+    state_dir: PathBuf,
+    index: Arc<SqliteStateIndex>,
+    store: Arc<dyn ObjectStore>,
+    remote: RemoteIdentity,
+    device_name: String,
+    config: RuntimeConfig,
+) -> Arc<DaemonContext> {
+    let filter_cache = VaultFilterCache::new(Arc::new(DefaultPathFilter));
+    Arc::new(DaemonContext {
         engine: Arc::new(sync::engine(Arc::clone(&index), store)),
         inbox: index,
         events: Arc::new(NotifySource::new(Arc::new(filter_cache.clone()))),
@@ -58,30 +95,31 @@ pub(super) async fn run(
         sync_requests: SyncRequests::new(),
         filter_cache,
         removals: VaultRemovals::new(),
-        config: runtime_config(input),
-    });
-    serve(context, input.http_port.value, host.shutdown_signal()).await
+        config,
+    })
 }
 
 async fn open_index(state_dir: PathBuf) -> CommandResult<SqliteStateIndex> {
-    spawn_blocking(move || {
-        fs::create_dir_all(&state_dir).map_err(|error| {
-            format!(
-                "could not create state directory {}: {error}",
-                state_dir.display()
-            )
-        })?;
-        let index = open_state_database(&state_dir)?;
-        for vault in index.list_vaults().map_err(|error| error.to_string())? {
-            crate::paths::state_outside_vault(&state_dir, Path::new(&vault.local_path))?;
-        }
-        Ok(index)
-    })
-    .await
-    .map_err(|error| format!("could not prepare daemon state: {error}"))?
+    spawn_blocking(move || prepare_state_index(&state_dir))
+        .await
+        .map_err(|error| format!("could not prepare daemon state: {error}"))?
 }
 
-fn open_state_database(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
+fn prepare_state_index(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
+    fs::create_dir_all(state_dir).map_err(|error| {
+        format!(
+            "could not create state directory {}: {error}",
+            state_dir.display()
+        )
+    })?;
+    let index = open_state_database(state_dir)?;
+    for vault in index.list_vaults().map_err(|error| error.to_string())? {
+        crate::paths::state_outside_vault(state_dir, Path::new(&vault.local_path))?;
+    }
+    Ok(index)
+}
+
+pub(crate) fn open_state_database(state_dir: &Path) -> CommandResult<SqliteStateIndex> {
     SqliteStateIndex::open(state_dir.join("state.db"))
         .map_err(|error| format!("state database error: {error}"))
 }
@@ -111,53 +149,53 @@ fn runtime_config(input: &DaemonSettings) -> RuntimeConfig {
 }
 
 async fn serve(
-    context: Arc<DaemonContext>,
+    host: &dyn Host,
+    state_dir: PathBuf,
+    daemon: Option<Arc<DaemonContext>>,
+    config: RuntimeConfig,
     http_port: u16,
-    shutdown_signal: ShutdownSignal,
 ) -> CommandResult<()> {
-    let (lock, token, index) = prepare_http(&context).await?;
-    let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], http_port)))
-        .map_err(|error| format!("could not bind 127.0.0.1:{http_port}: {error}"))?;
-    std_listener.set_nonblocking(true).map_err(|error| {
-        format!("could not configure listener on 127.0.0.1:{http_port}: {error}")
-    })?;
-    // Keep a duplicate socket handle open until discovery is removed so the port cannot be reused
-    // during shutdown grace or before clients stop seeing the stale discovery file.
-    let port_guard = std_listener
-        .try_clone()
-        .map_err(|error| format!("could not clone listener for 127.0.0.1:{http_port}: {error}"))?;
-    let listener = TcpListener::from_std(std_listener)
-        .map_err(|error| format!("could not prepare listener on 127.0.0.1:{http_port}: {error}"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|error| format!("could not get the address for 127.0.0.1:{http_port}: {error}"))?;
+    let (lock, token, index) = prepare_http(&state_dir, daemon.as_deref()).await?;
+    let (listener, port_guard, address) = bind_loopback(http_port)?;
     let port = address.port();
 
     let shutdown = CancellationToken::new();
     let tasks = TaskTracker::new();
-    let web_index = Arc::clone(&index);
+    let (initial_daemon, activator, rx) = split_daemon_mode(daemon, &config);
+    let active_daemon = initial_daemon.clone();
     let router = web::router(WebContext {
-        daemon: Arc::clone(&context),
-        index: web_index,
-        inbox: index,
+        daemon: Mutex::new(initial_daemon),
+        state_dir: state_dir.clone(),
+        index: Arc::clone(&index) as Arc<dyn StateIndex>,
+        inbox: index as Arc<dyn IssueInbox>,
         port,
         token,
         shutdown: shutdown.clone(),
         tasks: tasks.clone(),
+        settings: host.settings_host(),
+        activator: Mutex::new(activator),
     });
-    let lock = publish_discovery(context.state_dir.clone(), port, lock).await?;
+    let lock = publish_discovery(state_dir.clone(), port, lock).await?;
 
-    tracing::info!("starting meari daemon");
+    tracing::info!(
+        mode = if active_daemon.is_some() {
+            "active"
+        } else {
+            "setup-only"
+        },
+        "starting meari daemon"
+    );
     tracing::info!("listening on {address}");
+    let shutdown_signal = host.shutdown_signal();
     let result = {
-        let daemon = run_daemon_with_lock(Arc::clone(&context), &lock, shutdown.clone());
+        let daemon_future = run_supervisor(active_daemon, rx, &lock, &shutdown);
         let serving = web::serve_until_stopped(
             listener,
             router,
-            daemon,
+            daemon_future,
             tasks,
             shutdown.clone(),
-            context.config.shutdown_grace,
+            config.shutdown_grace,
         );
         tokio::pin!(serving);
         tokio::select! {
@@ -173,16 +211,87 @@ async fn serve(
     if let Some(Err(error)) = result {
         tracing::error!(%error, "daemon supervisor failed");
     }
-    remove_discovery(context.state_dir.clone(), lock, port_guard).await;
+    remove_discovery(state_dir, lock, port_guard).await;
     tracing::info!("meari daemon stopped");
     Ok(())
 }
 
+fn bind_loopback(
+    http_port: u16,
+) -> CommandResult<(TcpListener, std::net::TcpListener, SocketAddr)> {
+    let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], http_port)))
+        .map_err(|error| format!("could not bind 127.0.0.1:{http_port}: {error}"))?;
+    std_listener.set_nonblocking(true).map_err(|error| {
+        format!("could not configure listener on 127.0.0.1:{http_port}: {error}")
+    })?;
+    // Keep a duplicate socket handle open until discovery is removed so the port cannot be reused
+    // during shutdown grace or before clients stop seeing the stale discovery file.
+    let port_guard = std_listener
+        .try_clone()
+        .map_err(|error| format!("could not clone listener for 127.0.0.1:{http_port}: {error}"))?;
+    let listener = TcpListener::from_std(std_listener)
+        .map_err(|error| format!("could not prepare listener on 127.0.0.1:{http_port}: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("could not get the address for 127.0.0.1:{http_port}: {error}"))?;
+    Ok((listener, port_guard, address))
+}
+
+type DaemonModeParts = (
+    Option<Arc<DaemonContext>>,
+    Option<DaemonActivator>,
+    Option<oneshot::Receiver<Arc<DaemonContext>>>,
+);
+
+fn split_daemon_mode(
+    daemon: Option<Arc<DaemonContext>>,
+    config: &RuntimeConfig,
+) -> DaemonModeParts {
+    if let Some(context) = daemon {
+        (Some(context), None, None)
+    } else {
+        let (tx, rx) = oneshot::channel();
+        (
+            None,
+            Some(DaemonActivator {
+                config: config.clone(),
+                sender: tx,
+            }),
+            Some(rx),
+        )
+    }
+}
+
+async fn run_supervisor(
+    active_daemon: Option<Arc<DaemonContext>>,
+    rx: Option<oneshot::Receiver<Arc<DaemonContext>>>,
+    lock: &LockGuard,
+    shutdown: &CancellationToken,
+) -> Result<(), meari_engine::daemon::runtime::DaemonError> {
+    if let Some(context) = active_daemon {
+        run_daemon_with_lock(context, lock, shutdown.clone()).await
+    } else if let Some(rx) = rx {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => Ok(()),
+            received = rx => if let Ok(ctx) = received {
+                run_daemon_with_lock(ctx, lock, shutdown.clone()).await
+            } else {
+                shutdown.cancelled().await;
+                Ok(())
+            }
+        }
+    } else {
+        Ok(())
+    }
+}
+
 async fn prepare_http(
-    context: &DaemonContext,
+    state_dir: &Path,
+    daemon: Option<&DaemonContext>,
 ) -> CommandResult<(LockGuard, ApiToken, Arc<SqliteStateIndex>)> {
-    let state_dir = context.state_dir.clone();
-    let inbox = Arc::clone(&context.inbox);
+    let state_dir = state_dir.to_path_buf();
+    let inbox = daemon.map(|context| Arc::clone(&context.inbox));
     spawn_blocking(move || {
         let lock = lock_daemon(&state_dir, LOCK_WAIT).map_err(|error| match error {
             LockError::Busy => format!(
@@ -195,9 +304,16 @@ async fn prepare_http(
         files::remove_if_present(&path)
             .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
 
-        let cleared = inbox
-            .clear_approval_requests()
-            .map_err(|error| format!("state database error: {error}"))?;
+        let cleared = if let Some(inbox) = inbox {
+            inbox
+                .clear_approval_requests()
+                .map_err(|error| format!("state database error: {error}"))?
+        } else {
+            let index = prepare_state_index(&state_dir)?;
+            index
+                .clear_approval_requests()
+                .map_err(|error| format!("state database error: {error}"))?
+        };
         tracing::info!(cleared, "cleared outstanding approval requests");
 
         let token = files::load_api_token(&state_dir)?;
@@ -262,6 +378,7 @@ mod tests {
             gc_interval: None,
             trash_limit_entries: None,
             trash_limit_size: None,
+            allow_setup: false,
         };
         DaemonSettings::resolve(None, &ConfigFile::default(), Some(&args))
     }

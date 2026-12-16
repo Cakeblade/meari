@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use meari_core::index::{RemoteIdentity, StateIndex as _};
+use meari_core::index::{RemoteIdentity, StateIndex};
 use meari_core::storage::StorageError;
 use meari_engine::lock::daemon_running;
 use meari_storage::s3::{S3Config, SecretString};
@@ -14,13 +14,33 @@ use super::files::{
     CONFIG_FILE, CREDENTIALS_FILE, ConfigFile, Credentials, read_config_document, read_credentials,
 };
 use super::resolve::{
-    ACCESS_KEY_ID, ALLOW_HTTP, BUCKET, DEFAULT_REGION, DEVICE_NAME, ENDPOINT, ENDPOINT_ERROR,
-    REGION, SECRET_ACCESS_KEY, nonempty_var, valid_endpoint, validate_device_name,
+    DEFAULT_REGION, ENDPOINT_ERROR, active_env_overrides, valid_endpoint, validate_device_name,
 };
 use super::values::nonempty_text;
 
 mod config;
 mod save;
+
+pub(crate) use config::{expected as expected_config, render as render_config};
+pub(crate) use save::write as write_settings_files;
+
+pub(crate) struct VaultMismatch {
+    pub(crate) vault_id: String,
+    pub(crate) detail: String,
+}
+
+pub(crate) enum VaultCheckError {
+    StatePath(String),
+    Index(String),
+}
+
+impl From<VaultCheckError> for String {
+    fn from(error: VaultCheckError) -> Self {
+        match error {
+            VaultCheckError::StatePath(message) | VaultCheckError::Index(message) => message,
+        }
+    }
+}
 
 pub(crate) async fn run(
     host: &dyn Host,
@@ -227,7 +247,7 @@ async fn check_connection(
     Ok(())
 }
 
-fn connection_error(
+pub(crate) fn connection_error(
     operation: &str,
     error: &StorageError,
     remote: &S3Config,
@@ -247,7 +267,7 @@ fn connection_error(
     format!("could not {operation}: {reason}")
 }
 
-fn credentials_document(remote: &S3Config) -> CommandResult<String> {
+pub(crate) fn credentials_document(remote: &S3Config) -> CommandResult<String> {
     let key = toml_string(&remote.access_key_id)?;
     let secret = toml_string(remote.secret_access_key.expose())?;
     Ok(format!(
@@ -280,20 +300,38 @@ struct Notices {
     mismatched: Vec<String>,
 }
 
+pub(crate) fn check_registered_vaults(
+    state_dir: &Path,
+    index: &dyn StateIndex,
+    remote: &RemoteIdentity,
+) -> Result<Vec<VaultMismatch>, VaultCheckError> {
+    let vaults = index
+        .list_vaults()
+        .map_err(|error| VaultCheckError::Index(error.to_string()))?;
+    let mut mismatched = Vec::new();
+    for record in vaults {
+        crate::paths::state_outside_vault(state_dir, Path::new(&record.local_path))
+            .map_err(VaultCheckError::StatePath)?;
+        if record.remote != *remote {
+            mismatched.push(VaultMismatch {
+                vault_id: record.vault_id,
+                detail: state::remote_mismatch(&record.remote, remote),
+            });
+        }
+    }
+    Ok(mismatched)
+}
+
 fn read_notices(state_dir: &Path, remote: &RemoteIdentity) -> CommandResult<Notices> {
     let daemon_running = daemon_running(state_dir)
         .map_err(|error| format!("could not check daemon status: {error}"))?;
     let mut mismatched = Vec::new();
     if let Some(index) = state::open_existing(state_dir)? {
-        for record in index.list_vaults().map_err(|error| error.to_string())? {
-            crate::paths::state_outside_vault(state_dir, Path::new(&record.local_path))?;
-            if record.remote != *remote {
-                mismatched.push(format!(
-                    "warning: vault {}: {}",
-                    record.vault_id,
-                    state::remote_mismatch(&record.remote, remote)
-                ));
-            }
+        for mismatch in check_registered_vaults(state_dir, &index, remote)? {
+            mismatched.push(format!(
+                "warning: vault {}: {}",
+                mismatch.vault_id, mismatch.detail
+            ));
         }
     }
     Ok(Notices {
@@ -317,21 +355,11 @@ fn write_notices(
     for warning in &notices.mismatched {
         writeln!(stdout, "{warning}")?;
     }
-    for (name, setting) in [
-        (DEVICE_NAME, "device_name"),
-        (ENDPOINT, "remote.endpoint"),
-        (BUCKET, "remote.bucket"),
-        (REGION, "remote.region"),
-        (ALLOW_HTTP, "remote.allow_http"),
-        (ACCESS_KEY_ID, "credentials"),
-        (SECRET_ACCESS_KEY, "credentials"),
-    ] {
-        if nonempty_var(host, name).is_some() {
-            writeln!(
-                stdout,
-                "{name} takes precedence over the file value for {setting}; run meari config to see effective settings"
-            )?;
-        }
+    for (name, setting) in active_env_overrides(|key| host.var_os(key)) {
+        writeln!(
+            stdout,
+            "{name} takes precedence over the file value for {setting}; run meari config to see effective settings"
+        )?;
     }
     Ok(())
 }

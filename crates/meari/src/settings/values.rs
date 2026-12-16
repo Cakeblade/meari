@@ -34,9 +34,9 @@ pub(crate) const DURATION_ERROR: &str = "use a positive integer followed by s, m
 pub(crate) const DURATION_OVERFLOW: &str = "duration must fit in i64 milliseconds";
 pub(crate) const SIZE_ERROR: &str = "use a positive integer followed by B, KiB, MiB, or GiB";
 pub(crate) const SIZE_OVERFLOW: &str = "size must fit in u64 bytes";
-pub(super) const NONEMPTY_TEXT_ERROR: &str = "must not be empty";
+pub(crate) const NONEMPTY_TEXT_ERROR: &str = "must not be empty";
 
-pub(super) fn nonempty_text(value: &str) -> Result<&str, &'static str> {
+pub(crate) fn nonempty_text(value: &str) -> Result<&str, &'static str> {
     let value = value.trim();
     if value.is_empty() {
         return Err(NONEMPTY_TEXT_ERROR);

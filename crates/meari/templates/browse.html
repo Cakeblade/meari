@@ -3,6 +3,7 @@
 {% block title %}탐색 — {{ listing.vault_id }}{% endblock %}
 
 {% block content %}
+{% include "vault_header.html" %}
 <h1>Index of vault://{{ listing.vault_id }}/{% if !listing.current_dir.is_empty() %}{{ listing.current_dir }}/{% endif %}</h1>
 {% let vault_id = listing.vault_id %}
 <nav class="breadcrumb">
@@ -14,7 +15,7 @@
 {% let query = "" %}
 {% include "search_form.html" %}
 <div class="table-scroll">
-  <table>
+  <table class="ftp-table">
     <thead>
       <tr>
         <th scope="col">구분</th>
@@ -37,10 +38,12 @@
         <td>{{ self::entry_mode(*item.is_dir) }}</td>
         <td>{{ self::entry_status(*item.status) }}</td>
         <td>{% if let Some(hash) = item.hash_short %}{{ hash }}{% else %}-{% endif %}</td>
-        <td>{% if item.is_dir %}-{% else %}{{ self::format_size(*item.size) }}{% endif %}</td>
-        <td class="timestamp">{{ self::format_mtime(*item.mtime_ms) }}</td>
+        <td class="tabular">{% if item.is_dir %}-{% else %}{{ self::format_size(*item.size) }}{% endif %}</td>
+        <td class="timestamp tabular">{{ self::format_mtime(*item.mtime_ms) }}</td>
         <td>{% if item.is_dir %}<a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ self::join_rel_path(listing.current_dir.as_str(), item.name.as_str())|urlencode_strict }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</td>
       </tr>
+      {% else %}
+      <tr><td colspan="6" class="empty-cell">이 폴더는 비어 있습니다.</td></tr>
       {% endfor %}
     </tbody>
   </table>

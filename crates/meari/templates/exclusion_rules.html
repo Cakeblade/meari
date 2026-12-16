@@ -1,12 +1,15 @@
-<section id="exclusion-rules">
-  <h2>사용자 제외 규칙 ({{ rules.len() }} / {{ max_rules }})</h2>
-  <p>구분자는 <code>/</code>를 사용합니다. 선행 <code>/</code>는 볼트 루트에 고정되며, 없으면 어느 깊이에서나 단일 이름과 일치합니다. 세그먼트 내에서는 <code>*</code>를 사용할 수 있고 ASCII 대소문자는 구분하지 않습니다. <code>**</code>와 선행 <code>!</code>는 허용되지 않습니다. 볼트당 최대 {{ max_rules }}개, 규칙당 512바이트까지 등록할 수 있으며 제외된 경로의 기존 로컬·원격 파일은 유지됩니다.</p>
+<section id="exclusion-rules" class="section-block">
+  <h2>사용자 제외 규칙 (<span class="tabular">{{ rules.len() }} / {{ max_rules }}</span>)</h2>
+  <p class="muted">구분자는 <code class="mono">/</code>를 사용합니다. 선행 <code class="mono">/</code>는 볼트 루트에 고정되며, 없으면 어느 깊이에서나 단일 이름과 일치합니다. 세그먼트 내에서는 <code class="mono">*</code>를 사용할 수 있고 ASCII 대소문자는 구분하지 않습니다. <code class="mono">**</code>와 선행 <code class="mono">!</code>는 허용되지 않습니다. 볼트당 최대 {{ max_rules }}개, 규칙당 512바이트까지 등록할 수 있으며 제외된 경로의 기존 로컬·원격 파일은 유지됩니다.</p>
   <form class="connect-form" hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/add" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
-    <label>규칙 <input name="pattern" required></label>
-    <button type="submit">규칙 추가</button>
+    <label class="field field-wide">
+      <span>규칙</span>
+      <input class="mono" name="pattern" required placeholder="예: /build_out 또는 *.log">
+    </label>
+    <button type="submit" class="btn btn-primary">규칙 추가</button>
   </form>
   {% if rules.is_empty() %}
-  <p>사용자 제외 규칙이 없습니다.</p>
+  <p class="muted">사용자 제외 규칙이 없습니다.</p>
   {% else %}
   <div class="table-scroll">
     <table>
@@ -19,11 +22,11 @@
       <tbody>
         {% for rule in rules %}
         <tr>
-          <td>{{ rule }}</td>
-          <td>
+          <td class="mono">{{ rule }}</td>
+          <td class="actions-cell">
             <form hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/remove" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
               <input type="hidden" name="pattern" value="{{ rule }}">
-              <button type="submit">삭제</button>
+              <button type="submit" class="btn btn-sm btn-danger-link">삭제</button>
             </form>
           </td>
         </tr>

@@ -1,4 +1,7 @@
-<form method="get" action="/vaults/{{ vault_id|urlencode_strict }}/search">
-  <label>이름 검색 <input type="search" name="q" value="{{ query }}" required></label>
-  <button type="submit">검색</button>
+<form class="search-bar" method="get" action="/vaults/{{ vault_id|urlencode_strict }}/search">
+  <label class="search-field">
+    <span>이름 검색</span>
+    <input type="search" name="q" value="{{ query }}" required placeholder="파일 또는 폴더 이름">
+  </label>
+  <button type="submit" class="btn">검색</button>
 </form>

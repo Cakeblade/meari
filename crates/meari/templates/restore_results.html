@@ -1,4 +1,4 @@
-<div class="table-scroll">
+<div class="table-scroll section-block">
   <table>
     <caption>복원 결과</caption>
     <thead>
@@ -11,9 +11,9 @@
     <tbody>
       {% for result in results %}
       <tr>
-        <td>{{ self::join_rel_path(result.item.original_parent.as_str(), result.item.original_name.as_str()) }}</td>
+        <td class="mono">{{ self::join_rel_path(result.item.original_parent.as_str(), result.item.original_name.as_str()) }}</td>
         <td>{{ self::restore_status(*result.status) }}</td>
-        <td>{% if let Some(path) = result.path %}{{ path }}{% else %}-{% endif %}</td>
+        <td class="mono">{% if let Some(path) = result.path %}{{ path }}{% else %}-{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>

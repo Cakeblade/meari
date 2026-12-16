@@ -6,7 +6,7 @@ use crate::atomic_file::TemporaryFile;
 
 use super::super::files::{CONFIG_FILE, CREDENTIALS_FILE};
 
-pub(super) fn write(state_dir: &Path, credentials: &str, config: &str) -> CommandResult<()> {
+pub(crate) fn write(state_dir: &Path, credentials: &str, config: &str) -> CommandResult<()> {
     fs::create_dir_all(state_dir)
         .map_err(|error| format!("could not create {}: {error}", state_dir.display()))?;
     let credentials_file = TemporaryFile::stage(

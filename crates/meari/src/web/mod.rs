@@ -1,6 +1,8 @@
 //! Loopback HTTP routing and authentication for the daemon.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
@@ -9,14 +11,17 @@ use axum::middleware::{from_fn_with_state, map_response};
 use axum::routing::{delete, get, post};
 use meari_core::api::ApiErrorCode;
 use meari_core::index::{IssueInbox, StateIndex};
-use meari_engine::daemon::runtime::DaemonContext;
-use tokio::sync::Semaphore;
+use meari_core::storage::{ObjectStore, StorageError};
+use meari_engine::daemon::runtime::{DaemonContext, RuntimeConfig};
+use meari_storage::s3::{S3Config, S3ObjectStore};
+use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 mod api;
 mod browse;
 mod browse_pages;
+mod chrome;
 mod errors;
 mod exclusion_pages;
 mod exclusions;
@@ -26,6 +31,7 @@ mod inbox;
 mod pages;
 mod server;
 mod sessions;
+mod settings;
 mod token;
 mod trash;
 mod vaults;
@@ -33,15 +39,58 @@ mod vaults;
 pub use server::serve_until_stopped;
 pub use token::{ApiToken, TokenError};
 
+use errors::ApiFailure;
 use sessions::SessionStore;
 
 const LOGIN_PATH: &str = "/login";
 const SHUTDOWN_PATH: &str = "/api/v1/shutdown";
 
+/// Environment and object-store operations used by `/settings` connection tests and activation.
+pub trait SettingsHost: Send + Sync + 'static {
+    /// Looks up an environment variable by name.
+    fn var_os(&self, name: &str) -> Option<OsString>;
+
+    /// Builds an object store for the given remote storage configuration.
+    fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError>;
+}
+
+/// Real process environment and S3 object-store backend for `/settings`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemSettingsHost;
+
+impl SettingsHost for SystemSettingsHost {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name)
+    }
+
+    fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
+        Ok(Arc::new(S3ObjectStore::new(config)?))
+    }
+}
+
+/// One-shot activation handle delivered to the daemon supervisor when initial setup finishes.
+pub struct DaemonActivator {
+    /// Runtime configuration captured when the daemon started in setup-only mode.
+    pub config: RuntimeConfig,
+    /// One-shot channel delivering the newly built [`DaemonContext`] to the daemon task.
+    pub sender: oneshot::Sender<Arc<DaemonContext>>,
+}
+
+impl fmt::Debug for DaemonActivator {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DaemonActivator")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Dependencies shared by the daemon's HTTP handlers.
 pub struct WebContext {
-    /// Background daemon runtime context for triggering polls, syncs, and removals.
-    pub daemon: Arc<DaemonContext>,
+    /// Active daemon runtime context (`None` while waiting in setup-only mode).
+    pub daemon: Mutex<Option<Arc<DaemonContext>>>,
+    /// Local state folder holding `config.toml`, `credentials`, `state.db`, `http.json`, and `api.token`.
+    pub state_dir: PathBuf,
     /// Local SQLite state index shared with handlers.
     pub index: Arc<dyn StateIndex>,
     /// Issue inbox store for listing and resolving user-attention items.
@@ -54,12 +103,17 @@ pub struct WebContext {
     pub shutdown: CancellationToken,
     /// Tracker for background tasks spawned by HTTP handlers.
     pub tasks: TaskTracker,
+    /// Environment and object-store operations for `/settings`.
+    pub settings: Arc<dyn SettingsHost>,
+    /// One-shot activator present only while the daemon is waiting in setup-only mode.
+    pub activator: Mutex<Option<DaemonActivator>>,
 }
 
 impl fmt::Debug for WebContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WebContext")
+            .field("state_dir", &self.state_dir)
             .field("port", &self.port)
             .field("shutdown", &self.shutdown)
             .field("tasks", &self.tasks)
@@ -76,11 +130,12 @@ pub fn router(context: WebContext) -> Router {
         context,
         sessions: Mutex::default(),
         trash_semaphore: Arc::new(Semaphore::new(1)),
+        settings_semaphore: Arc::new(Semaphore::new(1)),
     });
 
     let routes: Router = Router::new()
         .merge(api_routes())
-        .merge(screen_routes())
+        .merge(screen_routes(Arc::clone(&state)))
         .route("/assets/htmx.min.js", get(pages::htmx))
         .route("/assets/meari.css", get(pages::stylesheet))
         .fallback(errors::not_found)
@@ -153,10 +208,8 @@ fn api_routes() -> Router<Arc<WebState>> {
         .route("/api/v1/vaults/{vault_id}", delete(vaults::disconnect))
 }
 
-fn screen_routes() -> Router<Arc<WebState>> {
-    Router::new()
-        .route(LOGIN_PATH, get(pages::login))
-        .route("/logout", post(pages::logout))
+fn screen_routes(state: Arc<WebState>) -> Router<Arc<WebState>> {
+    let active_routes = Router::new()
         .route("/", get(pages::home))
         .route("/inbox", get(pages::inbox))
         .route("/inbox/{issue_id}/resolve", post(pages::resolve_issue))
@@ -193,6 +246,19 @@ fn screen_routes() -> Router<Arc<WebState>> {
             "/vaults/{vault_id}/exclusions/default-filter",
             post(exclusion_pages::default_filter),
         )
+        .route_layer(from_fn_with_state(state, guard::require_active_screen));
+
+    Router::new()
+        .route(LOGIN_PATH, get(pages::login))
+        .route("/logout", post(pages::logout))
+        .route(
+            "/settings",
+            get(settings::page)
+                .head(errors::method_not_allowed)
+                .post(settings::save),
+        )
+        .route("/settings/test", post(settings::test))
+        .merge(active_routes)
 }
 
 struct WebState {
@@ -202,11 +268,34 @@ struct WebState {
     cookie_name: String,
     sessions: Mutex<SessionStore>,
     trash_semaphore: Arc<Semaphore>,
+    settings_semaphore: Arc<Semaphore>,
 }
 
 impl WebState {
     fn sessions(&self) -> Result<MutexGuard<'_, SessionStore>, ApiErrorCode> {
         self.sessions.lock().map_err(|_| ApiErrorCode::Internal)
+    }
+
+    fn daemon(&self) -> Result<Option<Arc<DaemonContext>>, ApiFailure> {
+        self.context
+            .daemon
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| {
+                ApiFailure::new(
+                    ApiErrorCode::Internal,
+                    "The daemon runtime state lock is poisoned.",
+                )
+            })
+    }
+
+    fn require_daemon(&self) -> Result<Arc<DaemonContext>, ApiFailure> {
+        self.daemon()?.ok_or_else(|| {
+            ApiFailure::new(
+                ApiErrorCode::Unavailable,
+                "Remote storage settings are not configured yet.",
+            )
+        })
     }
 }
 

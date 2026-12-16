@@ -163,7 +163,7 @@
 | 409 | `remote_mismatch` | 볼트에 등록된 원격이 데몬의 원격 설정과 다름 |
 | 500 | `internal` | 상태 DB 오류, 장부 해석 오류, 원격 저장소 인증 실패(`Unauthorized`, 다시 해도 안 됨), 그 밖의 내부 오류 |
 | 501 | `not_implemented` | 미룬 경로. M6에서 미룬 경로를 모두 구현해 지금은 쓰는 곳이 없다 |
-| 503 | `unavailable` | 그 밖의 원격 저장소 오류·커밋 경합·종료로 인한 복원 취소(다시 시도), 종료 신호 뒤의 쓰기 요청, 끝내지 못한 볼트 해제(M6: 루프가 30초 안에 멈추지 않음, 볼트 잠금 바쁨, 같은 볼트의 해제가 진행 중) |
+| 503 | `unavailable` | 그 밖의 원격 저장소 오류·커밋 경합·종료로 인한 복원 취소(다시 시도), 종료 신호 뒤의 쓰기 요청, Setup-only 모드에서 동기화 의존 API 호출, 끝내지 못한 볼트 해제(M6: 루프가 30초 안에 멈추지 않음, 볼트 잠금 바쁨, 같은 볼트의 해제가 진행 중) |
 
 * `replaced_by`는 `issue_closed`에서만 값이 있고, 그 밖에는 `null`이다.
 * 상태 코드는 `ApiErrorCode::http_status`가 정한다.
@@ -181,7 +181,7 @@
 * **출력 (`DaemonStatusResponse`):**
   ```json
   {
-    "daemon_state": "idle | syncing | attention_required",
+    "daemon_state": "setup_required | idle | syncing | attention_required",
     "unresolved_issue_count": 2,
     "latest_issue_id": 17,
     "active_transfers": { "uploading": 0, "downloading": 3 },
@@ -209,6 +209,7 @@
   * 볼트의 `hold_issue_id`는 열린 이슈(`list_issues(false)`)에서 찾는다(M5).
 * **`active_transfers`:** 모든 볼트를 합친, 지금 전송 허가를 쥔 올리기·받기 수다(daemon §5 `TransferLimits::active`).
 * **`daemon_state`:** 위에서부터 처음 맞는 것이다.
+  0. `setup_required`: `meari daemon --allow-setup`이 원격·기기 설정 누락으로 Setup-only 모드에 머무는 중이다. 이때 `vaults`는 빈 배열, `unresolved_issue_count`는 `0`, `active_transfers`는 `{ 0, 0 }`이며, `latest_issue_id`는 트레이 알림 기준선 보존을 위해 `state.db`의 실제 `inbox.issue_counts()?.latest_issue_id`를 그대로 반환한다.
   1. `attention_required`: 열린 이슈가 있거나 `hold`인 볼트가 있다. 사람이 결재하거나 확인할 일이 있다는 뜻이다.
   2. `syncing`: `syncing`인 볼트가 있거나 전송이 하나라도 있다.
   3. `idle`: 그 밖.
@@ -443,7 +444,7 @@
 ### ① 경로
 | 경로 | 메서드 | 내용 |
 |---|---|---|
-| `/` | GET | 볼트 상태 요약과 열린 이슈(결재 버튼) |
+| `/` | GET | 볼트 중심 랜딩: 열린 이슈가 있으면 상단에 결재 행을 표시하고, 연결된 볼트가 있으면 첫 번째 볼트의 `Index of` 파일 탐색(볼트 헤더·서브탭 포함)을 바로 렌더링한다. 볼트가 없으면 볼트 연결 안내(빈 상태)를 보인다. 볼트 오류(`last_error`·`watch_error`)가 있으면 상단에 함께 알린다 |
 | `/inbox` | GET | 닫힌 것까지 모든 이슈(`?include_resolved=true`와 같음) |
 | `/inbox/{issue_id}/resolve` | POST | 폼 `action=approve_sync\|exclude_path\|approve_gc\|acknowledge` → 바뀐 이슈 행 조각. 휴지통 한도 이슈의 `approve_gc` 버튼 이름은 "Empty trash"(M5), `exclude_path` 버튼은 "Exclude path"이며 `hx-confirm`에 실제 추가 규칙 문자열을 명시한다(M7) |
 | `/vaults` | GET | 볼트 목록(`Exclusions` 링크 포함, M7)과 연결 폼 |
@@ -459,13 +460,26 @@
 | `/vaults/{vault_id}/search?q=` | GET | 검색 결과 |
 | `/vaults/{vault_id}/trash?dir=` | GET | 휴지통 목록(고르는 칸 포함) |
 | `/vaults/{vault_id}/trash/restore` | POST | 고른 항목 → 항목별 결과 조각 |
-| `/login?code=` | GET | 세션 시작 → `303 /` |
+| `/settings` | GET | 원격 저장소(R2/S3) 및 기기 설정 화면(`.head(method_not_allowed)`). Setup-only 모드에서는 초기 연동 3단계 가이드와 함께 표시하고, Active 모드에서는 현재 파일 값(Secret Access Key 제외)과 환경변수 덮어쓰기 경고를 표시한다 |
+| `/settings/test` | POST | 폼 값으로 연결 검증(`open_store` + `list("vaults/")`, 15초 시한·종료 취소 연동) → 결과 조각. 파일을 쓰지 않으며 비밀 키는 오류 문구에서 `[redacted]` 마스킹한다 |
+| `/settings` | POST | 검증 + 연결 확인 + `config.toml`·`credentials` 원자적 저장(Unix `0o600`, `state_outside_vault` 검사). Setup-only 모드에서는 저장 직후 유효 설정을 다시 해석해 감독자를 1회 활성화하고 `HX-Redirect: /vaults`를 반환한다. Active 모드에서는 파일만 갱신하고 재시작 안내 조각을 반환한다 |
+| `/login?code=` | GET | 세션 시작 → Active 모드에서는 `303 /`, Setup-only 모드에서는 `303 /settings` |
 | `/logout` | POST | 세션 끝 → `HX-Redirect: /` |
 | `/assets/htmx.min.js`, `/assets/meari.css` | GET | 내장 정적 파일. 세션 없이 받는다 |
 
 * 화면 처리기는 JSON API와 같은 공용 함수와 같은 규칙을 쓴다. 다른 것은 표현(HTML)뿐이다.
+* **Setup-only 모드 격리:**
+  * JSON API는 `POST /api/v1/session/code`, `POST /api/v1/shutdown`, `GET /api/v1/status`만 허용한다. 그 밖의 `/api/v1/*`는 토큰 인증과 경로·메서드 판정 뒤 전용 문구와 함께 `503 unavailable`을 반환한다.
+  * 화면 경로는 `/login`, `/logout`, `/assets/*`, `/settings`, `/settings/test`만 허용한다. 그 밖의 화면 `GET` 요청은 일반 요청이면 `303 /settings`, HTMX 요청(`HX-Request: true`)이면 `200` + `HX-Redirect: /settings`를 반환한다. 그 밖의 화면 `POST` 요청은 `503` 오류 조각을 반환한다.
+* **`/settings` 보안 규칙:**
+  * `secret_access_key`는 write-only다. `GET /settings` HTML과 오류·로그 어디에도 평문을 노출하지 않는다.
+  * 빈 `secret_access_key`로 기존 키를 유지하는 것은 기존 `credentials` 파일이 있고, 공백 제거(`.trim()`) 후 `endpoint`와 `access_key_id`가 모두 기존 파일 값과 일치할 때만 허용한다. 둘 중 하나라도 다르면 `400`으로 재입력을 요구한다.
+  * 데몬 자신의 루프백 주소(`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`)를 엔드포인트로 넣으면 즉시 `400`으로 거부한다.
+  * `https://*.r2.cloudflarestorage.com/<비어 있지 않은 경로>`처럼 R2 엔드포인트에 버킷 경로를 붙인 입력은 `400`으로 거부하고 버킷 이름을 빼도록 안내한다.
+  * 웹 UI에는 `allow_http` 입력을 노출하지 않고 기존 `config.toml`의 값(`unwrap_or(false)`)만 보존한다.
+  * 동시 `POST /settings`·`POST /settings/test`는 `Semaphore(1)`로 직렬화한다.
 * M6 화면(원격 볼트 목록, 그 연결 폼의 경로와 결과 조각, 해제 버튼)의 표식은 M6-b 설계에서 §③에 더한다.
-* 모든 화면에 로그아웃 버튼이 있다.
+* 모든 화면은 공통 왼쪽 사이드바(연결된 볼트 목록·상태, `/inbox`, `/vaults`, `/remote-vaults`, `/settings`, 하단 `세션 종료` 버튼)를 가진다. 볼트 내부 화면(`/`, `/vaults/{id}/browse`, `/vaults/{id}/search`, `/vaults/{id}/trash`, `/vaults/{id}/exclusions`)은 공통 볼트 헤더(볼트명·상태·로컬 경로·`파일`/`휴지통`/`제외 규칙` 서브탭)를 공유한다.
 
 ### ② HTML과 HTMX 규칙
 * **HTMX:** 2.0.11을 내장한다(`crates/meari/assets/htmx.min.js`, 0BSD, tech-stack §4①). 페이지마다 아래 설정을 `<meta name="htmx-config">`로 준다.

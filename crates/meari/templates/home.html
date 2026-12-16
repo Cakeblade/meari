@@ -1,34 +1,83 @@
 {% extends "base.html" %}
 
 {% block content %}
-<h1>Meari 대시보드</h1>
-<h2>볼트 상태</h2>
+{% if !vault_errors.is_empty() %}
+<section class="vault-errors" aria-label="볼트 오류">
+  <h2>볼트 오류</h2>
+  <ul class="error-list">
+    {% for err in vault_errors %}
+    <li>
+      <strong><a href="/vaults/{{ err.vault_id|urlencode_strict }}/browse">{{ err.vault_id }}</a></strong>
+      {% if let Some(last) = err.last_error %}<span class="error-detail">최근 오류: {{ last }}</span>{% endif %}
+      {% if let Some(watch) = err.watch_error %}<span class="error-detail">감시 오류: {{ watch }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if !issues.is_empty() %}
+<section class="section-block">
+  <h2>확인이 필요한 이슈</h2>
+  {% include "issue_table.html" %}
+</section>
+{% endif %}
+
+{% if let Some(first) = first_vault %}
+{% let vault_header = first.vault_header %}
+{% include "vault_header.html" %}
+<h1>Index of vault://{{ first.listing.vault_id }}/{% if !first.listing.current_dir.is_empty() %}{{ first.listing.current_dir }}/{% endif %}</h1>
+{% let vault_id = first.listing.vault_id %}
+<nav class="breadcrumb">
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir=">{{ vault_id }}</a>
+  {% for crumb in first.breadcrumbs %}
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ crumb.dir|urlencode_strict }}">{{ crumb.name }}</a>
+  {% endfor %}
+</nav>
+{% let query = "" %}
+{% include "search_form.html" %}
 <div class="table-scroll">
-  <table>
+  <table class="ftp-table">
     <thead>
       <tr>
-        <th scope="col">볼트</th>
+        <th scope="col">구분</th>
         <th scope="col">상태</th>
-        <th scope="col">마지막 동기화 (UTC)</th>
-        <th scope="col">최근 오류</th>
-        <th scope="col">감시 오류</th>
+        <th scope="col">해시</th>
+        <th scope="col">크기</th>
+        <th scope="col">수정 시각 (UTC)</th>
+        <th scope="col">이름</th>
       </tr>
     </thead>
     <tbody>
-      {% for vault in vaults %}
-      <tr id="vault-{{ vault.vault_id }}">
-        <th scope="row">{{ vault.vault_id }}</th>
-        <td>{{ vault.state }}</td>
-        <td class="timestamp">{{ vault.last_synced }}</td>
-        <td>{{ vault.last_error }}</td>
-        <td>{{ vault.watch_error }}</td>
+      {% if let Some(parent) = first.listing.parent_dir %}
+      <tr>
+        <td>[DIR]</td><td>-</td><td>-</td><td>-</td><td>-</td>
+        <td><a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ parent|urlencode_strict }}">..</a></td>
+      </tr>
+      {% endif %}
+      {% for item in first.listing.items %}
+      <tr>
+        <td>{{ self::entry_mode(*item.is_dir) }}</td>
+        <td>{{ self::entry_status(*item.status) }}</td>
+        <td>{% if let Some(hash) = item.hash_short %}{{ hash }}{% else %}-{% endif %}</td>
+        <td class="tabular">{% if item.is_dir %}-{% else %}{{ self::format_size(*item.size) }}{% endif %}</td>
+        <td class="timestamp tabular">{{ self::format_mtime(*item.mtime_ms) }}</td>
+        <td>{% if item.is_dir %}<a href="/vaults/{{ vault_id|urlencode_strict }}/browse?dir={{ self::join_rel_path(first.listing.current_dir.as_str(), item.name.as_str())|urlencode_strict }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</td>
       </tr>
       {% else %}
-      <tr><td colspan="5">연결된 볼트가 없습니다.</td></tr>
+      <tr><td colspan="6" class="empty-cell">이 폴더는 비어 있습니다.</td></tr>
       {% endfor %}
     </tbody>
   </table>
 </div>
-<h2>열린 이슈</h2>
-{% include "issue_table.html" %}
+{% else %}
+<section class="empty-state">
+  <h1>아직 연결된 볼트가 없습니다</h1>
+  <p class="muted">로컬 폴더를 새 볼트로 연결하거나 원격 버킷의 기존 볼트를 이 기기에 연결하세요.</p>
+  <div class="empty-actions">
+    <a href="/vaults" class="btn btn-primary">볼트 연결</a>
+    <a href="/remote-vaults" class="btn">원격 볼트 보기</a>
+  </div>
+</section>
+{% endif %}
 {% endblock %}

@@ -16,7 +16,7 @@
       {% for issue in issues %}
       {% include "issue_row.html" %}
       {% else %}
-      <tr><td colspan="8">이슈가 없습니다.</td></tr>
+      <tr><td colspan="8" class="empty-cell">이슈가 없습니다.</td></tr>
       {% endfor %}
     </tbody>
   </table>

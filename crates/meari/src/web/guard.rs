@@ -6,12 +6,13 @@ use axum::extract::{Request, State};
 use axum::http::header::AsHeaderName;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use meari_core::api::{ApiErrorCode, TOKEN_HEADER};
 
+use super::errors::{self, ApiFailure};
+use super::pages;
 use super::sessions::SessionId;
 use super::{LOGIN_PATH, SHUTDOWN_PATH, WebState, is_api_path};
-use super::{errors, pages};
 
 const SECURITY_HEADERS: [(&str, &str); 5] = [
     (
@@ -50,6 +51,34 @@ pub(super) async fn check_request(
     }
 
     next.run(request).await
+}
+
+pub(super) async fn require_active_screen(
+    State(state): State<Arc<WebState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match state.daemon() {
+        Ok(Some(_)) => next.run(request).await,
+        Ok(None) => {
+            if is_write(request.method()) {
+                ApiFailure::new(
+                    ApiErrorCode::Unavailable,
+                    "초기 설정을 먼저 완료해야 합니다. 연결 설정 화면에서 원격 저장소를 연결하세요.",
+                )
+                .into_fragment()
+            } else if errors::is_htmx(request.headers()) {
+                (StatusCode::OK, [("hx-redirect", "/settings")]).into_response()
+            } else {
+                (
+                    StatusCode::SEE_OTHER,
+                    [(header::LOCATION, HeaderValue::from_static("/settings"))],
+                )
+                    .into_response()
+            }
+        }
+        Err(error) => error.into_html(request.headers()),
+    }
 }
 
 pub(super) async fn secure_response(method: Method, uri: Uri, mut response: Response) -> Response {

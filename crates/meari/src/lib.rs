@@ -145,6 +145,11 @@ pub trait Host {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Returns a `'static` backend for web `/settings` connection checks and activation.
+    fn settings_host(&self) -> Arc<dyn web::SettingsHost> {
+        Arc::new(web::SystemSettingsHost)
+    }
+
     /// Opens `url` in the default browser (`meari dashboard`). The default refuses, so a host
     /// that cannot show a browser, and every test host, never opens one by accident.
     fn open_browser(&self, _url: String) -> BrowserOpening {
@@ -376,12 +381,16 @@ async fn run_daemon(
     )?;
 
     let result = async {
-        let (store, device_name) =
-            settings::RemoteSettings::resolve(host, state_dir.as_deref(), config)
-                .await?
-                .sync_settings()?;
+        let resolved = settings::RemoteSettings::resolve(host, state_dir.as_deref(), config)
+            .await?
+            .daemon_settings(input.allow_setup)?;
         let state_dir = state::require_resolved_dir(state_dir)?;
-        daemon::run(host, state_dir, store, device_name, &options).await
+        match resolved {
+            Some((store, device_name)) => {
+                daemon::run(host, state_dir, store, device_name, &options).await
+            }
+            None => daemon::run_setup(host, state_dir, &options).await,
+        }
     }
     .await;
     // A service manager may only expose the daemon's log file.

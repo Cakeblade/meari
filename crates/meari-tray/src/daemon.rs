@@ -115,6 +115,7 @@ pub fn daemon_args(state_dir: &Path) -> Vec<OsString> {
         "--state-dir".into(),
         state_dir.as_os_str().to_owned(),
         "daemon".into(),
+        "--allow-setup".into(),
         "--log-file".into(),
         state_dir.join("daemon.log").into_os_string(),
     ]

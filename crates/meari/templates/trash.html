@@ -3,9 +3,12 @@
 {% block title %}{{ listing.vault_id }} 휴지통{% endblock %}
 
 {% block content %}
+{% include "vault_header.html" %}
 <h1>{{ listing.vault_id }} 휴지통</h1>
-<p>총 {{ listing.total_count }}개 항목, {{ listing.total_bytes }}바이트.</p>
-<p><code>{% if listing.dir.is_empty() %}/{% else %}{{ listing.dir }}{% endif %}</code> 아래 일치 항목 {{ listing.matched_count }}개 중 {{ listing.items.len() }}개 표시.</p>
+<div class="trash-summary">
+  <span>총 <strong class="tabular">{{ listing.total_count }}</strong>개 항목 (<span class="mono tabular">{{ listing.total_bytes }}</span>바이트)</span>
+  <span><code class="mono">{% if listing.dir.is_empty() %}/{% else %}{{ listing.dir }}{% endif %}</code> 아래 일치 항목 <strong class="tabular">{{ listing.matched_count }}</strong>개 중 <strong class="tabular">{{ listing.items.len() }}</strong>개 표시</span>
+</div>
 <form hx-post="/vaults/{{ listing.vault_id|urlencode_strict }}/trash/restore" hx-target="#restore-results">
   <div class="table-scroll">
     <table>
@@ -23,18 +26,20 @@
         {% let path = self::join_rel_path(item.original_parent.as_str(), item.original_name.as_str()) %}
         <tr>
           <td><input type="checkbox" name="item" value="{{ item.deleted_at_ms }}:{{ item.original_parent|urlencode_strict }}:{{ item.original_name|urlencode_strict }}" aria-label="{{ path }} 선택"></td>
-          <td>{{ item.hash_short }}</td>
-          <td>{{ self::format_size(*item.size) }}</td>
-          <td class="timestamp">{{ self::format_utc_minute(*item.deleted_at_ms) }}</td>
-          <td>{{ path }}</td>
+          <td class="mono">{{ item.hash_short }}</td>
+          <td class="mono tabular">{{ self::format_size(*item.size) }}</td>
+          <td class="timestamp mono tabular">{{ self::format_utc_minute(*item.deleted_at_ms) }}</td>
+          <td class="mono">{{ path }}</td>
         </tr>
         {% else %}
-        <tr><td colspan="5">일치하는 휴지통 항목이 없습니다.</td></tr>
+        <tr><td colspan="5" class="empty-cell">일치하는 휴지통 항목이 없습니다.</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-  <button type="submit"{% if listing.items.is_empty() %} disabled{% endif %}>선택 항목 복원</button>
+  <div class="form-actions">
+    <button type="submit" class="btn btn-primary"{% if listing.items.is_empty() %} disabled{% endif %}>선택 항목 복원</button>
+  </div>
 </form>
 <div id="restore-results"></div>
 {% endblock %}

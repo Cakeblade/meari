@@ -193,6 +193,9 @@ pub(super) struct Daemon {
     /// Raise a trash issue above this total size (B, KiB, MiB, or GiB, default: 1GiB).
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub(super) trash_limit_size: Option<SizeValue>,
+    /// Start in setup-only mode when remote or device settings are missing.
+    #[arg(long)]
+    pub(crate) allow_setup: bool,
 }
 
 #[derive(Args)]

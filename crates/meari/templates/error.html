@@ -2,10 +2,19 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Meari</title>
+  <link rel="stylesheet" href="/assets/meari.css">
 </head>
 <body>
+  <main class="standalone-shell">
+    <section class="standalone-panel">
+      <h1>요청을 처리할 수 없습니다</h1>
 {% endif -%}
-<p role="alert">{{ message }}</p>
-{% if !fragment %}</body>
+<p class="error-alert" role="alert">{{ message }}</p>
+{% if !fragment %}
+      <p class="standalone-back"><a href="/">대시보드로 돌아가기</a></p>
+    </section>
+  </main>
+</body>
 </html>{% endif %}

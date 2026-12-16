@@ -164,14 +164,22 @@ async fn home_shows_each_vault_and_the_open_issues_with_their_forms() -> TestRes
     let id = web.login().await?;
 
     let page = ok_page(&web, &id, "/").await?;
+    let links = attribute_values(&page.html, "href");
     for vault in ["papers", "notes", "drafts"] {
+        let browse = format!("/vaults/{vault}/browse");
         assert!(
-            row(&page.html, &format!("vault-{vault}")).is_some(),
-            "{vault} row"
+            links.iter().any(|link| link == &browse),
+            "{vault} sidebar browse link missing: {links:?}"
         );
     }
-    let papers = row(&page.html, "vault-papers").ok_or("papers row")?;
-    assert!(papers.contains("보류"), "{papers}");
+    assert!(
+        page.html.contains("Index of vault://"),
+        "vault-first landing renders the first vault's file index"
+    );
+    assert!(
+        page.html.contains("보류"),
+        "held vault state is surfaced on the landing page"
+    );
     assert!(
         row(&page.html, &format!("issue-{closed}")).is_none(),
         "closed issues are not on the home page"

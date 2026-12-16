@@ -9,20 +9,79 @@
   <script src="/assets/htmx.min.js"></script>
 </head>
 <body>
-  <header class="dashboard-header">
-    <nav aria-label="대시보드">
-      <a href="/">홈</a>
-      <a href="/inbox">이슈 보관함</a>
-      <a href="/vaults">볼트</a>
-      <a href="/remote-vaults">원격 볼트</a>
-    </nav>
-    <form hx-post="/logout">
-      <button type="submit">로그아웃</button>
-    </form>
-  </header>
-  <main>
-    <div id="messages"></div>
-    {% block content %}{% endblock %}
-  </main>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <a href="/" class="brand">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <circle cx="12" cy="12" r="5"/>
+            <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+          </svg>
+          <span class="brand-name">Meari</span>
+        </a>
+        <span class="port-badge mono tabular" title="로컬 대시보드 포트">:{{ chrome.port }}</span>
+      </div>
+
+      <div class="sidebar-body">
+        <div class="sidebar-section">
+          <div class="sidebar-label">볼트</div>
+          <div class="nav-list">
+            {% for v in chrome.vaults %}
+            <a href="/vaults/{{ v.vault_id|urlencode_strict }}/browse" class="nav-item{% if chrome.active_nav == "vault" && chrome.active_vault == v.vault_id %} is-active{% endif %}">
+              <span class="nav-item-main">
+                <span class="dot dot-{{ v.state_code }}" title="{{ v.state_label }}" aria-hidden="true"></span>
+                <span class="nav-item-label">{{ v.vault_id }}</span>
+              </span>
+              {% if v.is_hold %}<span class="badge badge-warn">보류</span>{% endif %}
+            </a>
+            {% else %}
+            <p class="sidebar-empty">{% if chrome.setup_mode %}초기 설정 대기 중{% else %}연결된 볼트 없음{% endif %}</p>
+            {% endfor %}
+          </div>
+        </div>
+
+        <nav class="sidebar-section" aria-label="대시보드">
+          <div class="sidebar-label">도구</div>
+          <div class="nav-list">
+            <a href="/inbox" class="nav-item{% if chrome.active_nav == "inbox" %} is-active{% endif %}">
+              <span class="nav-item-label">이슈 보관함</span>
+              {% if chrome.open_issues > 0 %}<span class="count-pill tabular">{{ chrome.open_issues }}</span>{% endif %}
+            </a>
+            <a href="/vaults" class="nav-item{% if chrome.active_nav == "vaults" %} is-active{% endif %}">
+              <span class="nav-item-label">볼트 관리</span>
+            </a>
+            <a href="/remote-vaults" class="nav-item{% if chrome.active_nav == "remote-vaults" %} is-active{% endif %}">
+              <span class="nav-item-label">원격 볼트</span>
+            </a>
+            <a href="/settings" class="nav-item{% if chrome.active_nav == "settings" %} is-active{% endif %}">
+              <span class="nav-item-label">연결 설정</span>
+            </a>
+          </div>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="bucket-info">
+          <span class="bucket-label">버킷</span>
+          <span class="bucket-name mono">{{ chrome.bucket }}</span>
+        </div>
+        <form hx-post="/logout">
+          <button type="submit" class="btn-ghost" title="브라우저 대시보드 세션만 종료합니다. 백그라운드 데몬은 계속 실행됩니다.">세션 종료</button>
+        </form>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div id="messages"></div>
+      {% if chrome.open_issues > 0 && chrome.show_issue_banner %}
+      <div class="issue-banner" role="status">
+        <span>확인이 필요한 이슈 <strong class="tabular">{{ chrome.open_issues }}</strong>건</span>
+        <a href="/inbox">이슈 보관함에서 처리 →</a>
+      </div>
+      {% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
 </body>
 </html>

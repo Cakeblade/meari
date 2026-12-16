@@ -371,9 +371,39 @@ fn the_tooltip_says_what_the_daemon_is_doing() {
         "a hold seen before its issue: {}",
         held.tooltip
     );
-    for view in [offline, held] {
+    let setup = view_of(Some(status(
+        DaemonState::SetupRequired,
+        0,
+        Some(4),
+        Vec::new(),
+    )));
+    assert_eq!(setup.state, TrayState::Attention);
+    assert_eq!(setup.tooltip, "Meari: 초기 설정 필요");
+    assert!(setup.can_open && !setup.can_start && setup.can_stop);
+
+    for view in [offline, held, setup] {
         assert!(view.tooltip.starts_with("Meari"), "{}", view.tooltip);
     }
+}
+
+#[test]
+fn setup_required_preserves_issue_baseline_across_activation() {
+    let mut model = TrayModel::new();
+    assert_eq!(
+        model.on_status(Some(status(
+            DaemonState::SetupRequired,
+            0,
+            Some(12),
+            Vec::new(),
+        ))),
+        None
+    );
+    assert_eq!(
+        model.on_status(Some(idle(Some(12)))),
+        None,
+        "activating the daemon must not re-announce historical issues"
+    );
+    assert_eq!(model.on_status(Some(idle(Some(14)))), Some(2));
 }
 
 #[test]
@@ -598,6 +628,7 @@ fn the_daemon_runs_from_next_to_the_tray_with_the_state_folder_and_a_log() -> Te
             OsString::from("--state-dir"),
             state.clone().into_os_string(),
             OsString::from("daemon"),
+            OsString::from("--allow-setup"),
             OsString::from("--log-file"),
             state.join("daemon.log").into_os_string(),
         ]

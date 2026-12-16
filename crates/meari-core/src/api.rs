@@ -35,11 +35,14 @@ pub struct HttpDiscovery {
     pub started_at_ms: i64,
 }
 
-/// Aggregate daemon status reported on `GET /api/v1/status`. When several apply,
-/// `AttentionRequired` wins over `Syncing`, which wins over `Idle`.
+/// Aggregate daemon status reported on `GET /api/v1/status`. `SetupRequired` is reported while
+/// the daemon is waiting in setup-only mode; otherwise, when several apply, `AttentionRequired`
+/// wins over `Syncing`, which wins over `Idle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonState {
+    /// Remote storage and device settings are missing; waiting for initial setup via `/settings`.
+    SetupRequired,
     /// No vault is syncing and no open issues or errors require attention.
     Idle,
     /// At least one vault is currently running a sync round.

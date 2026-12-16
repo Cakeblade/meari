@@ -26,6 +26,7 @@ pub(super) async fn list(
     State(state): State<Arc<WebState>>,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Json<InboxListResponse>, ApiFailure> {
+    state.require_daemon()?;
     let issues = load_issues(state, query.include_resolved).await?;
     Ok(Json(InboxListResponse {
         issues: issues.into_iter().map(rules::issue_dto).collect(),
@@ -66,15 +67,14 @@ pub(super) async fn resolve_issue(
     issue_id: i64,
     action: InboxAction,
 ) -> Result<ResolveIssueResponse, ApiFailure> {
+    let daemon = state.require_daemon()?;
     tokio::task::spawn_blocking(move || {
         let inbox = state.context.inbox.as_ref();
         let checked = rules::check_resolution(inbox, issue_id, |_| action)?;
         let vault_id = checked.issue.vault_id.clone();
         let response = checked.apply(inbox)?;
         if action == InboxAction::ExcludePath {
-            if let Err(error) = state
-                .context
-                .daemon
+            if let Err(error) = daemon
                 .filter_cache
                 .refresh_from_index(state.context.index.as_ref(), &vault_id)
             {
@@ -84,7 +84,7 @@ pub(super) async fn resolve_issue(
                     "Could not refresh the filter cache after excluding hold path"
                 );
             }
-            state.context.daemon.sync_requests.request(&vault_id);
+            daemon.sync_requests.request(&vault_id);
         }
         Ok(response)
     })

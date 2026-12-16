@@ -13,7 +13,7 @@ use meari_core::api::{
 };
 use meari_core::index::{InboxIssue, IssueKind, VaultRecord, VaultState};
 use meari_core::storage::StorageError;
-use meari_engine::daemon::runtime::RemoveVaultError;
+use meari_engine::daemon::runtime::{DaemonContext, RemoveVaultError};
 use meari_engine::lock::vault_locked;
 
 use crate::paths::StatePathError;
@@ -34,12 +34,16 @@ pub(super) async fn status(
 pub(super) async fn load_status(
     state: Arc<WebState>,
 ) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
-    tokio::task::spawn_blocking(move || read_status(&state.context))
-        .await
-        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The status task failed."))?
+    let daemon = state.daemon()?;
+    tokio::task::spawn_blocking(move || match daemon {
+        Some(daemon) => read_status(&state.context, &daemon),
+        None => read_setup_status(&state.context),
+    })
+    .await
+    .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The status task failed."))?
 }
 
-fn read_status(
+fn read_setup_status(
     context: &WebContext,
 ) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
     let counts = context.inbox.issue_counts().map_err(|_| {
@@ -48,9 +52,31 @@ fn read_status(
             "The issue counts could not be read.",
         )
     })?;
+    Ok((
+        DaemonStatusResponse {
+            daemon_state: DaemonState::SetupRequired,
+            unresolved_issue_count: 0,
+            latest_issue_id: counts.latest_issue_id,
+            active_transfers: ActiveTransfers::default(),
+            vaults: Vec::new(),
+        },
+        Vec::new(),
+    ))
+}
+
+fn read_status(
+    context: &WebContext,
+    daemon: &DaemonContext,
+) -> Result<(DaemonStatusResponse, Vec<InboxIssue>), ApiFailure> {
+    let counts = context.inbox.issue_counts().map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::Internal,
+            "The issue counts could not be read.",
+        )
+    })?;
     let issues = read_issues(context, false)?;
-    let vaults = read_vaults(context, &issues)?;
-    let active_transfers = context.daemon.transfers.active();
+    let vaults = read_vaults(context, daemon, &issues)?;
+    let active_transfers = daemon.transfers.active();
     let status = DaemonStatusResponse {
         daemon_state: daemon_state(&vaults, counts.unresolved, active_transfers),
         unresolved_issue_count: counts.unresolved,
@@ -88,9 +114,10 @@ pub(super) async fn list(
 }
 
 pub(super) async fn load_vaults(state: Arc<WebState>) -> Result<Vec<VaultStatusDto>, ApiFailure> {
+    let daemon = state.require_daemon()?;
     tokio::task::spawn_blocking(move || {
         let issues = read_issues(&state.context, false)?;
-        read_vaults(&state.context, &issues)
+        read_vaults(&state.context, &daemon, &issues)
     })
     .await
     .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The vault listing task failed."))?
@@ -98,13 +125,14 @@ pub(super) async fn load_vaults(state: Arc<WebState>) -> Result<Vec<VaultStatusD
 
 fn read_vaults(
     context: &WebContext,
+    daemon: &DaemonContext,
     issues: &[InboxIssue],
 ) -> Result<Vec<VaultStatusDto>, ApiFailure> {
     let vaults = read_registrations(context)?;
     let holds = hold_issue_ids(issues);
     vaults
         .into_iter()
-        .map(|vault| vault_status_dto(&context.daemon.state_dir, vault, &holds))
+        .map(|vault| vault_status_dto(&daemon.state_dir, vault, &holds))
         .collect()
 }
 
@@ -125,7 +153,7 @@ pub(super) async fn list_remote(
 pub(super) async fn load_remote_vaults(
     state: Arc<WebState>,
 ) -> Result<Vec<RemoteVaultDto>, ApiFailure> {
-    let daemon = &state.context.daemon;
+    let daemon = state.require_daemon()?;
     let objects = daemon
         .engine
         .store
@@ -209,7 +237,8 @@ pub(super) async fn connect_vault(
     state: Arc<WebState>,
     request: ConnectVaultRequest,
 ) -> Result<VaultStatusDto, ApiFailure> {
-    tokio::task::spawn_blocking(move || register_vault(&state.context, &request))
+    let daemon = state.require_daemon()?;
+    tokio::task::spawn_blocking(move || register_vault(&state.context, &daemon, &request))
         .await
         .map_err(|_| {
             ApiFailure::new(
@@ -221,6 +250,7 @@ pub(super) async fn connect_vault(
 
 fn register_vault(
     context: &WebContext,
+    daemon: &DaemonContext,
     request: &ConnectVaultRequest,
 ) -> Result<VaultStatusDto, ApiFailure> {
     validate_id(&request.vault_id)?;
@@ -232,19 +262,18 @@ fn register_vault(
         ));
     }
     let local_path = rules::validate_local_path(path).map_err(|error| vault_path_error(&error))?;
-    let state_dir = &context.daemon.state_dir;
+    let state_dir = &daemon.state_dir;
     rules::validate_state_dir(state_dir, Path::new(&local_path))
         .map_err(|error| state_path_error(&error))?;
     rules::register_with_filter(
         context.index.as_ref(),
         &request.vault_id,
         &local_path,
-        &context.daemon.remote,
+        &daemon.remote,
         request.use_default_filter,
     )
     .map_err(|error| registration_error(&error))?;
-    if let Err(error) = context
-        .daemon
+    if let Err(error) = daemon
         .filter_cache
         .refresh_from_index(context.index.as_ref(), &request.vault_id)
     {
@@ -318,10 +347,9 @@ pub(super) async fn disconnect(
 }
 
 pub(super) async fn disconnect_vault(state: &WebState, vault_id: &str) -> Result<(), ApiFailure> {
+    let daemon = state.require_daemon()?;
     validate_id(vault_id)?;
-    state
-        .context
-        .daemon
+    daemon
         .removals
         .remove(vault_id)
         .await

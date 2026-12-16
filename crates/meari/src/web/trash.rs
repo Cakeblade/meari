@@ -44,10 +44,10 @@ pub(super) async fn load_trash(
     vault_id: String,
     params: ListParams,
 ) -> Result<TrashListResponse, ApiFailure> {
+    let daemon = state.require_daemon()?;
     let dir = query_dir(&params.dir)?;
     let limit = query_limit(params.limit.as_deref(), 200, 1_000)?;
     let _permit = acquire_trash(state).await?;
-    let daemon = &state.context.daemon;
     let listing = daemon
         .engine
         .list_trash(&vault_id, &daemon.remote)
@@ -89,6 +89,7 @@ pub(super) async fn restore_items(
     vault_id: String,
     items: Vec<TrashItemRef>,
 ) -> Result<RestoreTrashResponse, ApiFailure> {
+    state.require_daemon()?;
     if !(1..=MAX_RESTORE_ITEMS).contains(&items.len()) {
         return Err(ApiFailure::new(
             ApiErrorCode::BadRequest,
@@ -108,6 +109,7 @@ async fn restore_batch(
     items: Vec<TrashItemRef>,
 ) -> Result<RestoreTrashResponse, ApiFailure> {
     let context = &state.context;
+    let daemon = state.require_daemon()?;
     let _permit = tokio::select! {
         biased;
         () = context.shutdown.cancelled() => {
@@ -116,7 +118,6 @@ async fn restore_batch(
         permit = acquire_trash(&state) => permit,
     }?;
     let targets: Vec<TrashRef> = items.into_iter().map(trash_ref).collect();
-    let daemon = &context.daemon;
     let options = RestoreOptions {
         device_name: daemon.device_name.clone(),
         remote: daemon.remote.clone(),

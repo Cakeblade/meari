@@ -913,6 +913,11 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **볼트 연결:** `POST /api/v1/vaults`로 등록한 볼트는 감독자가 다음 목록 읽기(`mailbox_interval`)에 띄운다. 감독자를 따로 부르지 않는다.
 * **볼트 해제 (M6):** `DELETE /api/v1/vaults/{id}` 처리기는 해제를 감독자에게 맡기고 결과를 기다린다(아래 "볼트 해제"). 처리기가 DB 행을 직접 지우지 않는다.
 * **휴지통 장부 읽기:** 휴지통 목록과 복원은 요청마다 장부 전체를 읽는다. HTTP 계층은 이 둘을 한 번에 하나만 돌린다(세마포어 1, 나머지는 줄을 선다). 동시 요청이 겹쳐 최대 메모리가 장부 크기의 배수로 늘지 않게 하려는 것이다.
+* **Setup-only 모드(`--allow-setup`)와 1회 활성화:**
+  * 기본 `meari daemon`은 필수 원격·기기 설정이 누락되면 종료 코드 1로 즉시 실패한다(무인 서비스의 조용한 정지 방지).
+  * `meari daemon --allow-setup`은 파싱·권한 오류(`config.toml`·`credentials`), 환경변수 키 쌍 일부 누락(`Incomplete`), 이미 주어진 값의 형식 오류(잘못된 `device_name`, 잘못된 `endpoint`, 비루프백 평문 HTTP)가 없을 때만, 필수 4항목(`device_name`, `endpoint`, `bucket`, `credentials`) 중 하나 이상이 비어 있으면 Setup-only 모드로 기동한다. 형식·권한·부분 키 오류가 있으면 `--allow-setup`이어도 종료 코드 1로 거부한다.
+  * Setup-only 모드에서도 기동 순서 1~6(데몬 잠금 → 남은 `http.json` 삭제 → 결재 요청 정리 → `api.token` → 포트 바인딩 → `http.json` 발행)은 동일하다. 감독자 태스크는 `shutdown` 또는 웹 `POST /settings`의 1회 활성화 신호(`oneshot`)를 기다렸다가, 활성화 신호를 받으면 저장 뒤 다시 해석한 유효 설정(`RemoteSettings`)으로 조립된 `DaemonContext`를 받아 같은 태스크에서 `run_daemon_with_lock`으로 진입한다.
+  * Active 상태에서 `/settings`를 다시 저장할 때는 `config.toml`·`credentials`만 원자적으로 갱신하고 실행 중인 `DaemonContext`는 바꾸지 않는다(V8 단일 원격 불변식 유지).
 * **로그:** 요청마다 info 로그를 남기지 않는다(상태 조회가 5초마다 온다). 오류 응답(5xx)과 거부(401·403)는 debug, 기동·종료와 바인딩 주소는 info다. 요청은 메서드와 경로만 남기고 쿼리 문자열은 남기지 않는다(`/login?code=`). 토큰·세션 id·코드는 남기지 않는다(engineering-rules §5.1).
 
 ### 기본값

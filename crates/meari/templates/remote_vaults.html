@@ -4,11 +4,15 @@
 
 {% block content %}
 <h1>원격 볼트</h1>
-<dl>
-  <dt>버킷</dt>
-  <dd>{{ bucket }}</dd>
-  <dt>엔드포인트</dt>
-  <dd>{{ endpoint }}</dd>
+<dl class="meta-dl">
+  <div class="meta-pair">
+    <dt>버킷</dt>
+    <dd class="mono">{{ bucket }}</dd>
+  </div>
+  <div class="meta-pair">
+    <dt>엔드포인트</dt>
+    <dd class="mono">{{ endpoint }}</dd>
+  </div>
 </dl>
 <div class="table-scroll">
   <table>
@@ -26,8 +30,8 @@
       {% let local_path = vault.local_path %}
       <tr id="remote-{{ vault_id }}">
         <th scope="row">{{ vault_id }}</th>
-        <td class="timestamp">{{ self::format_utc_minute(*vault.last_modified_ms) }}</td>
-        <td>{{ self::format_size(*vault.manifest_size) }}</td>
+        <td class="timestamp mono tabular">{{ self::format_utc_minute(*vault.last_modified_ms) }}</td>
+        <td class="mono tabular">{{ self::format_size(*vault.manifest_size) }}</td>
         {% include "remote_vault_device.html" %}
       </tr>
       {% endfor %}

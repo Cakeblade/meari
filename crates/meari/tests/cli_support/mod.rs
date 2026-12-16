@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use meari::web::SettingsHost;
 use meari::{
     BrowserOpening, EXIT_ERROR, EXIT_OK, Host, RegistryValue, ShutdownSignal, UserRegistry,
 };
@@ -174,6 +175,30 @@ impl Input {
 /// An endpoint whose store cannot be opened (the connection check of `meari setup` fails).
 pub const UNREACHABLE_ENDPOINT: &str = "https://unreachable.example.com";
 
+struct FakeSettingsHost {
+    vars: HashMap<String, OsString>,
+    store: Arc<InMemoryObjectStore>,
+    serve: Option<Arc<dyn ObjectStore>>,
+}
+
+impl SettingsHost for FakeSettingsHost {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.vars.get(name).cloned()
+    }
+
+    fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
+        if config.endpoint == UNREACHABLE_ENDPOINT {
+            return Err(StorageError::TransientNetwork(
+                "the test endpoint is unreachable".to_owned(),
+            ));
+        }
+        if let Some(serve) = &self.serve {
+            return Ok(Arc::clone(serve));
+        }
+        Ok(Arc::<InMemoryObjectStore>::clone(&self.store))
+    }
+}
+
 pub struct FakeHost {
     pub vars: HashMap<String, OsString>,
     pub store: Arc<InMemoryObjectStore>,
@@ -257,6 +282,14 @@ impl Host for FakeHost {
         self.registry
             .as_deref()
             .map(|registry| registry as &dyn UserRegistry)
+    }
+
+    fn settings_host(&self) -> Arc<dyn SettingsHost> {
+        Arc::new(FakeSettingsHost {
+            vars: self.vars.clone(),
+            store: Arc::clone(&self.store),
+            serve: self.serve.clone(),
+        })
     }
 
     fn current_exe(&self) -> std::io::Result<PathBuf> {
@@ -570,9 +603,30 @@ impl Device {
 
     /// Runs a long-running command (the daemon) until `stop` is cancelled.
     pub async fn run_until(&self, args: &[&str], stop: CancellationToken) -> TestResult<Output> {
+        self.run_with_until(&[], args, stop).await
+    }
+
+    /// Runs a long-running command with environment changes until `stop` is cancelled.
+    pub async fn run_with_until(
+        &self,
+        changes: &[(&str, Option<&str>)],
+        args: &[&str],
+        stop: CancellationToken,
+    ) -> TestResult<Output> {
+        let mut vars = self.vars.clone();
+        for (name, value) in changes {
+            match value {
+                Some(value) => {
+                    vars.insert((*name).to_owned(), OsString::from(value));
+                }
+                None => {
+                    vars.remove(*name);
+                }
+            }
+        }
         run_meari_until(
             &self.store,
-            self.vars.clone(),
+            vars,
             state_args(self.state_dir(), args),
             Some(stop),
         )

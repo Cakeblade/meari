@@ -26,6 +26,7 @@ pub(super) async fn entries(
     ApiPath(vault_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<DirParams>,
 ) -> Result<Json<DirListingResponse>, ApiFailure> {
+    state.require_daemon()?;
     load_entries(state, vault_id, params).await.map(Json)
 }
 
@@ -40,6 +41,13 @@ pub(super) async fn load_entries(
         .map_err(|_| {
             ApiFailure::new(ApiErrorCode::Internal, "The directory listing task failed.")
         })?
+}
+
+pub(super) fn list_root_entries(
+    index: &dyn StateIndex,
+    vault_id: String,
+) -> Result<DirListingResponse, ApiFailure> {
+    list_dir(index, vault_id, String::new())
 }
 
 fn list_dir(
@@ -106,6 +114,7 @@ pub(super) async fn search(
     ApiPath(vault_id): ApiPath<String>,
     ApiQuery(params): ApiQuery<SearchParams>,
 ) -> Result<Json<SearchResponse>, ApiFailure> {
+    state.require_daemon()?;
     load_search(state, vault_id, params).await.map(Json)
 }
 

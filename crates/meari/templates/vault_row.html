@@ -1,14 +1,16 @@
 <tr id="vault-{{ vault.vault_id }}">
   <th scope="row">{{ vault.vault_id }}</th>
-  <td>{{ vault.local_path }}</td>
+  <td class="mono">{{ vault.local_path }}</td>
   <td>
-    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/browse">탐색</a>
-    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/trash">휴지통</a>
-    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/exclusions">제외 규칙</a>
+    <span class="link-group">
+      <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/browse">탐색</a>
+      <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/trash">휴지통</a>
+      <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/exclusions">제외 규칙</a>
+    </span>
   </td>
-  <td>
+  <td class="actions-cell">
     <form hx-post="/vaults/{{ vault.vault_id|urlencode_strict }}/disconnect" hx-target="#vault-{{ vault.vault_id }}" hx-swap="outerHTML" hx-confirm="{{ vault.vault_id }} 볼트의 이 기기 연결을 해제할까요? 로컬 폴더와 원격 데이터는 그대로 유지됩니다." hx-disabled-elt="find button">
-      <button type="submit">연결 해제</button>
+      <button type="submit" class="btn btn-sm btn-danger-link">연결 해제</button>
     </form>
   </td>
 </tr>

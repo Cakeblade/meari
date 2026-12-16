@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+
+{% block title %}연결 설정{% endblock %}
+
+{% block content %}
+<h1>{% if setup_mode %}원격 저장소 초기 설정{% else %}연결 설정{% endif %}</h1>
+<p class="page-lead">{% if setup_mode %}Cloudflare R2 또는 S3 호환 버킷을 연결하면 백그라운드 동기화 데몬이 즉시 시작됩니다.{% else %}원격 저장소 및 기기 이름 설정을 확인하거나 변경합니다.{% endif %}</p>
+
+{% if !env_overrides.is_empty() %}
+<section class="env-warning" role="status" aria-label="환경변수 우선 적용 안내">
+  <h2>환경변수 덮어쓰기 활성 상태</h2>
+  <p>아래 환경변수가 설정되어 있어 파일에 저장된 설정보다 우선 적용됩니다.</p>
+  <ul>
+    {% for env in env_overrides %}
+    <li><code>{{ env.name }}</code> → <code>{{ env.setting }}</code></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<div class="settings-layout">
+  <section class="settings-form" aria-label="원격 저장소 설정 양식">
+    <h2>저장소 및 기기 정보</h2>
+    <form hx-post="/settings" hx-target="#settings-feedback" hx-swap="innerHTML" hx-disabled-elt="find button">
+      <div class="settings-fields">
+        <label class="field">
+          <span>기기 이름</span>
+          <input type="text" name="device_name" value="{{ device_name }}" required placeholder="예: my-laptop">
+        </label>
+
+        <label class="field">
+          <span>S3/R2 엔드포인트</span>
+          <input type="text" name="endpoint" class="mono" value="{{ endpoint }}" required placeholder="https://<계정ID>.r2.cloudflarestorage.com">
+        </label>
+
+        <label class="field">
+          <span>버킷 이름</span>
+          <input type="text" name="bucket" class="mono" value="{{ bucket }}" required placeholder="예: meari-sync">
+        </label>
+
+        <label class="field">
+          <span>리전</span>
+          <input type="text" name="region" class="mono" value="{{ region }}" placeholder="auto">
+        </label>
+
+        <label class="field">
+          <span>Access Key ID</span>
+          <input type="text" name="access_key_id" class="mono" value="{{ access_key_id }}" required autocomplete="off">
+        </label>
+
+        <label class="field">
+          <span>Secret Access Key</span>
+          <input type="password" name="secret_access_key" class="mono" autocomplete="off"{% if !has_saved_secret %} required{% endif %} placeholder="{% if has_saved_secret %}저장된 키 유지 (변경할 때만 입력){% else %}Secret Access Key 입력{% endif %}">
+        </label>
+      </div>
+
+      <div class="settings-actions">
+        <button type="button" class="btn" hx-post="/settings/test" hx-include="closest form" hx-target="#settings-feedback" hx-swap="innerHTML" hx-disabled-elt="closest form button">연결 테스트</button>
+        <button type="submit" class="btn btn-primary">{% if setup_mode %}연결 확인 후 저장{% else %}설정 저장{% endif %}</button>
+      </div>
+    </form>
+
+    <div id="settings-feedback" class="settings-feedback" aria-live="polite"></div>
+  </section>
+
+  <aside class="settings-guide" aria-label="Cloudflare R2 준비 체크리스트">
+    <h2>Cloudflare R2 준비 가이드</h2>
+    <p class="muted">처음 연동하는 경우 Cloudflare 대시보드에서 아래 3단계를 순서대로 확인하세요.</p>
+    <ol class="guide-steps">
+      <li>
+        <strong>1. R2 버킷 만들기</strong>
+        <p>Cloudflare R2에서 동기화용 새 버킷(예: <code>meari-sync</code>)을 생성하고 이름을 입력합니다.</p>
+      </li>
+      <li>
+        <strong>2. API 토큰 발급하기</strong>
+        <p>R2의 <em>Manage R2 API Tokens</em>에서 해당 버킷에 대해 <strong>Object Read &amp; Write</strong> 권한을 가진 토큰을 발급해 <code>Access Key ID</code>와 <code>Secret Access Key</code>를 복사합니다.</p>
+      </li>
+      <li>
+        <strong>3. 계정 엔드포인트 확인하기</strong>
+        <p><code>https://&lt;계정ID&gt;.r2.cloudflarestorage.com</code> 형식만 입력합니다. 끝에 <code>/버킷이름</code>을 붙이지 말고, 리전은 기본값 <code>auto</code>를 사용하세요.</p>
+      </li>
+    </ol>
+  </aside>
+</div>
+{% endblock %}

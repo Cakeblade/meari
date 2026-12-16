@@ -22,7 +22,7 @@ pub fn tray_state(status: Option<&DaemonStatusResponse>) -> TrayState {
         None => TrayState::Offline,
         Some(DaemonState::Idle) => TrayState::Normal,
         Some(DaemonState::Syncing) => TrayState::Transferring,
-        Some(DaemonState::AttentionRequired) => TrayState::Attention,
+        Some(DaemonState::AttentionRequired | DaemonState::SetupRequired) => TrayState::Attention,
     }
 }
 
@@ -103,6 +103,7 @@ fn tooltip(status: Option<&DaemonStatusResponse>, start_failure: Option<&str>) -
     };
 
     let mut text = match status.daemon_state {
+        DaemonState::SetupRequired => "Meari: 초기 설정 필요".to_owned(),
         DaemonState::Idle => "Meari: 정상 (대기 중)".to_owned(),
         DaemonState::Syncing => format!(
             "Meari: 동기화 중 ↑{} ↓{}",

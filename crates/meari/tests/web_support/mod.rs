@@ -12,6 +12,8 @@
 //! same `state.db`. File watching is quiet: a running vault loop sees no local change.
 //! Written by the lead; workers must not edit this file.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -24,7 +26,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, Response, StatusCode, header};
-use meari::web::{ApiToken, WebContext, router};
+use meari::web::{ApiToken, DaemonActivator, SettingsHost, WebContext, router};
 use meari_core::api::{ApiError, ApiErrorCode, SessionCodeResponse, TOKEN_HEADER};
 use meari_core::builtin::{
     DefaultConflictNamer, DefaultGcPlanner, DefaultPathFilter, DefaultSyncPlanner,
@@ -54,10 +56,11 @@ use meari_engine::sync::{
 use meari_index::sqlite::SqliteStateIndex;
 use meari_storage::codec::EnvelopeManifestCodec;
 use meari_storage::memory::InMemoryObjectStore;
+use meari_storage::s3::S3Config;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::ServiceExt as _;
@@ -84,6 +87,45 @@ pub fn other_remote() -> RemoteIdentity {
     RemoteIdentity::new("https://other.r2.cloudflarestorage.com", "meari-other")
 }
 
+/// Test backend for `/settings`: provides injected environment variables and a gated object store.
+pub struct TestSettingsHost {
+    vars: HashMap<String, OsString>,
+    store: Arc<GateStore>,
+    echo_secrets_in_error: bool,
+}
+
+impl TestSettingsHost {
+    pub fn new(store: Arc<GateStore>, vars: HashMap<String, OsString>) -> Self {
+        Self {
+            vars,
+            store,
+            echo_secrets_in_error: false,
+        }
+    }
+
+    pub fn echoing_secrets(mut self) -> Self {
+        self.echo_secrets_in_error = true;
+        self
+    }
+}
+
+impl SettingsHost for TestSettingsHost {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.vars.get(name).cloned()
+    }
+
+    fn open_store(&self, config: S3Config) -> Result<Arc<dyn ObjectStore>, StorageError> {
+        if self.echo_secrets_in_error {
+            return Err(StorageError::Unauthorized(format!(
+                "rejected key {} with secret {}",
+                config.access_key_id,
+                config.secret_access_key.expose()
+            )));
+        }
+        Ok(Arc::<GateStore>::clone(&self.store))
+    }
+}
+
 /// The router over a daemon context, and everything a test reaches around it.
 pub struct Web {
     pub router: Router,
@@ -103,6 +145,15 @@ impl Web {
 
     /// A daemon context with these runtime settings (the daemon itself is not started).
     pub fn start_with(config: RuntimeConfig) -> TestResult<Self> {
+        Self::start_with_env(config, HashMap::new(), false)
+    }
+
+    /// An active router with custom process environment variables for `/settings` tests.
+    pub fn start_with_env(
+        config: RuntimeConfig,
+        vars: HashMap<String, OsString>,
+        echo_secrets_in_error: bool,
+    ) -> TestResult<Self> {
         let root = tempfile::tempdir()?;
         let state_dir = root.path().join("state");
         std::fs::create_dir(&state_dir)?;
@@ -124,7 +175,7 @@ impl Web {
             engine: Arc::new(engine),
             inbox: daemon_index,
             events: Arc::new(QuietEvents),
-            state_dir,
+            state_dir: state_dir.clone(),
             device_name: DEVICE.to_owned(),
             remote: daemon_remote(),
             safety_limits: SafetyThresholds::default(),
@@ -137,14 +188,21 @@ impl Web {
         });
         let shutdown = CancellationToken::new();
         let tasks = TaskTracker::new();
+        let mut settings = TestSettingsHost::new(Arc::clone(&store), vars);
+        if echo_secrets_in_error {
+            settings = settings.echoing_secrets();
+        }
         let context = WebContext {
-            daemon: Arc::clone(&daemon),
+            daemon: Mutex::new(Some(Arc::clone(&daemon))),
+            state_dir,
             index: Arc::<SqliteStateIndex>::clone(&index) as Arc<dyn StateIndex>,
             inbox: Arc::<SqliteStateIndex>::clone(&index) as Arc<dyn IssueInbox>,
             port: PORT,
             token: ApiToken::parse(TOKEN)?,
             shutdown: shutdown.clone(),
             tasks: tasks.clone(),
+            settings: Arc::new(settings),
+            activator: Mutex::new(None),
         };
         Ok(Self {
             router: router(context),
@@ -393,6 +451,121 @@ impl Web {
         self.put_raw(&blob_object_key(&hash), bytes.to_vec())
             .await?;
         Ok(hash)
+    }
+}
+
+/// A router started in setup-only mode (`daemon == None`) with a one-shot activation receiver.
+pub struct SetupWeb {
+    pub router: Router,
+    pub shutdown: CancellationToken,
+    pub tasks: TaskTracker,
+    pub index: Arc<SqliteStateIndex>,
+    pub store: Arc<GateStore>,
+    pub state_dir: PathBuf,
+    pub activated: Mutex<Option<oneshot::Receiver<Arc<DaemonContext>>>>,
+    _root: tempfile::TempDir,
+}
+
+impl SetupWeb {
+    pub fn start() -> TestResult<Self> {
+        Self::start_with_env(HashMap::new(), false)
+    }
+
+    pub fn start_with_env(
+        vars: HashMap<String, OsString>,
+        echo_secrets_in_error: bool,
+    ) -> TestResult<Self> {
+        let root = tempfile::tempdir()?;
+        let state_dir = root.path().join("state");
+        std::fs::create_dir(&state_dir)?;
+        let database = state_dir.join("state.db");
+        let index = Arc::new(SqliteStateIndex::open(&database)?);
+        let store = Arc::new(GateStore::new());
+        let shutdown = CancellationToken::new();
+        let tasks = TaskTracker::new();
+        let (tx, rx) = oneshot::channel();
+        let mut settings = TestSettingsHost::new(Arc::clone(&store), vars);
+        if echo_secrets_in_error {
+            settings = settings.echoing_secrets();
+        }
+        let context = WebContext {
+            daemon: Mutex::new(None),
+            state_dir: state_dir.clone(),
+            index: Arc::<SqliteStateIndex>::clone(&index) as Arc<dyn StateIndex>,
+            inbox: Arc::<SqliteStateIndex>::clone(&index) as Arc<dyn IssueInbox>,
+            port: PORT,
+            token: ApiToken::parse(TOKEN)?,
+            shutdown: shutdown.clone(),
+            tasks: tasks.clone(),
+            settings: Arc::new(settings),
+            activator: Mutex::new(Some(DaemonActivator {
+                config: RuntimeConfig::default(),
+                sender: tx,
+            })),
+        };
+        Ok(Self {
+            router: router(context),
+            shutdown,
+            tasks,
+            index,
+            store,
+            state_dir,
+            activated: Mutex::new(Some(rx)),
+            _root: root,
+        })
+    }
+
+    pub async fn send(&self, request: Request<Body>) -> TestResult<Response<Body>> {
+        Ok(self.router.clone().oneshot(request).await?)
+    }
+
+    pub async fn get(&self, uri: &str) -> TestResult<Response<Body>> {
+        self.send(request("GET", uri, &api())?).await
+    }
+
+    pub async fn code(&self) -> TestResult<String> {
+        let response = self
+            .send(request("POST", "/api/v1/session/code", &api())?)
+            .await?;
+        if response.status() != StatusCode::OK {
+            return Err(format!("code request failed: {}", response.status()).into());
+        }
+        let code: SessionCodeResponse = json(response).await?;
+        Ok(code.code)
+    }
+
+    /// Logs in with a fresh code while in setup-only mode; verifies `303 /settings`.
+    pub async fn login(&self) -> TestResult<String> {
+        let code = self.code().await?;
+        let response = self
+            .send(request(
+                "GET",
+                &format!("/login?code={code}"),
+                &[("host", HOST)],
+            )?)
+            .await?;
+        if response.status() != StatusCode::SEE_OTHER {
+            return Err(format!("login failed: {}", response.status()).into());
+        }
+        if header_value(response.headers(), "location") != Some("/settings") {
+            return Err(format!(
+                "setup login did not redirect to /settings: {:?}",
+                header_value(response.headers(), "location")
+            )
+            .into());
+        }
+        session_id(response.headers()).ok_or_else(|| "missing session cookie value".into())
+    }
+
+    /// Receives the activated `DaemonContext` sent by `POST /settings`.
+    pub async fn receive_activated(&self) -> TestResult<Arc<DaemonContext>> {
+        let rx = self
+            .activated
+            .lock()
+            .map_err(|_| "activated lock poisoned")?
+            .take()
+            .ok_or("activator receiver already taken")?;
+        Ok(tokio::time::timeout(WAIT, rx).await??)
     }
 }
 
@@ -763,6 +936,19 @@ impl Web {
             html: text(response).await?,
         })
     }
+}
+
+/// Reads a screen response into a [`Page`].
+pub async fn read_page(response: Response<Body>) -> TestResult<Page> {
+    let status = response.status();
+    let content_type = header_value(response.headers(), "content-type")
+        .unwrap_or_default()
+        .to_owned();
+    Ok(Page {
+        status,
+        content_type,
+        html: text(response).await?,
+    })
 }
 
 impl Page {

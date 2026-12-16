@@ -16,16 +16,16 @@ use super::values::{
     nonempty_text, parse_duration, parse_gc_minute_duration, parse_log_max_size, parse_size,
 };
 
-pub(super) const CONFIG_FILE: &str = "config.toml";
-pub(super) const CREDENTIALS_FILE: &str = "credentials";
+pub(crate) const CONFIG_FILE: &str = "config.toml";
+pub(crate) const CREDENTIALS_FILE: &str = "credentials";
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConfigFile {
     #[serde(default, deserialize_with = "nonempty_string")]
-    pub(super) device_name: Option<String>,
+    pub(crate) device_name: Option<String>,
     #[serde(default, deserialize_with = "table")]
-    pub(super) remote: RemoteFile,
+    pub(crate) remote: RemoteFile,
     #[serde(default, deserialize_with = "table")]
     pub(super) daemon: DaemonFile,
     #[serde(default, deserialize_with = "table")]
@@ -36,14 +36,14 @@ pub(crate) struct ConfigFile {
 
 #[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RemoteFile {
+pub(crate) struct RemoteFile {
     #[serde(default, deserialize_with = "nonempty_string")]
-    pub(super) endpoint: Option<String>,
+    pub(crate) endpoint: Option<String>,
     #[serde(default, deserialize_with = "nonempty_string")]
-    pub(super) bucket: Option<String>,
+    pub(crate) bucket: Option<String>,
     #[serde(default, deserialize_with = "nonempty_string")]
-    pub(super) region: Option<String>,
-    pub(super) allow_http: Option<bool>,
+    pub(crate) region: Option<String>,
+    pub(crate) allow_http: Option<bool>,
 }
 
 #[derive(Default, Deserialize, PartialEq, Eq)]
@@ -83,11 +83,11 @@ pub(super) struct GcFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Credentials {
+pub(crate) struct Credentials {
     #[serde(deserialize_with = "secret")]
-    pub(super) access_key_id: SecretString,
+    pub(crate) access_key_id: SecretString,
     #[serde(deserialize_with = "secret")]
-    pub(super) secret_access_key: SecretString,
+    pub(crate) secret_access_key: SecretString,
 }
 
 pub(crate) async fn read_config(state_dir: Option<&Path>) -> CommandResult<Option<ConfigFile>> {
@@ -96,13 +96,13 @@ pub(crate) async fn read_config(state_dir: Option<&Path>) -> CommandResult<Optio
         .map(|(config, _)| config))
 }
 
-pub(super) async fn read_config_document(
+pub(crate) async fn read_config_document(
     state_dir: Option<&Path>,
 ) -> CommandResult<Option<(ConfigFile, String)>> {
     read_file(state_dir, CONFIG_FILE).await
 }
 
-pub(super) async fn read_credentials(
+pub(crate) async fn read_credentials(
     state_dir: Option<&Path>,
 ) -> CommandResult<Option<Credentials>> {
     Ok(read_file(state_dir, CREDENTIALS_FILE)

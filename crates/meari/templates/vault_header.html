@@ -1,0 +1,27 @@
+<header class="vault-header">
+  <div class="vault-header-top">
+    <div class="vault-title-row">
+      <div class="vault-title">{{ vault_header.vault_id }}</div>
+      <span class="status-dot status-{{ vault_header.state_code }}"><span class="dot dot-{{ vault_header.state_code }}" aria-hidden="true"></span>{{ vault_header.state_label }}</span>
+    </div>
+    <div class="vault-meta">
+      <span class="vault-meta-item"><span class="meta-label">로컬 경로</span> <code class="mono">{{ vault_header.local_path }}</code></span>
+      <span class="vault-meta-item"><span class="meta-label">마지막 동기화 (UTC)</span> <span class="mono tabular">{{ vault_header.last_synced }}</span></span>
+    </div>
+  </div>
+  {% if vault_header.last_error.is_some() || vault_header.watch_error.is_some() %}
+  <div class="vault-alerts">
+    {% if let Some(last) = vault_header.last_error %}
+    <p class="vault-alert-line"><strong>최근 오류:</strong> {{ last }}</p>
+    {% endif %}
+    {% if let Some(watch) = vault_header.watch_error %}
+    <p class="vault-alert-line"><strong>감시 오류:</strong> {{ watch }}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  <nav class="subtabs" aria-label="볼트 보기">
+    <a href="/vaults/{{ vault_header.vault_id|urlencode_strict }}/browse" class="subtab{% if vault_header.active_tab == "files" %} is-active{% endif %}">파일</a>
+    <a href="/vaults/{{ vault_header.vault_id|urlencode_strict }}/trash" class="subtab{% if vault_header.active_tab == "trash" %} is-active{% endif %}">휴지통</a>
+    <a href="/vaults/{{ vault_header.vault_id|urlencode_strict }}/exclusions" class="subtab{% if vault_header.active_tab == "exclusions" %} is-active{% endif %}">제외 규칙</a>
+  </nav>
+</header>
