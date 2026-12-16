@@ -117,6 +117,22 @@ async fn the_stylesheet_loads_without_a_session_and_pulls_in_nothing() -> TestRe
 }
 
 #[tokio::test]
+async fn the_favicon_loads_without_a_session() -> TestResult {
+    let web = Web::start()?;
+    let response = web
+        .send(request("GET", "/assets/favicon.svg", &[("host", HOST)])?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = header_value(response.headers(), "content-type")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.starts_with("image/svg+xml"), "{content_type}");
+    let svg = text(response).await?;
+    assert!(svg.contains("<svg"), "{svg}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn login_notices_offer_no_action() -> TestResult {
     let web = Web::start()?;
     let notice = web.send(request("GET", "/", &[("host", HOST)])?).await?;

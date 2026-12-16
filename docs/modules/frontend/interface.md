@@ -465,7 +465,7 @@
 | `/settings` | POST | 검증 + 연결 확인 + `config.toml`·`credentials` 원자적 저장(Unix `0o600`, `state_outside_vault` 검사). Setup-only 모드에서는 저장 직후 유효 설정을 다시 해석해 감독자를 1회 활성화하고 `HX-Redirect: /vaults`를 반환한다. Active 모드에서는 파일만 갱신하고 재시작 안내 조각을 반환한다 |
 | `/login?code=` | GET | 세션 시작 → Active 모드에서는 `303 /`, Setup-only 모드에서는 `303 /settings` |
 | `/logout` | POST | 세션 끝 → `HX-Redirect: /` |
-| `/assets/htmx.min.js`, `/assets/meari.css` | GET | 내장 정적 파일. 세션 없이 받는다 |
+| `/assets/htmx.min.js`, `/assets/meari.css`, `/assets/favicon.svg` | GET | 내장 정적 파일. 세션 없이 받는다 |
 
 * 화면 처리기는 JSON API와 같은 공용 함수와 같은 규칙을 쓴다. 다른 것은 표현(HTML)뿐이다.
 * **Setup-only 모드 격리:**

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}대시보드{% endblock %} | Meari</title>
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"historyRestoreAsHxRequest":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true,"target":"#messages","swapOverride":"innerHTML"},{"code":"...","swap":false}]}'>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/meari.css">
   <script src="/assets/htmx.min.js"></script>
 </head>
@@ -13,11 +14,7 @@
     <aside class="sidebar">
       <div class="sidebar-head">
         <a href="/" class="brand">
-          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"/>
-            <circle cx="12" cy="12" r="5"/>
-            <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
-          </svg>
+          <img class="brand-mark" src="/assets/favicon.svg" width="24" height="24" alt="">
           <span class="brand-name">Meari</span>
         </a>
         <span class="port-badge mono tabular" title="로컬 대시보드 포트">:{{ chrome.port }}</span>

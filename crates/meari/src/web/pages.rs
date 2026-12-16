@@ -32,6 +32,7 @@ use super::{WebState, inbox, vaults};
 
 const HTMX: &[u8] = include_bytes!("../../assets/htmx.min.js");
 const STYLESHEET: &[u8] = include_bytes!("../../assets/meari.css");
+const FAVICON: &[u8] = include_bytes!("../../assets/favicon.svg");
 
 #[derive(Template)]
 #[template(path = "home.html")]
@@ -373,6 +374,13 @@ pub(super) async fn stylesheet() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         STYLESHEET,
+    )
+}
+
+pub(super) async fn favicon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        FAVICON,
     )
 }
 

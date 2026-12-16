@@ -138,6 +138,7 @@ pub fn router(context: WebContext) -> Router {
         .merge(screen_routes(Arc::clone(&state)))
         .route("/assets/htmx.min.js", get(pages::htmx))
         .route("/assets/meari.css", get(pages::stylesheet))
+        .route("/assets/favicon.svg", get(pages::favicon))
         .fallback(errors::not_found)
         .method_not_allowed_fallback(errors::method_not_allowed)
         .layer(DefaultBodyLimit::max(extract::MAX_BODY_BYTES))
