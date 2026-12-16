@@ -9,18 +9,23 @@ pub const VAULT_INDEX_KEY: &str = "vaults/index.json";
 
 /// Algorithm tag constants for [`TaggedHash`].
 pub mod hash_algo {
+    /// `BLAKE3` 256-bit content hash algorithm tag.
     pub const BLAKE3: u8 = 1;
+    /// `SHA-256` content hash algorithm tag.
     pub const SHA256: u8 = 2;
 }
 
 /// Self-describing content digest (`algo` tag + raw variable-length digest bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TaggedHash {
+    /// Hash algorithm tag (see [`hash_algo`]).
     pub algo: u8,
+    /// Raw digest bytes produced by the algorithm.
     pub digest: Vec<u8>,
 }
 
 impl TaggedHash {
+    /// Constructs a [`TaggedHash`] from an algorithm tag and raw digest bytes.
     pub fn new(algo: u8, digest: Vec<u8>) -> Self {
         Self { algo, digest }
     }
@@ -77,6 +82,7 @@ pub struct EntryKey {
 }
 
 impl EntryKey {
+    /// Creates an [`EntryKey`] from a vault-relative `parent_dir` and child `name`.
     pub fn new(parent_dir: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             parent_dir: parent_dir.into(),
@@ -165,15 +171,22 @@ pub fn parse_manifest_object_key(key: &str) -> Option<&str> {
 /// Snapshot of a single file or directory used as input to the 3-way sync planner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSnapshot {
+    /// Vault-relative parent directory (`""` for the vault root).
     pub parent_dir: String,
+    /// Direct child file or directory name.
     pub name: String,
+    /// Whether the node is a directory.
     pub is_dir: bool,
+    /// Content digest for files, or `None` for directories.
     pub content_hash: Option<TaggedHash>,
+    /// File size in bytes (`0` for directories).
     pub size: u64,
+    /// Last modification timestamp in Unix nanoseconds.
     pub mtime_ns: i64,
 }
 
 impl NodeSnapshot {
+    /// Returns the owned [`EntryKey`] identifying this node.
     pub fn key(&self) -> EntryKey {
         EntryKey::new(self.parent_dir.clone(), self.name.clone())
     }
@@ -182,15 +195,22 @@ impl NodeSnapshot {
 /// Active entry stored inside a remote [`VaultManifest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestEntry {
+    /// Vault-relative parent directory (`""` for the vault root).
     pub parent_dir: String,
+    /// Direct child file or directory name.
     pub name: String,
+    /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// Content blob digest for files, or `None` for directories.
     pub blob_hash: Option<TaggedHash>,
+    /// File size in bytes (`0` for directories).
     pub size: u64,
+    /// Last modification timestamp in Unix nanoseconds.
     pub mtime_ns: i64,
 }
 
 impl ManifestEntry {
+    /// Returns the borrowed `(parent_dir, name)` sort and lookup key.
     pub fn key_tuple(&self) -> (&str, &str) {
         (&self.parent_dir, &self.name)
     }
@@ -199,20 +219,28 @@ impl ManifestEntry {
 /// Soft-deleted entry kept in a vault's remote logical trash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashEntry {
+    /// Vault-relative parent directory before deletion.
     pub original_parent: String,
+    /// File name before deletion.
     pub original_name: String,
+    /// Content blob digest of the deleted file.
     pub blob_hash: TaggedHash,
+    /// File size in bytes.
     pub size: u64,
+    /// Manifest commit timestamp when the entry was moved to trash, in Unix milliseconds.
     pub deleted_at_ms: i64,
 }
 
 /// Authoritative remote ledger for a single vault (`vaults/<vault_id>/manifest`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultManifest {
+    /// Strictly increasing manifest commit timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
+    /// Name of the device that wrote this manifest revision.
     pub writer_device: String,
     /// Must remain sorted in ascending `(parent_dir, name)` order at codec boundaries.
     pub entries: Vec<ManifestEntry>,
+    /// Soft-deleted file entries retained until GC expiration.
     pub trash: Vec<TrashEntry>,
 }
 
@@ -227,7 +255,9 @@ impl VaultManifest {
 /// Read-only view pairing a `vault_id` with its [`VaultManifest`] for cross-vault GC planning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultManifestView {
+    /// Identifier of the vault.
     pub vault_id: String,
+    /// Decoded manifest snapshot for the vault.
     pub manifest: VaultManifest,
 }
 
@@ -235,22 +265,34 @@ pub struct VaultManifestView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncStatus {
+    /// Local entry matches the last synced Base state.
     Synced = 0,
+    /// Local entry has pending changes not yet synced to remote.
     Dirty = 1,
+    /// Entry experienced a sync conflict and produced a conflict copy.
     Conflict = 2,
+    /// Entry cannot be synced due to a local path, name, or size restriction.
     Blocked = 3,
 }
 
 /// Full local entry state persisted in the local index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryRecord {
+    /// Vault-relative parent directory (`""` for the vault root).
     pub parent_dir: String,
+    /// Direct child file or directory name.
     pub name: String,
+    /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// Content digest from the last completed sync (Base), or `None` for directories or unsynced entries.
     pub base_hash: Option<TaggedHash>,
+    /// Most recently observed local content digest, or `None` when invalidated or for directories.
     pub local_hash: Option<TaggedHash>,
+    /// File size in bytes (`0` for directories).
     pub size: u64,
+    /// Last modification timestamp in Unix nanoseconds.
     pub mtime_ns: i64,
+    /// Current synchronization status of the entry.
     pub status: SyncStatus,
 }
 

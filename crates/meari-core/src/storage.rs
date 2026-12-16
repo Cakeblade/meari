@@ -21,8 +21,11 @@ pub const MANIFEST_SCHEMA_V1: u8 = 1;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SerializerId {
+    /// Compact binary `postcard` encoding.
     Postcard = 1,
+    /// `MessagePack` binary encoding.
     MsgPack = 2,
+    /// UTF-8 `JSON` encoding.
     Json = 3,
 }
 
@@ -43,8 +46,11 @@ impl TryFrom<u8> for SerializerId {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressorId {
+    /// Uncompressed payload.
     None = 0,
+    /// `Zstandard` compression.
     Zstd = 1,
+    /// `LZ4` frame compression.
     Lz4 = 2,
 }
 
@@ -79,7 +85,9 @@ pub enum WriteCondition {
 /// Lightweight metadata returned by `HEAD` or stream headers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadMeta {
+    /// Object version tag (`ETag`) reported by the storage backend.
     pub etag: ETag,
+    /// Object payload size in bytes.
     pub size: u64,
     /// Remote last modification time in Unix milliseconds, or `None` if unknown or nonpositive.
     pub last_modified_ms: Option<i64>,
@@ -88,7 +96,9 @@ pub struct HeadMeta {
 /// Metadata for an object returned by [`ObjectStore::list`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectInfo {
+    /// Full object key within the bucket.
     pub key: String,
+    /// Object payload size in bytes.
     pub size: u64,
     /// Remote last modification time in Unix milliseconds.
     pub last_modified_ms: i64,
@@ -97,14 +107,19 @@ pub struct ObjectInfo {
 /// Errors produced by [`ObjectStore`] implementations.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    /// Requested object key does not exist.
     #[error("object not found")]
     NotFound,
+    /// Conditional write precondition (`If-Match` or `If-None-Match`) failed (`HTTP` 412).
     #[error("conditional write precondition failed (HTTP 412)")]
     PreconditionFailed,
+    /// Retryable network, timeout, or 5xx transport error.
     #[error("transient network error: {0}")]
     TransientNetwork(String),
+    /// Authentication or authorization failure (401/403).
     #[error("unauthorized storage request: {0}")]
     Unauthorized(String),
+    /// Unclassified or permanent storage backend error.
     #[error("storage error: {0}")]
     Other(String),
 }
@@ -141,24 +156,41 @@ pub trait ObjectStore: Send + Sync {
 /// Errors produced by [`ManifestCodec`] implementations.
 #[derive(Debug, Error)]
 pub enum CodecError {
+    /// Input is shorter than [`MANIFEST_HEADER_LEN`].
     #[error("manifest payload too short for 7-byte envelope header")]
     TruncatedHeader,
+    /// Envelope header does not start with [`MANIFEST_MAGIC`].
     #[error("invalid manifest magic bytes")]
     InvalidMagic,
+    /// Envelope schema version byte is not supported by this decoder.
     #[error("unsupported manifest schema version: {0}")]
     UnsupportedSchemaVersion(u8),
+    /// Serializer ID byte is unknown or unsupported.
     #[error("unsupported serializer id: {0}")]
     UnsupportedSerializer(u8),
+    /// Compressor ID byte is unknown or unsupported.
     #[error("unsupported compressor id: {0}")]
     UnsupportedCompressor(u8),
+    /// Underlying serializer or deserializer failed.
     #[error("serialization error: {0}")]
     Serialization(String),
+    /// Underlying compressor or decompressor failed.
     #[error("compression error: {0}")]
     Compression(String),
+    /// Decoded manifest contains two entries with the same `(parent_dir, name)` key.
     #[error("duplicate manifest entry key: parent {parent_dir:?}, name {name:?}")]
-    DuplicateEntry { parent_dir: String, name: String },
+    DuplicateEntry {
+        /// Parent directory of the duplicate entry.
+        parent_dir: String,
+        /// Name of the duplicate entry.
+        name: String,
+    },
+    /// Encoded or decoded manifest exceeds [`MAX_MANIFEST_BYTES`].
     #[error("manifest exceeds the size limit of {limit} bytes")]
-    ManifestTooLarge { limit: u64 },
+    ManifestTooLarge {
+        /// Maximum allowed byte length.
+        limit: u64,
+    },
 }
 
 /// Upper bound for a manifest in memory: the downloaded object, the decompressed payload,

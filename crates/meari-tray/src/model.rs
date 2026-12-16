@@ -3,14 +3,20 @@ use meari_core::api::{APP_USER_MODEL_ID, DaemonState, DaemonStatusResponse, Vaul
 const TOOLTIP_LIMIT: usize = 127;
 const VAULT_ERROR_LIMIT: usize = 2;
 
+/// Visual state of the tray icon derived from daemon status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayState {
+    /// No daemon is running or reachable.
     Offline,
+    /// The daemon is running and idle with no open issues.
     Normal,
+    /// The daemon is actively uploading or downloading blobs.
     Transferring,
+    /// The daemon requires user attention due to unresolved issues.
     Attention,
 }
 
+/// Maps an optional daemon status response to a [`TrayState`].
 pub fn tray_state(status: Option<&DaemonStatusResponse>) -> TrayState {
     match status.map(|status| status.daemon_state) {
         None => TrayState::Offline,
@@ -20,6 +26,7 @@ pub fn tray_state(status: Option<&DaemonStatusResponse>) -> TrayState {
     }
 }
 
+/// Stateful view model tracking daemon status, start progress, and new issues.
 #[derive(Debug, Default)]
 pub struct TrayModel {
     status: Option<DaemonStatusResponse>,
@@ -28,16 +35,23 @@ pub struct TrayModel {
     start_failure: Option<String>,
 }
 
+/// Snapshot of tray UI properties derived from [`TrayModel`].
 #[derive(Debug)]
 pub struct View {
+    /// Current icon state.
     pub state: TrayState,
+    /// Tooltip text truncated to fit Windows tray limits.
     pub tooltip: String,
+    /// Whether opening the web dashboard is enabled.
     pub can_open: bool,
+    /// Whether starting the daemon is enabled.
     pub can_start: bool,
+    /// Whether stopping the daemon is enabled.
     pub can_stop: bool,
 }
 
 impl TrayModel {
+    /// Creates an empty tray model with no daemon status.
     pub fn new() -> Self {
         Self::default()
     }
@@ -53,15 +67,18 @@ impl TrayModel {
         (latest > baseline).then(|| latest.abs_diff(baseline))
     }
 
+    /// Marks that a daemon launch attempt is in progress.
     pub fn on_start_requested(&mut self) {
         self.watching_start = true;
     }
 
+    /// Records completion of a daemon launch attempt and any error message.
     pub fn on_start_finished(&mut self, failure: Option<String>) {
         self.watching_start = false;
         self.start_failure = failure;
     }
 
+    /// Computes the current [`View`] from the tracked model state.
     pub fn view(&self) -> View {
         let online = self.status.is_some();
         View {
@@ -151,6 +168,7 @@ fn append_shortened(text: &mut String, chars: impl Iterator<Item = char>, budget
     used
 }
 
+/// Formats a notification title and body for newly detected issues.
 pub fn new_issue_message(count: u64) -> (String, String) {
     let noun = if count == 1 { "issue" } else { "issues" };
     (

@@ -37,50 +37,84 @@ use self::manifest::PreparedRound;
 /// Top-level synchronization engine errors.
 #[derive(Debug, Error)]
 pub enum EngineError {
+    /// Remote object storage operation failed.
     #[error("storage error: {0}")]
     Storage(#[from] meari_core::storage::StorageError),
+    /// Manifest serialization, deserialization, or size-limit check failed.
     #[error("manifest codec error: {0}")]
     Codec(#[from] meari_core::storage::CodecError),
+    /// Local SQLite state index operation failed.
     #[error("local index error: {0}")]
     Index(#[from] meari_core::index::IndexError),
+    /// Local filesystem I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+    /// No vault with the given ID is registered in the local state index.
     #[error("vault not found: {0}")]
     VaultNotFound(String),
+    /// The configured local vault directory is missing or not a directory.
     #[error("vault root is missing or is not a directory: {0}")]
     RootMissing(String),
+    /// The vault's registered remote differs from the configured remote.
     #[error("registered remote differs from configured remote")]
     RemoteMismatch {
+        /// Remote identity recorded for the vault in the local index.
         registered: RemoteIdentity,
+        /// Remote identity supplied in [`SyncOptions`].
         configured: RemoteIdentity,
     },
+    /// Manifest conditional commit kept contending beyond the retry limit.
     #[error("manifest commit contention after {attempts} attempts")]
-    CommitContention { attempts: u32 },
+    CommitContention {
+        /// Number of commit attempts made.
+        attempts: u32,
+    },
+    /// A local file was modified while being uploaded to remote storage.
     #[error("local file changed during upload: {}", .key.to_rel_path())]
-    FileChangedDuringUpload { key: EntryKey },
+    FileChangedDuringUpload {
+        /// Key of the file that changed mid-upload.
+        key: EntryKey,
+    },
+    /// The configured device name is invalid for manifest or conflict-copy metadata.
     #[error("invalid device name {name:?}: {problem:?}")]
-    InvalidDeviceName { name: String, problem: NameProblem },
+    InvalidDeviceName {
+        /// Rejected device name.
+        name: String,
+        /// Validation failure reason.
+        problem: NameProblem,
+    },
     /// Cancelled before the manifest commit; the remote, the index, and the synced files are
     /// unchanged (leftover engine temporary files may have been removed).
     #[error("sync round cancelled before the manifest commit")]
     Cancelled,
+    /// Planning the next manifest failed due to missing entry metadata.
     #[error(transparent)]
     Round(#[from] RoundError),
 }
 
+/// Configuration for a single synchronization round.
 #[derive(Clone, Debug)]
 pub struct SyncOptions {
+    /// Device name recorded as the manifest writer and in conflict copy names.
     pub device_name: String,
+    /// Expected remote endpoint and bucket identity.
     pub remote: RemoteIdentity,
+    /// Mass-change safety thresholds requiring user approval.
     pub safety_limits: SafetyThresholds,
+    /// Optional approval token matching a held plan from a prior round.
     pub accept_token: Option<String>,
 }
 
+/// High-level outcome of a synchronization round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncOutcome {
+    /// The round finished applying planned changes and updating the base index.
     Completed,
+    /// The round paused before mutating anything and requires user approval.
     NeedsApproval {
+        /// Reasons the round was held for approval.
         reasons: Vec<ApprovalReason>,
+        /// Short hash token bound to `reasons` and the planned side effects.
         token: String,
     },
 }
@@ -88,7 +122,9 @@ pub enum SyncOutcome {
 /// Trash in the manifest the round last reconciled with the remote.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrashUsage {
+    /// Number of entries currently in remote trash.
     pub entries: u64,
+    /// Total byte size of entries currently in remote trash.
     pub bytes: u64,
 }
 
@@ -103,20 +139,32 @@ impl TrashUsage {
     }
 }
 
+/// Summary report returned by [`SyncEngine::sync_once`] and [`SyncEngine::sync_once_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncReport {
+    /// Whether the round completed or paused for approval.
     pub outcome: SyncOutcome,
+    /// Number of entries uploaded to remote storage.
     pub uploaded: usize,
+    /// Number of entries downloaded and placed locally.
     pub downloaded: usize,
+    /// Number of local entries deleted.
     pub local_deleted: usize,
+    /// Number of remote entries moved to trash.
     pub remote_trashed: usize,
+    /// Number of conflicts resolved via conflict copy.
     pub conflicts: usize,
+    /// Number of entries updated only in the local base index.
     pub base_updated: usize,
+    /// Entries skipped during planning or local apply.
     pub skipped: Vec<SkippedEntry>,
+    /// Local relative paths with non-UTF-8 names that could not be synced.
     pub unrepresentable: Vec<String>,
     /// Conflict copies this device created in this round (rename succeeded), in key order.
     pub conflict_copies: Vec<EntryKey>,
+    /// Final remote manifest `ETag` observed or committed.
     pub final_etag: Option<ETag>,
+    /// Trash entry count and byte size in the reconciled manifest.
     pub trash: TrashUsage,
 }
 
@@ -127,6 +175,7 @@ pub struct RoundControl {
     pub cancel: CancellationToken,
     /// Keys left out of this round on every side (reported as `SkipReason::Deferred`).
     pub deferred: BTreeSet<EntryKey>,
+    /// Shared transfer concurrency permits across rounds.
     pub transfers: TransferLimits,
 }
 
@@ -200,13 +249,21 @@ impl Default for TransferLimits {
 
 /// Composable synchronization engine accepting trait implementations for every swappable boundary.
 pub struct SyncEngine {
+    /// Remote object store for manifests and content blobs.
     pub store: Arc<dyn ObjectStore>,
+    /// Binary codec for encoding and decoding vault manifests.
     pub codec: Arc<dyn ManifestCodec>,
+    /// Local SQLite state index storing vaults, base entries, and issues.
     pub index: Arc<dyn StateIndex>,
+    /// Three-way sync planner comparing local, base, and remote snapshots.
     pub planner: Arc<dyn SyncPlanner>,
+    /// Generator for platform-safe conflict copy file names.
     pub conflict_namer: Arc<dyn ConflictNamer>,
+    /// Planner computing trash expiry and unreferenced blob sweeps.
     pub gc_planner: Arc<dyn GcPlanner>,
+    /// Streaming content hasher for local scans and download verification.
     pub hasher: Arc<dyn ContentHasher>,
+    /// Default path filter applied across vaults.
     pub path_filter: Arc<dyn PathFilter>,
 }
 

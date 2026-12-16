@@ -68,6 +68,8 @@ pub(super) fn add_in_tx(
             params![vault_id, canonical_pattern],
         )
         .map_err(backend)?;
+    // Bump filter_gen so any in-flight sync round using the prior filter drops stale local_hash
+    // caches when committing its batch.
     bump_filter_gen(transaction, vault_id)
 }
 
@@ -87,6 +89,8 @@ pub(super) fn remove(
         return Ok(());
     }
     bump_filter_gen(transaction, vault_id)?;
+    // Clear local_hash for entries matched by the removed rule so the next scan re-hashes them
+    // instead of trusting cached hashes from while the rule was active.
     invalidate_matching_hashes(transaction, vault_id, rule)
 }
 
@@ -165,6 +169,8 @@ pub(super) fn set_filter_preset(
         .map_err(backend)?;
     bump_filter_gen(transaction, vault_id)?;
     if was_enabled && !enabled {
+        // Disabling the built-in filter can expose previously ignored files, so invalidate all
+        // cached local_hash values for this vault to force a clean re-hash.
         transaction
             .execute(
                 "UPDATE entries SET local_hash = NULL

@@ -17,18 +17,25 @@ use crate::lock::{LockError, lock_vault};
 /// Why a vault could not be disconnected.
 #[derive(Debug, Error)]
 pub enum RemoveVaultError {
+    /// No vault with the given ID is registered in the state index.
     #[error("vault {0} is not registered")]
     NotFound(String),
+    /// The active vault loop failed to exit within the removal timeout.
     #[error("vault {0} did not stop in time")]
     LoopDidNotStop(String),
+    /// Another process holds the exclusive vault lock.
     #[error("vault {0} is locked by another process")]
     LockBusy(String),
+    /// A removal request for this vault is already running.
     #[error("vault {0} is already being removed")]
     InProgress(String),
+    /// The daemon supervisor is shutting down and cannot process removals.
     #[error("the daemon is shutting down")]
     ShuttingDown,
+    /// Taking the vault lock file failed with an I/O error.
     #[error("could not take the vault lock: {0}")]
     Lock(#[source] io::Error),
+    /// Reading or updating the state index failed.
     #[error("state database error: {0}")]
     Index(#[source] IndexError),
 }

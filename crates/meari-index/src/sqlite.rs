@@ -66,6 +66,7 @@ impl SqliteStateIndex {
         })
     }
 
+    /// Acquires the database connection mutex and runs `f` against it.
     pub fn with_connection<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, IndexError>,
@@ -92,6 +93,8 @@ impl SqliteStateIndex {
         f: impl FnOnce(&Transaction<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         let mut guard = self.lock_connection()?;
+        // Acquire the SQLite write lock up front so concurrent connections wait up to
+        // BUSY_TIMEOUT instead of failing mid-transaction with SQLITE_BUSY on upgrade.
         let transaction = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
@@ -272,6 +275,8 @@ impl StateIndex for SqliteStateIndex {
         expected_filter_gen: i64,
     ) -> Result<(), IndexError> {
         self.with_write_transaction(|transaction| {
+            // If filter rules changed while this round was in flight, strip local_hash on upserts
+            // so the next scan re-evaluates and re-hashes affected entries under the new filter.
             let current_gen = vault_filter_gen(transaction, vault_id)?;
             let strip_local_hash = current_gen != expected_filter_gen;
             apply_batch_transaction(

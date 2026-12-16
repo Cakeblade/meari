@@ -17,26 +17,37 @@ pub const MAX_EXCLUSION_RULES: usize = 500;
 /// Validation error returned when parsing or constructing an [`ExclusionRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ExclusionRuleError {
+    /// Rule string is empty.
     #[error("exclusion rule cannot be empty")]
     Empty,
+    /// Canonical rule exceeds [`MAX_EXCLUSION_PATTERN_BYTES`].
     #[error("exclusion rule is longer than {MAX_EXCLUSION_PATTERN_BYTES} bytes")]
     TooLong,
+    /// Rule contains a backslash (`\`); only forward slashes (`/`) are allowed.
     #[error("exclusion rule cannot contain a backslash ('\\'); use '/'")]
     Backslash,
+    /// Rule ends with a trailing `/`.
     #[error("exclusion rule cannot end with '/'")]
     TrailingSlash,
+    /// Rule contains an empty path segment such as `//`.
     #[error("exclusion rule contains an empty path segment")]
     EmptySegment,
+    /// Rule contains `.` or `..` segments.
     #[error("exclusion rule cannot contain '.' or '..' segments")]
     DotSegment,
+    /// Rule contains a Unicode control character.
     #[error("exclusion rule cannot contain control characters")]
     ControlCharacter,
+    /// Rule uses unsupported `**` glob syntax.
     #[error("exclusion rule cannot use '**'")]
     DoubleStar,
+    /// Rule starts with `!` negation syntax, which is not supported.
     #[error("exclusion rule cannot start with '!'")]
     Negation,
+    /// Exact path rule contains a `*` wildcard.
     #[error("exact exclusion path cannot contain '*'")]
     Wildcard,
+    /// Exact path rule starts with `/`.
     #[error("exact exclusion path cannot start with '/'")]
     LeadingSlash,
 }

@@ -134,6 +134,8 @@ impl IssueInbox for SqliteStateIndex {
             {
                 return Err(action_not_allowed(&issue));
             }
+            // Insert the exclusion rule atomically without closing the hold issue; the next
+            // round re-plans under the updated filter and resolves the hold if no longer needed.
             let rule = ExclusionRule::from_exact_path(&issue.target_path)?;
             exclusions::add_in_tx(transaction, &issue.vault_id, rule.as_str())?;
             Ok(issue)

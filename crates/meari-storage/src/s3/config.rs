@@ -16,10 +16,12 @@ const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct SecretString(String);
 
 impl SecretString {
+    /// Wraps a raw secret value so it is redacted in `Debug` output.
     pub fn new(value: String) -> Self {
         Self(value)
     }
 
+    /// Returns the underlying secret string slice.
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -33,11 +35,17 @@ impl fmt::Debug for SecretString {
 
 /// Explicit connection settings for an S3-compatible bucket.
 pub struct S3Config {
+    /// Endpoint URL of the S3-compatible service (e.g. `https://...`).
     pub endpoint: String,
+    /// Storage region name (e.g. `"auto"` or `"us-east-1"`).
     pub region: String,
+    /// Target bucket name.
     pub bucket: String,
+    /// Access key ID for request signing.
     pub access_key_id: String,
+    /// Secret access key for request signing.
     pub secret_access_key: SecretString,
+    /// Whether non-loopback `http://` endpoints are permitted.
     pub allow_http: bool,
 }
 

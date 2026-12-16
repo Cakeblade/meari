@@ -54,9 +54,12 @@ pub struct TrayLock {
     _file: File,
 }
 
+/// Errors returned when acquiring the single-instance tray lock fails.
 #[derive(Debug)]
 pub enum TrayLockError {
+    /// Another tray instance already holds the lock.
     Busy,
+    /// An I/O error occurred while opening or locking the lock file.
     Io(io::Error),
 }
 
@@ -96,6 +99,7 @@ pub fn lock_tray(state_dir: &Path) -> Result<TrayLock, TrayLockError> {
     }
 }
 
+/// Resolves the `meari` daemon executable path next to the tray binary or in `PATH`.
 pub fn daemon_program(tray_dir: &Path) -> PathBuf {
     let sibling = tray_dir.join(format!("meari{}", std::env::consts::EXE_SUFFIX));
     if sibling.is_file() {

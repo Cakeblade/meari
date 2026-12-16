@@ -14,6 +14,7 @@ pub struct ApiToken(String);
 pub struct TokenError;
 
 impl ApiToken {
+    /// Parses a trimmed 64-character lowercase hexadecimal API token.
     pub fn parse(text: &str) -> Result<Self, TokenError> {
         let text = text.trim();
         if text.len() != HEX_LENGTH
@@ -26,6 +27,7 @@ impl ApiToken {
         Ok(Self(text.to_owned()))
     }
 
+    /// Generates a new cryptographically random API token.
     pub fn generate() -> Result<Self, TokenError> {
         random_secret().map(Self)
     }
@@ -35,6 +37,7 @@ impl ApiToken {
         &self.0
     }
 
+    /// Checks whether `candidate` matches this token in constant time.
     pub fn matches(&self, candidate: &[u8]) -> bool {
         same_secret(self.0.as_bytes(), candidate)
     }

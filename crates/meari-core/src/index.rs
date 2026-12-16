@@ -9,32 +9,53 @@ use crate::model::{EntryRecord, TaggedHash};
 /// Errors produced by [`StateIndex`] implementations.
 #[derive(Debug, Error)]
 pub enum IndexError {
+    /// Vault ID is not registered in the local index.
     #[error("vault not found: {0}")]
     VaultNotFound(String),
+    /// Candidate local path equals, contains, or lies inside an existing vault's path.
     #[error("vault path overlaps with existing vault: {0}")]
     OverlappingVaultPath(String),
+    /// Candidate local path is empty, relative, a bare root, or contains `.`/`..` segments.
     #[error("vault path must be rooted and free of `.` or `..` components: {0:?}")]
     InvalidVaultPath(String),
+    /// A vault with the same ID is already registered.
     #[error("vault already registered: {0}")]
     VaultAlreadyExists(String),
+    /// Issue ID does not exist in `inbox_issues`.
     #[error("issue not found: #{0}")]
     IssueNotFound(i64),
     /// The issue is no longer open. `replaced_by` names the vault's open hold issue when a newer
     /// judgment superseded this one.
     #[error("issue #{issue_id} is already closed ({resolution:?})")]
     IssueClosed {
+        /// Identifier of the closed issue.
         issue_id: i64,
+        /// How the issue was resolved.
         resolution: IssueResolution,
+        /// Successor open hold issue ID if this issue was superseded.
         replaced_by: Option<i64>,
     },
     /// The action does not fit the issue's kind: approving an issue that is neither a hold nor a
     /// trash threshold, acknowledging a hold, or completing a GC approval of another kind.
     #[error("issue #{issue_id} ({kind:?}) does not allow this action")]
-    IssueActionNotAllowed { issue_id: i64, kind: IssueKind },
+    IssueActionNotAllowed {
+        /// Identifier of the target issue.
+        issue_id: i64,
+        /// Kind of the target issue.
+        kind: IssueKind,
+    },
+    /// Exclusion pattern failed [`ExclusionRule::parse`](crate::builtin::ExclusionRule::parse) or exact-path validation.
     #[error("{0}")]
     InvalidExclusionRule(#[from] ExclusionRuleError),
+    /// Vault has already reached the maximum number of exclusion rules.
     #[error("vault {vault_id} already has {limit} exclusion rules")]
-    ExclusionLimitExceeded { vault_id: String, limit: usize },
+    ExclusionLimitExceeded {
+        /// Identifier of the vault that hit the limit.
+        vault_id: String,
+        /// Maximum allowed exclusion rules per vault.
+        limit: usize,
+    },
+    /// Underlying `SQLite` or storage backend failure.
     #[error("index backend error: {0}")]
     Backend(String),
 }
@@ -42,14 +63,23 @@ pub enum IndexError {
 /// Atomic state mutation applied during [`StateIndex::apply_batch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexMutation {
+    /// Inserts or replaces an entry record in the vault's Base index.
     Upsert(EntryRecord),
-    Remove { parent_dir: String, name: String },
+    /// Deletes an entry record from the vault's Base index.
+    Remove {
+        /// Vault-relative parent directory (`""` for the vault root).
+        parent_dir: String,
+        /// Direct child file or directory name.
+        name: String,
+    },
 }
 
 /// Parameters for vault-wide filename search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchQuery {
+    /// Case-insensitive substring to match against entry names.
     pub keyword: String,
+    /// Maximum number of matching entries to return.
     pub limit: usize,
 }
 
@@ -58,8 +88,11 @@ pub struct SearchQuery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VaultState {
+    /// Vault is idle and up to date with its last completed round.
     Synced = 0,
+    /// Vault currently has an active sync round running.
     Syncing = 1,
+    /// Vault is paused awaiting user approval of a `MassChangeHold` issue.
     Hold = 2,
 }
 
@@ -80,10 +113,12 @@ impl RemoteIdentity {
         }
     }
 
+    /// Returns the normalized remote endpoint URL.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
+    /// Returns the trimmed remote bucket name.
     pub fn bucket(&self) -> &str {
         &self.bucket
     }
@@ -108,14 +143,19 @@ fn normalize_endpoint(endpoint: &str) -> String {
 /// Local vault mapping record persisted in `vaults`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRecord {
+    /// Unique identifier of the vault.
     pub vault_id: String,
     /// Absolute path canonicalized by the caller.
     pub local_path: String,
+    /// Normalized remote endpoint and bucket identity.
     pub remote: RemoteIdentity,
+    /// Remote manifest `ETag` from the last completed sync, if any.
     pub last_etag: Option<String>,
+    /// Whether the built-in default path filter is enabled for this vault.
     pub filter_preset: bool,
+    /// Persisted operational state (`Synced` or `Hold`).
     pub state: VaultState,
-    /// When a round last ran to the end.
+    /// When a round last ran to the end, in Unix milliseconds.
     pub last_synced_at_ms: Option<i64>,
     /// Error of the last round; written by round results only.
     pub last_error: Option<String>,
@@ -130,7 +170,9 @@ pub struct VaultRecord {
 pub enum RoundRecord {
     /// The round ran to the end.
     Completed {
+        /// Round completion timestamp in Unix milliseconds.
         at_ms: i64,
+        /// Conflict copies created during this round.
         conflict_copies: Vec<ConflictCopyRecord>,
         /// The trash the round measured against the daemon's limits. `None` when the round did
         /// not measure it (CLI `sync`); the vault's trash state then stays as it is.
@@ -142,15 +184,22 @@ pub enum RoundRecord {
     },
     /// The round stopped unchanged and needs approval of `token`.
     NeedsApproval {
+        /// Timestamp when the hold was recorded, in Unix milliseconds.
         at_ms: i64,
+        /// Opaque token identifying the held sync plan.
         token: String,
+        /// Representative vault-relative path summarizing the held batch.
         target_path: String,
+        /// Human-readable description of the hold reason and counts.
         detail: String,
         /// Whether this hold can be resolved by excluding `target_path`.
         excludable: bool,
     },
     /// The round ended with an error.
-    Failed { message: String },
+    Failed {
+        /// Human-readable error message from the failed round.
+        message: String,
+    },
 }
 
 /// Why a path cannot be synced until the user changes it. Stored as `blocked_paths.reason`.
@@ -171,14 +220,18 @@ pub enum BlockedReason {
 pub struct BlockedPath {
     /// Vault-relative path, `/`-separated.
     pub path: String,
+    /// Classification of why synchronization is blocked.
     pub reason: BlockedReason,
+    /// Human-readable explanation shown in the issue inbox.
     pub detail: String,
 }
 
 /// Whether a round's trash is over the daemon's limits, and the issue text if it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashCheck {
+    /// `true` if remote trash size or count exceeds configured thresholds.
     pub over_limit: bool,
+    /// Human-readable summary of trash usage.
     pub detail: String,
 }
 
@@ -187,6 +240,7 @@ pub struct TrashCheck {
 pub struct ConflictCopyRecord {
     /// Vault-relative path of the copy.
     pub copy_path: String,
+    /// Human-readable description of the conflict.
     pub detail: String,
 }
 
@@ -194,9 +248,13 @@ pub struct ConflictCopyRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueKind {
+    /// A divergent edit produced a local conflict copy.
     Conflict = 1,
+    /// A local path could not be synced due to name, case, or size rules.
     Blocked = 2,
+    /// A sync batch exceeded safety thresholds and is held for approval.
     MassChangeHold = 3,
+    /// Remote trash exceeded configured retention or size thresholds.
     TrashThreshold = 4,
 }
 
@@ -216,14 +274,21 @@ pub enum IssueResolution {
 /// except for `approval_requested` and `resolution`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxIssue {
+    /// Monotonically assigned primary key of the issue.
     pub issue_id: i64,
+    /// Vault that raised this issue.
     pub vault_id: String,
+    /// Category of the issue.
     pub kind: IssueKind,
+    /// Vault-relative path associated with the issue, or empty if vault-wide.
     pub target_path: String,
+    /// Human-readable details describing the issue.
     pub detail_msg: String,
+    /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: i64,
     /// Approval token of a `MassChangeHold`; `None` for other kinds.
     pub approval_token: Option<String>,
+    /// Whether the user has requested approval to proceed.
     pub approval_requested: bool,
     /// Whether `exclude_path` is allowed on this `MassChangeHold` issue.
     pub excludable: bool,

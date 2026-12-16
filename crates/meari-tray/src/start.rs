@@ -9,10 +9,14 @@ use crate::{daemon_args, daemon_running, discover};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Result of attempting to spawn the background daemon process.
 #[derive(Debug)]
 pub enum StartOutcome {
+    /// A daemon instance was already holding the daemon lock.
     AlreadyRunning,
+    /// The daemon process was spawned and either registered discovery or survived the watch window.
     Started,
+    /// Spawning failed or the daemon exited before becoming ready.
     Failed(String),
 }
 

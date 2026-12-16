@@ -6,15 +6,21 @@ const STATE_DIR_FLAG: &str = "--state-dir";
 const STATE_DIR_PREFIX: &str = "--state-dir=";
 const START_DAEMON_FLAG: &str = "--start-daemon";
 
+/// Parsed command-line arguments for the tray application.
 #[derive(Debug)]
 pub struct Args {
+    /// Optional override for the Meari state directory.
     pub state_dir: Option<PathBuf>,
+    /// Whether to start the background daemon if it is not already running.
     pub start_daemon: bool,
 }
 
+/// Errors returned when parsing tray command-line arguments fails.
 #[derive(Debug)]
 pub enum ArgsError {
+    /// `--state-dir` was provided without a directory value.
     MissingStateDir,
+    /// An unrecognized argument was encountered.
     UnexpectedArgument(OsString),
 }
 

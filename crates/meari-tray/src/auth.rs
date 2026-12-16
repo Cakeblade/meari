@@ -9,10 +9,12 @@ const HEX_LENGTH: usize = 64;
 /// A 32-byte API token encoded as lowercase hexadecimal.
 pub struct ApiToken(String);
 
+/// Error returned when parsing a malformed [`ApiToken`].
 #[derive(Debug)]
 pub struct TokenError;
 
 impl ApiToken {
+    /// Parses a trimmed 64-character lowercase hexadecimal API token.
     pub fn parse(text: &str) -> Result<Self, TokenError> {
         let text = text.trim();
         if !is_lower_hex_secret(text) {
@@ -41,6 +43,7 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
+/// Reads and validates the daemon API token from `state_dir`.
 pub fn read_token(state_dir: &Path) -> Result<ApiToken, String> {
     let path = state_dir.join(TOKEN_FILE);
     let text = fs::read_to_string(&path).map_err(|error| {
@@ -52,6 +55,7 @@ pub fn read_token(state_dir: &Path) -> Result<ApiToken, String> {
     ApiToken::parse(&text).map_err(|error| format!("{error} in {}", path.display()))
 }
 
+/// Validates that a session code response points to the local daemon login URL.
 pub fn validate_login_url(port: u16, response: &SessionCodeResponse) -> Option<String> {
     let code = &response.code;
     if !is_lower_hex_secret(code) {

@@ -40,12 +40,19 @@ const SHUTDOWN_PATH: &str = "/api/v1/shutdown";
 
 /// Dependencies shared by the daemon's HTTP handlers.
 pub struct WebContext {
+    /// Background daemon runtime context for triggering polls, syncs, and removals.
     pub daemon: Arc<DaemonContext>,
+    /// Local SQLite state index shared with handlers.
     pub index: Arc<dyn StateIndex>,
+    /// Issue inbox store for listing and resolving user-attention items.
     pub inbox: Arc<dyn IssueInbox>,
+    /// Bound loopback TCP port used for `Host` and cookie-name validation.
     pub port: u16,
+    /// Bearer token required on `/api/v1/*` requests.
     pub token: ApiToken,
+    /// Shared cancellation token triggered on shutdown.
     pub shutdown: CancellationToken,
+    /// Tracker for background tasks spawned by HTTP handlers.
     pub tasks: TaskTracker,
 }
 

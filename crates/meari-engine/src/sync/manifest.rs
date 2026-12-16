@@ -157,6 +157,7 @@ impl SyncEngine {
         let control = input.control;
         let vault_id = input.vault_id;
         let (wall_start, mono_start) = (SystemTime::now(), tokio::time::Instant::now());
+        // Upload all new blobs before committing the manifest so readers never see dangling hashes.
         control
             .wait_before_commit(
                 vault_id,
@@ -178,6 +179,7 @@ impl SyncEngine {
             .await?;
         let condition = remote.write_condition();
         control.check_cancelled(vault_id, "before manifest commit")?;
+        // Reject commits if the upload spanned a sleep/clock jump or exceeded the GC grace window.
         if let Some(reason) = upload_stale(
             wall_start,
             mono_start,

@@ -23,9 +23,13 @@ impl NameRules {
 /// Why a single path component cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameProblem {
+    /// Name is empty (`""`).
     Empty,
+    /// Name is `.` or `..`.
     DotOrDotDot,
+    /// Name contains a path separator (`/` or `\`).
     Separator,
+    /// Name contains a NUL byte (`\0`).
     Nul,
     /// One of `< > : " | ? *` (Windows).
     ReservedCharacter(char),

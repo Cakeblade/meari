@@ -15,6 +15,7 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    /// Builds a blocking HTTP client configured for local daemon requests.
     pub fn new() -> Result<Self, String> {
         let client = Client::builder()
             .no_proxy()
@@ -29,6 +30,7 @@ impl DaemonClient {
         Ok(Self { client })
     }
 
+    /// Fetches the current daemon status, returning `None` if unreachable.
     pub fn status(&self, state_dir: &Path) -> Option<DaemonStatusResponse> {
         let (_, response) = self
             .request(state_dir, Method::GET, "status", StatusCode::OK)
@@ -36,6 +38,7 @@ impl DaemonClient {
         response.json().ok()
     }
 
+    /// Requests a one-time dashboard login URL from the running daemon.
     pub fn login_url(&self, state_dir: &Path) -> Result<String, String> {
         let (port, response) =
             self.request(state_dir, Method::POST, "session/code", StatusCode::OK)?;
@@ -46,6 +49,7 @@ impl DaemonClient {
             .ok_or_else(|| "the daemon returned an invalid dashboard login address".to_owned())
     }
 
+    /// Requests graceful shutdown of the running daemon.
     pub fn shutdown(&self, state_dir: &Path) -> Result<(), String> {
         self.request(state_dir, Method::POST, "shutdown", StatusCode::ACCEPTED)?;
         Ok(())

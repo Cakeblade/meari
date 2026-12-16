@@ -28,21 +28,33 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
+/// Configuration options governing remote garbage collection timing and safety bounds.
 #[derive(Clone, Debug)]
 pub struct GcOptions {
+    /// Device name used as the lease holder and clock probe key.
     pub device_name: String,
+    /// Minimum age in milliseconds before trash entries are pruned from manifests.
     pub retention_ms: i64,
+    /// Minimum age in milliseconds before unreferenced blobs may be deleted.
     pub grace_ms: i64,
+    /// Minimum cooldown in milliseconds between completed scheduled GC runs.
     pub cooldown_ms: i64,
+    /// Duration in milliseconds of the distributed GC lease.
     pub lease_ms: i64,
+    /// Safety margin in milliseconds before lease expiry when blob deletion must stop.
     pub lease_margin_ms: i64,
+    /// Maximum number of blob deletions issued per batch.
     pub batch_size: usize,
+    /// Maximum concurrent `HEAD` requests when checking candidate blob timestamps.
     pub head_concurrency: usize,
+    /// Maximum allowed wall-clock drift in milliseconds relative to monotonic time.
     pub clock_tolerance_ms: i64,
+    /// Maximum elapsed time in milliseconds allowed for a single deletion batch.
     pub batch_limit_ms: i64,
 }
 
 impl GcOptions {
+    /// Creates options with default retention, grace, lease, and batch settings for `device_name`.
     pub fn new(device_name: &str) -> Self {
         Self {
             device_name: device_name.to_owned(),
@@ -94,30 +106,40 @@ fn validate_device_name(device_name: &str) -> Result<(), GcError> {
     })
 }
 
+/// Whether a GC run was triggered automatically on schedule or forced manually.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcTrigger {
+    /// Respects the remote cooldown timestamp before acquiring the lease.
     Scheduled,
+    /// Bypasses the cooldown check for manual `meari gc` runs.
     Forced,
 }
 
+/// Whether GC should mutate remote objects or only compute a dry-run report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcMode {
+    /// Acquire the GC lease, prune expired trash, and delete unreferenced blobs.
     Run,
+    /// Inspect manifests and blobs without acquiring a lease or deleting anything.
     DryRun,
 }
 
 /// Local clocks for measuring elapsed time and detecting wall clock jumps.
 pub trait GcClock: Send + Sync {
+    /// Current wall-clock time in milliseconds since the Unix epoch.
     fn wall_ms(&self) -> i64;
+    /// Monotonic elapsed duration since clock creation.
     fn monotonic(&self) -> Duration;
 }
 
+/// Default [`GcClock`] backed by [`SystemTime`] and [`Instant`].
 #[derive(Debug)]
 pub struct SystemGcClock {
     start: Instant,
 }
 
 impl SystemGcClock {
+    /// Creates a new system clock anchored at the current instant.
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
@@ -144,9 +166,12 @@ impl GcClock for SystemGcClock {
     }
 }
 
+/// Cancellation and clock controls passed to a GC run.
 #[derive(Clone)]
 pub struct GcControl {
+    /// Cancellation token checked between remote requests and batches.
     pub cancel: CancellationToken,
+    /// Clock used to track lease margins and detect wall-clock jumps.
     pub clock: Arc<dyn GcClock>,
 }
 
@@ -159,69 +184,128 @@ impl fmt::Debug for GcControl {
     }
 }
 
+/// Terminal outcome of a remote garbage collection run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GcOutcome {
+    /// The run finished all planned pruning and blob deletions.
     Completed,
+    /// The run exited early without modifying remote state.
     Skipped(GcSkip),
+    /// Blob deletion was blocked to avoid deleting blobs referenced by unreadable or unknown keys.
     DeletionBlocked(Vec<GcBlock>),
+    /// Blob deletion stopped mid-run because lease, clock, batch-time, or cancellation guards fired.
     Stopped(GcStop),
 }
 
+/// Outcome of emptying all trash entries for a single vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyTrashOutcome {
-    Emptied { removed: usize },
+    /// All trash entries were pruned from the vault manifest.
+    Emptied {
+        /// Number of trash entries removed.
+        removed: usize,
+    },
+    /// The operation was cancelled before committing.
     Cancelled,
 }
 
+/// Reason a GC run was skipped before making any remote changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GcSkip {
-    LeaseHeld { holder: String },
+    /// Another device currently holds an active GC lease.
+    LeaseHeld {
+        /// Device name of the active lease holder.
+        holder: String,
+    },
+    /// Acquiring or updating the lease contended with another runner.
     LeaseContended,
-    Cooldown { last_completed_at_ms: i64 },
+    /// A scheduled run occurred before the cooldown period elapsed.
+    Cooldown {
+        /// Timestamp in milliseconds of the last completed GC run.
+        last_completed_at_ms: i64,
+    },
+    /// The remote lease object could not be parsed safely.
     UnknownLease,
 }
 
+/// Reason an in-progress GC run stopped before completing all deletions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcStop {
+    /// The lease `ETag` changed or was lost to another runner.
     LeaseLost,
+    /// Remaining lease time fell below `lease_margin_ms`.
     LeaseExpiring,
+    /// Wall-clock time jumped beyond `clock_tolerance_ms` relative to monotonic time.
     ClockJump,
+    /// A deletion batch exceeded `batch_limit_ms`.
     BatchTooSlow,
+    /// The caller's cancellation token was triggered.
     Cancelled,
 }
 
+/// Condition that blocks blob deletion for safety.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GcBlock {
+    /// An unexpected object key was found in the bucket outside known prefixes.
     UnknownKey(String),
-    UnreadableManifest { vault_id: String, transient: bool },
+    /// A vault manifest could not be read or decoded.
+    UnreadableManifest {
+        /// Identifier of the vault whose manifest could not be read.
+        vault_id: String,
+        /// Whether the failure appears transient rather than corrupt.
+        transient: bool,
+    },
 }
 
+/// Summary metrics and outcome produced by a GC run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcReport {
+    /// Terminal outcome of the run.
     pub outcome: GcOutcome,
+    /// Remote S3 clock timestamp in milliseconds observed from the probe object.
     pub remote_now_ms: Option<i64>,
+    /// Number of vault manifests inspected.
     pub manifests: usize,
+    /// `(vault_id, pruned_count)` pairs for manifests whose expired trash was pruned.
     pub pruned: Vec<(String, usize)>,
+    /// Vault IDs whose manifest pruning failed.
     pub prune_failed: Vec<String>,
+    /// Total number of blob objects listed in the bucket.
     pub blobs_listed: usize,
+    /// Number of unreferenced blobs eligible for deletion after grace filtering.
     pub deletable: usize,
+    /// Total bytes of `deletable` blobs.
     pub deletable_bytes: u64,
+    /// Number of blobs actually deleted during the run.
     pub deleted: usize,
+    /// Total bytes of blobs actually deleted during the run.
     pub deleted_bytes: u64,
 }
 
+/// Errors returned when remote garbage collection cannot run or fails unexpectedly.
 #[derive(Debug, Error)]
 pub enum GcError {
+    /// Supplied [`GcOptions`] violated safety invariants.
     #[error("invalid GC options: {0}")]
     InvalidOptions(String),
+    /// The configured device name is invalid for lease metadata.
     #[error("invalid device name {name:?}: {problem:?}")]
-    InvalidDeviceName { name: String, problem: NameProblem },
+    InvalidDeviceName {
+        /// Rejected device name.
+        name: String,
+        /// Validation failure reason.
+        problem: NameProblem,
+    },
+    /// The remote store did not return a `last_modified` timestamp for the clock probe.
     #[error("remote GC clock probe has no modification time")]
     ProbeUndated,
+    /// Remote object storage operation failed.
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
+    /// Manifest or lease decoding/encoding failed.
     #[error("manifest codec error: {0}")]
     Codec(#[from] CodecError),
+    /// Local I/O failed.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -276,8 +360,11 @@ struct GcRun<'a> {
 /// Remote GC dependencies for a single bucket.
 #[derive(Clone)]
 pub struct Collector {
+    /// Remote object store containing manifests, blobs, and the GC lease.
     pub store: Arc<dyn ObjectStore>,
+    /// Binary codec for reading and pruning vault manifests.
     pub codec: Arc<dyn ManifestCodec>,
+    /// Policy planner computing expired trash and deletable unreferenced blobs.
     pub gc_planner: Arc<dyn GcPlanner>,
 }
 
@@ -375,6 +462,9 @@ impl Collector {
             time,
         };
         let lease = match mode {
+            // Triple safety protocol: (1) hold an exclusive lease, (2) verify every manifest
+            // and key is readable before sweeping, and (3) enforce grace, lease-margin, and
+            // clock-drift guards before each deletion batch.
             GcMode::Run => match run.acquire_lease(trigger).await? {
                 LeaseAcquisition::Acquired(lease) => Some(lease),
                 LeaseAcquisition::Skipped(reason) => return Ok(GcOutcome::Skipped(reason)),
@@ -433,6 +523,7 @@ impl GcRun<'_> {
                     snapshot.blocks.into_values().collect(),
                 ));
             }
+            // Re-read manifests after pruning so blob liveness reflects any concurrent commits.
             snapshot = self.list_and_read_manifests(report).await?;
         }
         self.control.check_cancelled()?;

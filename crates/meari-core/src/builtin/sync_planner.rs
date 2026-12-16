@@ -23,6 +23,7 @@ impl std::fmt::Debug for DefaultSyncPlanner {
 }
 
 impl DefaultSyncPlanner {
+    /// Creates a [`DefaultSyncPlanner`] that delegates conflict copy naming to `namer`.
     pub fn new(namer: Arc<dyn ConflictNamer>) -> Self {
         Self { namer }
     }

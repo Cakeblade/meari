@@ -23,6 +23,7 @@ impl Default for Blake3Hasher {
 }
 
 impl Blake3Hasher {
+    /// Creates a hasher with the given read buffer size, clamped to at least 4 KiB.
     pub fn with_buffer_size(buffer_size: usize) -> Self {
         Self {
             buffer_size: buffer_size.max(4 * 1024),

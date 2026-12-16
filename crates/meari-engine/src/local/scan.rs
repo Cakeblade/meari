@@ -12,11 +12,17 @@ use thiserror::Error;
 use super::system_time_ns;
 use super::temporary::is_engine_temporary_name;
 
+/// Inputs required to scan a local vault directory tree.
 pub struct ScanInput<'a> {
+    /// Identifier of the vault being scanned.
     pub vault_id: &'a str,
+    /// Local filesystem root path of the vault.
     pub root: &'a Path,
+    /// Previously indexed entries used to reuse hashes when size and mtime match.
     pub previous: &'a [EntryRecord],
+    /// Vault path filter used to exclude ignored or temporary entries.
     pub filter: &'a dyn PathFilter,
+    /// Streaming content hasher used for new or modified files.
     pub hasher: &'a dyn ContentHasher,
 }
 
@@ -31,31 +37,46 @@ impl std::fmt::Debug for ScanInput<'_> {
     }
 }
 
+/// Result of scanning a local vault directory tree.
 #[derive(Debug, Default)]
 pub struct ScanResult {
+    /// Active files and directories discovered in key order.
     pub entries: Vec<NodeSnapshot>,
+    /// Entries or subtrees excluded during the scan.
     pub excluded: Vec<ExcludedEntry>,
+    /// Relative paths with non-UTF-8 names that cannot be represented in manifests.
     pub unrepresentable: Vec<String>,
 }
 
+/// An entry or subtree skipped during local scanning along with its [`ExcludeReason`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExcludedEntry {
+    /// Relative key of the excluded entry.
     pub key: EntryKey,
+    /// Why the entry was excluded.
     pub reason: ExcludeReason,
 }
 
+/// Reason a local filesystem entry was excluded during scanning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExcludeReason {
+    /// Matched a built-in or user-defined exclusion filter.
     Filtered(IgnoreReason),
+    /// The entry is a symbolic link.
     Symlink,
+    /// Reading the directory failed, so its contents are treated as unknown rather than deleted.
     UnreadableDir,
+    /// The entry is a leftover Meari staging temporary file.
     EngineTemporary,
 }
 
+/// Errors returned when local vault scanning cannot proceed.
 #[derive(Debug, Error)]
 pub enum ScanError {
+    /// The configured vault root does not exist or is not a directory.
     #[error("vault root is missing or is not a directory: {0}")]
     RootMissing(String),
+    /// Reading the vault root or a subdirectory failed with an I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }

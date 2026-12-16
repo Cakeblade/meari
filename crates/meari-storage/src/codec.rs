@@ -14,7 +14,9 @@ use meari_core::storage::{
 /// so historical format combinations remain readable after switching defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct EnvelopeManifestCodec {
+    /// Target serializer used when encoding manifests.
     pub serializer: SerializerId,
+    /// Target compressor used when encoding manifests.
     pub compressor: CompressorId,
 }
 

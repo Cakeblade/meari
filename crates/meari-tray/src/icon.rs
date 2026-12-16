@@ -1,5 +1,6 @@
 use crate::model::TrayState;
 
+/// Width and height in pixels of generated tray icons.
 pub const ICON_SIZE: u32 = 32;
 
 /// Draws a square RGBA image in row order.

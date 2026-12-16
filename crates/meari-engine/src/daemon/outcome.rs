@@ -22,7 +22,9 @@ pub const CONFLICT_COPY_DETAIL: &str =
 /// Trash usage above either limit opens an issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrashLimits {
+    /// Maximum number of trash entries before raising an issue.
     pub max_entries: u64,
+    /// Maximum total trash size in bytes before raising an issue.
     pub max_bytes: u64,
 }
 

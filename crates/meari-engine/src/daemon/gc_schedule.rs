@@ -5,12 +5,19 @@ use crate::gc::{GcBlock, GcError, GcOutcome, GcReport, GcSkip, GcStop};
 /// Bucket GC timings (daemon interface §8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GcSchedule {
+    /// Age after which trash entries are eligible for deletion.
     pub retention: Duration,
+    /// Minimum age before unreferenced blobs are swept.
     pub grace: Duration,
+    /// Target cooldown interval between completed GC runs.
     pub interval: Duration,
+    /// Delay after daemon startup before the first scheduled GC check.
     pub first_delay: Duration,
+    /// Delay before retrying after a transient failure or interrupted run.
     pub retry_delay: Duration,
+    /// Delay before rechecking when another daemon holds the GC lease.
     pub lease_wait: Duration,
+    /// Delay before retrying when a forced or approved run is requested.
     pub approval_retry: Duration,
 }
 

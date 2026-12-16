@@ -8,18 +8,29 @@ use meari_core::names::{NameProblem, NameRules, check_name};
 use crate::local::scan::{ExcludeReason, ExcludedEntry};
 use crate::local::temporary::is_engine_temporary_name;
 
+/// Reason an entry was excluded or skipped during round planning or apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkipReason {
+    /// Local and remote state could not be safely reconciled.
     Undecidable,
+    /// The local file or directory could not be read.
     Unreadable,
+    /// The entry is a symbolic link, which Meari does not sync.
     Symlink,
+    /// The local entry changed between scanning and applying.
     ChangedBeforeApply,
+    /// The entry name violates cross-platform or local naming rules.
     InvalidName(NameProblem),
+    /// Another sibling differs only by ASCII/Unicode case.
     CaseCollision,
+    /// The file exceeds the configured maximum sync size.
     FileTooLarge {
+        /// Actual file size in bytes.
         size: u64,
+        /// Configured maximum size limit in bytes.
         limit: u64,
     },
+    /// An I/O error prevented scanning or applying the entry.
     Io(String),
     /// A download that cancellation stopped before its file was placed (M3).
     Cancelled,
@@ -29,20 +40,31 @@ pub enum SkipReason {
     ConflictCopyExcluded,
 }
 
+/// An entry skipped during a round along with its [`SkipReason`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkippedEntry {
+    /// Relative key of the skipped entry.
     pub key: EntryKey,
+    /// Why the entry was skipped.
     pub reason: SkipReason,
 }
 
+/// Inputs used to compute the round's shared exclusion set across all three sides.
 #[derive(Clone, Copy)]
 pub struct ExclusionInput<'a> {
+    /// Identifier of the vault being planned.
     pub vault_id: &'a str,
+    /// Entries already excluded during local filesystem scanning.
     pub local_excluded: &'a [ExcludedEntry],
+    /// Local snapshots from the current scan.
     pub local: &'a [NodeSnapshot],
+    /// Base snapshots from the local state index.
     pub base: &'a [NodeSnapshot],
+    /// Remote snapshots from the fetched manifest.
     pub remote: &'a [NodeSnapshot],
+    /// Vault path filter combining built-in and user exclusion rules.
     pub filter: &'a dyn PathFilter,
+    /// Naming rules enforced for the current platform and vault.
     pub rules: NameRules,
 }
 
@@ -60,8 +82,10 @@ impl fmt::Debug for ExclusionInput<'_> {
     }
 }
 
+/// Computed set of excluded keys and recorded [`SkippedEntry`] diagnostics for a round.
 pub struct Exclusions {
     keys: BTreeSet<EntryKey>,
+    /// Entries skipped during exclusion evaluation.
     pub skipped: Vec<SkippedEntry>,
 }
 

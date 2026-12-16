@@ -121,6 +121,8 @@ async fn serve(
     std_listener.set_nonblocking(true).map_err(|error| {
         format!("could not configure listener on 127.0.0.1:{http_port}: {error}")
     })?;
+    // Keep a duplicate socket handle open until discovery is removed so the port cannot be reused
+    // during shutdown grace or before clients stop seeing the stale discovery file.
     let port_guard = std_listener
         .try_clone()
         .map_err(|error| format!("could not clone listener for 127.0.0.1:{http_port}: {error}"))?;
@@ -230,6 +232,7 @@ async fn remove_discovery(state_dir: PathBuf, lock: LockGuard, port_guard: std::
         if let Err(error) = fs::remove_file(&path) {
             tracing::warn!(path = %path.display(), %error, "could not remove daemon discovery file");
         }
+        // Release the port and daemon lock only after the discovery file is gone.
         drop(port_guard);
         drop(lock);
     })

@@ -1,5 +1,8 @@
 //! Meari command line: vault registration, sync, daemon, dashboard, status, inbox, trash,
 //! garbage collection, manifest inspection, and settings.
+//!
+//! Exposes [`run`] with a [`Host`] abstraction for environment, S3 store, terminal, and
+//! browser injection in tests.
 
 use std::ffi::OsString;
 use std::fmt;

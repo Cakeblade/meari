@@ -64,6 +64,7 @@ ALTER TABLE vaults ADD COLUMN filter_gen INTEGER NOT NULL DEFAULT 0;
 
 pub(crate) const MIGRATE_V4_SQL: &str = v5_schema_sql!();
 
+/// Full DDL script that creates a fresh schema v5 `SQLite` state database.
 pub const INITIAL_SCHEMA_SQL: &str = concat!(
     r"
 CREATE TABLE IF NOT EXISTS vaults (

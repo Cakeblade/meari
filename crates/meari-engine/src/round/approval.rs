@@ -1,17 +1,27 @@
 use meari_core::policy::{HoldReason, SyncPlan};
 
+/// Why a sync round paused and requires explicit user approval before applying changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalReason {
+    /// A mass-change safety threshold was exceeded under `summary_path`.
     Hold {
+        /// Which safety threshold was triggered.
         reason: HoldReason,
+        /// Number of entries affected by the held operations.
         affected_count: usize,
+        /// Total bytes affected by the held operations.
         affected_bytes: u64,
+        /// Common relative path prefix summarizing the held operations.
         summary_path: String,
     },
+    /// The local vault folder is empty while the base index holds synced entries.
     EmptyLocal {
+        /// Number of entries previously recorded in the base index.
         base_count: usize,
     },
+    /// The remote manifest is empty while the base index holds synced entries.
     EmptyRemote {
+        /// Number of entries previously recorded in the base index.
         base_count: usize,
     },
 }

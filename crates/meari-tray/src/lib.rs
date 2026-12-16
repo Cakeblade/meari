@@ -1,4 +1,7 @@
 //! Platform-independent tray logic and Windows daemon controls.
+//!
+//! Provides CLI argument parsing, daemon discovery and locking, authenticated
+//! HTTP client helpers, tray state modeling, and status icon rendering.
 
 mod args;
 mod auth;

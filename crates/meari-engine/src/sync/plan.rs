@@ -244,6 +244,7 @@ impl<'a> EligibleSnapshots<'a> {
         unhashed_base: &BTreeSet<EntryKey>,
     ) -> Vec<NodeSnapshot> {
         let versions_by_key = self.by_key();
+        // Collect missing ancestor folders so downloads into newly created subtrees succeed locally.
         let ancestor_dirs = missing_ancestor_dirs(plan, &versions_by_key);
         let excluded_ancestors = collect_excluded_ancestors(excluded_keys);
         let unhashed_keys: BTreeSet<(&str, &str)> = unhashed_base

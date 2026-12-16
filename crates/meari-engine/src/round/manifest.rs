@@ -8,8 +8,10 @@ use thiserror::Error;
 
 use super::conflict_copy;
 
+/// Errors returned while building the next remote vault manifest.
 #[derive(Debug, Error)]
 pub enum RoundError {
+    /// An entry scheduled for upload or base update lacked a content hash.
     #[error("missing content hash for {0:?}")]
     MissingHash(EntryKey),
 }

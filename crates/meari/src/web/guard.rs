@@ -30,6 +30,7 @@ pub(super) async fn check_request(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
+    // Reject DNS-rebinding requests by requiring a single Host header matching the bound port.
     let Some(host) = loopback_host(&state, request.headers()) else {
         return errors::for_path(path, request.headers(), ApiErrorCode::Forbidden);
     };
@@ -97,6 +98,7 @@ fn check_screen(
         .authenticate(headers, &state.cookie_name)?
         .ok_or(ApiErrorCode::Unauthorized)?;
 
+    // Require both the custom HTMX header and a matching Origin to block cross-site form posts.
     if is_write(request.method()) && !valid_screen_write(headers, host) {
         return Err(ApiErrorCode::Forbidden);
     }

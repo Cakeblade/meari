@@ -6,24 +6,41 @@ use meari_core::policy::{ConflictOp, DownloadOp, SyncPlan};
 
 use super::conflict_copy;
 
+/// Outcome of applying a single planned local filesystem operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalResult {
-    Written { size: u64, mtime_ns: i64 },
+    /// A file or directory was written locally with the observed metadata.
+    Written {
+        /// File size in bytes (`0` for directories).
+        size: u64,
+        /// Modification timestamp in nanoseconds since the Unix epoch.
+        mtime_ns: i64,
+    },
+    /// A local deletion or rename completed without writing new content.
     Done,
+    /// The local entry changed before apply, so the operation was skipped.
     Changed,
+    /// Applying the local operation failed with an error message.
     Failed(String),
 }
 
+/// Outcome of resolving a conflict locally by renaming the local copy and downloading remote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictResult {
+    /// Result of renaming the local entry to its conflict copy name.
     pub rename: LocalResult,
+    /// Result of downloading the remote entry to the original path.
     pub download: LocalResult,
 }
 
+/// Collected outcomes of all local apply operations in a sync round.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
+    /// Results of planned downloads keyed by entry key.
     pub downloads: BTreeMap<EntryKey, LocalResult>,
+    /// Results of planned local deletions keyed by entry key.
     pub local_deletes: BTreeMap<EntryKey, LocalResult>,
+    /// Results of planned conflict resolutions keyed by entry key.
     pub conflicts: BTreeMap<EntryKey, ConflictResult>,
 }
 

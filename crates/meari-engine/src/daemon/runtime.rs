@@ -285,6 +285,7 @@ pub struct RuntimeConfig {
     /// Wall-clock time running ahead of monotonic time by more than this means the machine
     /// slept.
     pub resume_gap: Duration,
+    /// Thresholds for trash entry count and total bytes.
     pub trash_limits: TrashLimits,
     /// Enables bucket GC when set.
     pub gc: Option<GcSchedule>,
@@ -310,14 +311,19 @@ impl Default for RuntimeConfig {
 
 /// What every vault loop of one daemon shares.
 pub struct DaemonContext {
+    /// Core sync engine executing per-vault rounds.
     pub engine: Arc<SyncEngine>,
     /// The same state database as `engine.index`.
     pub inbox: Arc<dyn IssueInbox>,
+    /// Filesystem watcher event source for local changes.
     pub events: Arc<dyn EventSource>,
     /// Lock files live in `state_dir/locks`.
     pub state_dir: PathBuf,
+    /// Human-readable device name written into manifests and conflict copies.
     pub device_name: String,
+    /// Remote S3 endpoint and bucket identity.
     pub remote: RemoteIdentity,
+    /// Mass-change safety thresholds requiring user approval.
     pub safety_limits: SafetyThresholds,
     /// Transfer permits shared by every vault.
     pub transfers: TransferLimits,
@@ -329,6 +335,7 @@ pub struct DaemonContext {
     pub filter_cache: VaultFilterCache,
     /// Requests from outside the supervisor to disconnect a vault.
     pub removals: VaultRemovals,
+    /// Daemon scheduling, timeout, trash, and GC settings.
     pub config: RuntimeConfig,
 }
 
@@ -371,8 +378,10 @@ pub enum DaemonError {
     /// Another daemon holds this state folder's daemon lock.
     #[error("another meari daemon is running with this state folder")]
     AlreadyRunning,
+    /// Acquiring the daemon lock file failed with an I/O error.
     #[error("could not take the daemon lock: {0}")]
     Lock(io::Error),
+    /// Reading or updating the local state index failed.
     #[error("state database error: {0}")]
     Index(#[from] IndexError),
 }

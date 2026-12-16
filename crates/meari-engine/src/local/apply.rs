@@ -17,47 +17,75 @@ use super::scan::{ExcludeReason, ExcludedEntry};
 use super::system_time_ns;
 use super::temporary::{PREFIX, RANDOM_LENGTH, SUFFIX, is_generated_temporary_name};
 
+/// File metadata expected on disk before replacing, deleting, or renaming an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expected {
+    /// Expected file size in bytes.
     pub size: u64,
+    /// Expected modification timestamp in nanoseconds since the Unix epoch.
     pub mtime_ns: i64,
 }
 
+/// Whether a downloaded file should create a new path or replace an existing one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
+    /// Fail with [`WriteOutcome::Changed`] if an entry already exists at the target path.
     New,
+    /// Replace the existing file only if its metadata still matches [`Expected`].
     Replace(Expected),
 }
 
+/// Outcome of writing a downloaded file to the local vault.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteOutcome {
-    Written { size: u64, mtime_ns: i64 },
+    /// The file was verified and placed on disk with the observed metadata.
+    Written {
+        /// Written file size in bytes.
+        size: u64,
+        /// Observed modification timestamp in nanoseconds since the Unix epoch.
+        mtime_ns: i64,
+    },
+    /// The target path changed concurrently before placement, so the write was aborted.
     Changed,
 }
 
+/// Outcome of a local delete, rename, or directory operation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// The operation succeeded (or the target was already in the desired state).
     Done,
+    /// The local entry changed concurrently, so the operation was skipped.
     Changed,
 }
 
+/// Errors returned while applying a planned change to the local filesystem.
 #[derive(Debug, Error)]
 pub enum ApplyError {
+    /// A filesystem operation failed with an I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+    /// The downloaded stream's hash did not match the expected content hash.
     #[error("downloaded content does not match the expected hash")]
     HashMismatch,
+    /// An entry key component was invalid or unsafe to map to a local path.
     #[error("invalid entry key component: {0:?}")]
     InvalidKey(String),
+    /// The operation was aborted by a cancellation token.
     #[error("download cancelled")]
     Cancelled,
 }
 
+/// Parameters for downloading and placing a single remote file locally.
 pub struct Download<'a> {
+    /// Relative entry key of the destination file.
     pub key: &'a EntryKey,
+    /// Streaming response body containing the blob bytes.
     pub body: ByteStream,
+    /// Expected tagged content hash used to verify the stream.
     pub expected_hash: &'a TaggedHash,
+    /// Remote modification timestamp in nanoseconds to apply after placement.
     pub remote_mtime_ns: i64,
+    /// Placement precondition guarding against concurrent local edits.
     pub placement: Placement,
 }
 
@@ -73,6 +101,7 @@ impl std::fmt::Debug for Download<'_> {
     }
 }
 
+/// Streams, verifies, and atomically places a downloaded file under `root`.
 pub async fn write_file(
     root: &Path,
     download: Download<'_>,
@@ -81,6 +110,7 @@ pub async fn write_file(
     write_file_cancellable(root, download, hasher, &CancellationToken::new()).await
 }
 
+/// Streams, verifies, and atomically places a downloaded file, aborting if `cancel` fires.
 pub async fn write_file_cancellable(
     root: &Path,
     download: Download<'_>,
@@ -243,6 +273,7 @@ fn place_temporary(
     }
 }
 
+/// Deletes the local file at `key` if its metadata still matches `expected`.
 pub async fn delete_file(
     root: &Path,
     key: &EntryKey,
@@ -323,6 +354,7 @@ pub(super) fn remove_temporary_file(root: &Path, key: &EntryKey) -> Result<bool,
     Ok(true)
 }
 
+/// Renames the local entry at `key` to `copy_name` in the same folder if `expected` matches.
 pub async fn rename_to_copy(
     root: &Path,
     key: &EntryKey,
@@ -398,6 +430,7 @@ fn rename_without_link(
     }
 }
 
+/// Creates the directory at `key` if all parent segments are existing directories.
 pub async fn create_dir(root: &Path, key: &EntryKey) -> Result<Outcome, ApplyError> {
     let path = key_to_path(root, key)?;
     let root = root.to_owned();
@@ -424,6 +457,7 @@ fn create_directory(root: &Path, path: &Path) -> Result<Outcome, ApplyError> {
     }
 }
 
+/// Removes the directory at `key` only if it exists and is empty.
 pub async fn remove_dir_if_empty(root: &Path, key: &EntryKey) -> Result<Outcome, ApplyError> {
     let path = key_to_path(root, key)?;
     let root = root.to_owned();
