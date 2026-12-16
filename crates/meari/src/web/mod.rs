@@ -18,6 +18,7 @@ mod api;
 mod browse;
 mod browse_pages;
 mod errors;
+mod exclusion_pages;
 mod exclusions;
 mod extract;
 mod guard;
@@ -71,6 +72,24 @@ pub fn router(context: WebContext) -> Router {
     });
 
     let routes: Router = Router::new()
+        .merge(api_routes())
+        .merge(screen_routes())
+        .route("/assets/htmx.min.js", get(pages::htmx))
+        .route("/assets/meari.css", get(pages::stylesheet))
+        .fallback(errors::not_found)
+        .method_not_allowed_fallback(errors::method_not_allowed)
+        .layer(DefaultBodyLimit::max(extract::MAX_BODY_BYTES))
+        .with_state(Arc::clone(&state));
+
+    // Wrap the inner router as a service so the guards run before its path and method dispatch.
+    Router::new()
+        .fallback_service(routes)
+        .layer(from_fn_with_state(state, guard::check_request))
+        .layer(map_response(guard::secure_response))
+}
+
+fn api_routes() -> Router<Arc<WebState>> {
+    Router::new()
         .route("/api/v1/session/code", post(api::issue_code))
         .route(SHUTDOWN_PATH, post(api::shutdown))
         .route(
@@ -125,6 +144,10 @@ pub fn router(context: WebContext) -> Router {
             get(vaults::list_remote).head(errors::method_not_allowed),
         )
         .route("/api/v1/vaults/{vault_id}", delete(vaults::disconnect))
+}
+
+fn screen_routes() -> Router<Arc<WebState>> {
+    Router::new()
         .route(LOGIN_PATH, get(pages::login))
         .route("/logout", post(pages::logout))
         .route("/", get(pages::home))
@@ -147,18 +170,22 @@ pub fn router(context: WebContext) -> Router {
             "/vaults/{vault_id}/trash/restore",
             post(browse_pages::restore),
         )
-        .route("/assets/htmx.min.js", get(pages::htmx))
-        .route("/assets/meari.css", get(pages::stylesheet))
-        .fallback(errors::not_found)
-        .method_not_allowed_fallback(errors::method_not_allowed)
-        .layer(DefaultBodyLimit::max(extract::MAX_BODY_BYTES))
-        .with_state(Arc::clone(&state));
-
-    // Wrap the inner router as a service so the guards run before its path and method dispatch.
-    Router::new()
-        .fallback_service(routes)
-        .layer(from_fn_with_state(state, guard::check_request))
-        .layer(map_response(guard::secure_response))
+        .route(
+            "/vaults/{vault_id}/exclusions",
+            get(exclusion_pages::exclusions).head(errors::method_not_allowed),
+        )
+        .route(
+            "/vaults/{vault_id}/exclusions/add",
+            post(exclusion_pages::add),
+        )
+        .route(
+            "/vaults/{vault_id}/exclusions/remove",
+            post(exclusion_pages::remove),
+        )
+        .route(
+            "/vaults/{vault_id}/exclusions/default-filter",
+            post(exclusion_pages::default_filter),
+        )
 }
 
 struct WebState {

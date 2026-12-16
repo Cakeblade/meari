@@ -1,0 +1,35 @@
+<section id="exclusion-rules">
+  <h2>User exclusion rules ({{ rules.len() }} / {{ max_rules }})</h2>
+  <p>Use <code>/</code> separators. A leading <code>/</code> anchors a single name to the vault root; without it, a single name matches at any depth. Use <code>*</code> within a segment. Matching is ASCII case-insensitive. <code>**</code> and leading <code>!</code> are not allowed. Up to {{ max_rules }} rules per vault, 512 bytes per rule. Existing local and remote files at excluded paths are kept.</p>
+  <form class="connect-form" hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/add" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
+    <label>Pattern <input name="pattern" required></label>
+    <button type="submit">Add rule</button>
+  </form>
+  {% if rules.is_empty() %}
+  <p>No user exclusion rules.</p>
+  {% else %}
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Pattern</th>
+          <th scope="col">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for rule in rules %}
+        <tr>
+          <td>{{ rule }}</td>
+          <td>
+            <form hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/remove" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
+              <input type="hidden" name="pattern" value="{{ rule }}">
+              <button type="submit">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>

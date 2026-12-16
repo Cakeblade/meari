@@ -10,8 +10,9 @@ use meari_core::api::{
     ApiErrorCode, ConnectVaultRequest, InboxAction, RemoteVaultDto, ResolveIssueRequest,
     VaultStatusDto,
 };
+use meari_core::builtin::ExclusionRule;
 use meari_core::index::{InboxIssue, VaultState};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::rules;
 use crate::timestamp::format_utc_minute;
@@ -75,6 +76,8 @@ struct RemoteVaultDeviceFragment {
 pub(super) struct ConnectVaultForm {
     vault_id: String,
     local_path: String,
+    #[serde(default, deserialize_with = "deserialize_checkbox")]
+    no_default_filter: bool,
 }
 
 impl From<ConnectVaultForm> for ConnectVaultRequest {
@@ -82,8 +85,21 @@ impl From<ConnectVaultForm> for ConnectVaultRequest {
         Self {
             vault_id: form.vault_id,
             local_path: form.local_path,
-            use_default_filter: true,
+            use_default_filter: !form.no_default_filter,
         }
+    }
+}
+
+fn deserialize_checkbox<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match String::deserialize(deserializer)?.as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid checkbox value: {other}"
+        ))),
     }
 }
 
@@ -132,9 +148,12 @@ async fn resolve_issue_row(
 ) -> Result<IssueRowFragment, ApiFailure> {
     inbox::resolve_issue(Arc::clone(&state), issue_id, action).await?;
     let issue = inbox::load_issue(state, issue_id).await?;
-    Ok(IssueRowFragment {
-        issue: IssueRow::from(issue),
-    })
+    let mut row = IssueRow::from(issue);
+    if action == InboxAction::ExcludePath && row.status == "Open" {
+        row.status = "Exclusion added; re-evaluating";
+        row.actions.clear();
+    }
+    Ok(IssueRowFragment { issue: row })
 }
 
 pub(super) async fn vaults(State(state): State<Arc<WebState>>, headers: HeaderMap) -> Response {
@@ -336,7 +355,7 @@ impl From<InboxIssue> for IssueRow {
     fn from(issue: InboxIssue) -> Self {
         let actions = rules::available_actions(&issue)
             .into_iter()
-            .filter_map(IssueForm::for_action)
+            .filter_map(|action| IssueForm::for_action(action, &issue))
             .collect();
         let status = match issue.resolution {
             Some(resolution) => rules::resolution_name(resolution),
@@ -359,17 +378,29 @@ impl From<InboxIssue> for IssueRow {
 struct IssueForm {
     value: &'static str,
     label: &'static str,
+    confirm: Option<String>,
 }
 
 impl IssueForm {
-    fn for_action(action: InboxAction) -> Option<Self> {
-        let (value, label) = match action {
-            InboxAction::ApproveSync => ("approve_sync", "Approve sync"),
-            InboxAction::ApproveGc => ("approve_gc", "Empty trash"),
-            InboxAction::Acknowledge => ("acknowledge", "Acknowledge"),
-            InboxAction::ExcludePath => return None,
+    fn for_action(action: InboxAction, issue: &InboxIssue) -> Option<Self> {
+        let (value, label, confirm) = match action {
+            InboxAction::ApproveSync => ("approve_sync", "Approve sync", None),
+            InboxAction::ApproveGc => ("approve_gc", "Empty trash", None),
+            InboxAction::Acknowledge => ("acknowledge", "Acknowledge", None),
+            InboxAction::ExcludePath => {
+                let rule = ExclusionRule::from_exact_path(&issue.target_path).ok()?;
+                let confirm = format!(
+                    "Exclude \"{}\" and its descendants from syncing on this device? Existing files at the excluded path are kept. Other changes may sync.",
+                    rule.as_str()
+                );
+                ("exclude_path", "Exclude path", Some(confirm))
+            }
         };
-        Some(Self { value, label })
+        Some(Self {
+            value,
+            label,
+            confirm,
+        })
     }
 }
 

@@ -4,6 +4,7 @@
   <td>
     <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/browse">Browse</a>
     <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/trash">Trash</a>
+    <a href="/vaults/{{ vault.vault_id|urlencode_strict }}/exclusions">Exclusions</a>
   </td>
   <td>
     <form hx-post="/vaults/{{ vault.vault_id|urlencode_strict }}/disconnect" hx-target="#vault-{{ vault.vault_id }}" hx-swap="outerHTML" hx-confirm="Disconnect {{ vault.vault_id }} from this device? Its folder and the remote are kept." hx-disabled-elt="find button">

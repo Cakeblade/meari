@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}Exclusions — {{ vault_id }}{% endblock %}
+
+{% block content %}
+<h1>Exclusions for {{ vault_id }}</h1>
+<nav class="breadcrumb">
+  <a href="/vaults">Vaults</a>
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">Browse</a>
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/trash">Trash</a>
+</nav>
+{% include "exclusion_default_filter.html" %}
+{% include "exclusion_rules.html" %}
+{% endblock %}

@@ -8,7 +8,7 @@
   <td>{{ issue.status }}</td>
   <td>
     {% for action in issue.actions %}
-    <form hx-post="/inbox/{{ issue.id }}/resolve" hx-target="#issue-{{ issue.id }}" hx-swap="outerHTML">
+    <form hx-post="/inbox/{{ issue.id }}/resolve" hx-target="#issue-{{ issue.id }}" hx-swap="outerHTML" hx-sync="#issue-{{ issue.id }}:drop" hx-disabled-elt="find button"{% if let Some(confirm) = action.confirm %} hx-confirm="{{ confirm }}"{% endif %}>
       <input type="hidden" name="action" value="{{ action.value }}">
       <button type="submit">{{ action.label }}</button>
     </form>

@@ -1,10 +1,13 @@
 <td id="device-{{ vault_id }}">
   {% if let Some(path) = local_path %}
-  {{ path }} <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">Browse</a>
+  {{ path }}
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">Browse</a>
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/exclusions">Exclusions</a>
   {% else %}
   <form class="connect-form" hx-post="/remote-vaults/connect" hx-target="#device-{{ vault_id }}" hx-swap="outerHTML">
     <input type="hidden" name="vault_id" value="{{ vault_id }}">
     <label>Absolute local path <input name="local_path" required></label>
+    <label><input type="checkbox" name="no_default_filter" value="true"> Disable default filter</label>
     <button type="submit">Connect</button>
   </form>
   {% endif %}

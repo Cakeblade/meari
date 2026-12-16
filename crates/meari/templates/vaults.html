@@ -22,10 +22,10 @@
   </table>
 </div>
 <h2>Connect a vault</h2>
-<p>The default filter is always enabled.</p>
 <form class="connect-form" hx-post="/vaults" hx-target="#vaults" hx-swap="beforeend">
   <label>Vault ID <input name="vault_id" required></label>
   <label>Absolute local path <input name="local_path" required></label>
+  <label><input type="checkbox" name="no_default_filter" value="true"> Disable default filter</label>
   <button type="submit">Connect</button>
 </form>
 {% endblock %}

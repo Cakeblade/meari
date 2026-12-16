@@ -1,4 +1,4 @@
-# Meari 사용 안내 (M6-d 기준: 웹 대시보드, Windows 트레이, 원격 정리, 원격 볼트 목록과 해제, 설정 파일, 설치 등록)
+# Meari 사용 안내 (M7 기준: 웹 대시보드, Windows 트레이, 원격 정리, 볼트 관리, 설정·설치, 사용자 제외 규칙)
 
 `meari` 명령줄 하나로 볼트를 등록하고, 한 번 동기화하거나, 데몬으로 계속 동기화한다. 데몬이 돌 때는 브라우저 대시보드로 이슈를 결재하고, 볼트를 둘러보고, 원격 휴지통에서 되살린다. 이 문서는 사용자용이다. 설계 규칙은 [modules/daemon/interface.md](./modules/daemon/interface.md)에 있다.
 
@@ -20,7 +20,7 @@ meari setup
 ### 설정 파일 `config.toml`
 `meari setup`이 만든 파일에 주석으로 예시가 있다. 키와 형식은 [data-spec.md](./data-spec.md) §5에 있다.
 - **우선순위:** 키마다 명령 인자 > 환경 변수 > `config.toml` > 기본값. 빈 환경 변수는 없는 것으로 본다. 접근 키는 환경 변수 둘이 다 있으면 환경 변수, 없으면 `credentials`다(하나만 있으면 오류).
-- **데몬 설정**(`[daemon]`, `[trash]`, `[gc]`)은 데몬을 다시 띄워야 적용된다. 모르는 키나 잘못된 값이 있으면 그 파일을 쓰는 명령은 시작하지 않고 경로와 줄을 알린다. `status`, `inbox`, `vault list`, `vault remove`, `dashboard`는 설정 파일을 읽지 않으므로 파일이 깨져도 동작한다.
+- **데몬 설정**(`[daemon]`, `[trash]`, `[gc]`)은 데몬을 다시 띄워야 적용된다. 모르는 키나 잘못된 값이 있으면 그 파일을 쓰는 명령은 시작하지 않고 경로와 줄을 알린다. `status`, `inbox`, `vault list`, `vault exclude`, `vault remove`, `dashboard`는 설정 파일을 읽지 않으므로 파일이 깨져도 동작한다.
 - **`daemon.log_file`:** 상대 경로는 상태 폴더 기준이다. 트레이가 띄운 데몬은 늘 `<상태 폴더>\daemon.log`에 쓴다(트레이가 `--log-file`을 인자로 주므로 이 키보다 앞선다).
 - 메모장으로 저장할 때는 "UTF-8"(BOM 없음)으로 저장한다.
 
@@ -44,9 +44,11 @@ meari setup
 | `meari config` | 키마다 지금 쓰일 값과 출처(§1) |
 | `meari install` | 로그온 자동 시작과 알림 출처를 등록한다(Windows 레지스트리, Linux systemd 사용자 유닛, §6) |
 | `meari uninstall` | `meari install`이 쓴 것만 지운다(§6) |
-| `meari vault add <id> <폴더> [--endpoint] [--bucket]` | 폴더를 볼트로 등록한다. id는 `a-z 0-9 _ -` 1~64자 |
+| `meari vault add <id> <폴더> [--endpoint] [--bucket] [--no-default-filter]` | 폴더를 볼트로 등록한다. id는 `a-z 0-9 _ -` 1~64자. `--no-default-filter`로 기본 내장 필터를 끄고 등록한다 |
 | `meari vault list` | 등록된 볼트 |
 | `meari vault remote` | 버킷에 있는 볼트(id, 마지막 변경 UTC, 장부 크기, 이 기기 폴더 또는 `-`). 데몬 없이 원격을 바로 읽는다 |
+| `meari vault exclude <id>` | 볼트의 기본 필터 켜짐/꺼짐과 사용자 제외 규칙 목록을 보인다(원격 설정 불필요) |
+| `meari vault exclude <id> add <규칙>` · `remove <규칙>` · `default-filter <on\|off>` | 볼트별 제외 규칙을 추가·삭제하거나 기본 필터를 켜고 끈다. 와일드카드는 셸 확장을 막도록 따옴표로 감싼다(예: `meari vault exclude papers add "*.log"`). `-`로 시작하는 id·규칙은 `--` 뒤에 쓴다 |
 | `meari vault remove <id>` | 이 기기에서 볼트 연결을 끊는다. 볼트 폴더와 원격은 그대로 둔다(§4 "볼트 해제") |
 | `meari sync <id> [--accept <토큰>]` | 한 번 동기화한다 |
 | `meari daemon [--poll-interval <초>] [--debounce <초>] [--log-file <경로> [--log-max-size <크기>]] [--http-port <포트>] [GC 인자]` | 등록된 모든 볼트를 계속 동기화하고, `127.0.0.1:<포트>`(기본 47700)에 대시보드와 로컬 API를 연다(§5). 하루 한 번 원격 정리도 한다(§4 "원격 정리") |
@@ -54,6 +56,7 @@ meari setup
 | `meari status` | 데몬이 켜져 있는지, 볼트마다 상태·마지막 동기화·마지막 오류·감시 오류·열린 이슈 수 |
 | `meari inbox [--all]` | 열린 이슈(`--all`이면 닫힌 것까지) |
 | `meari inbox approve <번호>` | 보류된 변경을 결재하거나, 휴지통 한도 이슈면 휴지통을 비운다(데몬이 켜져 있을 때) |
+| `meari inbox exclude <번호>` | 대량 생성·대량 업로드 보류 이슈의 대상 경로를 그 볼트의 제외 규칙에 추가한다(§4 "제외 규칙") |
 | `meari inbox ack <번호>` | 충돌 사본·휴지통 한도·막힘 이슈를 확인 처리한다 |
 | `meari trash list <id> [--dir <폴더>] [--limit <개수>]` | 원격 휴지통(최근에 지운 것부터, 기본 200개, 최대 1,000개) |
 | `meari trash restore <id> <경로>... [--deleted-at <ms>]` | 휴지통에서 되살린다(§4) |
@@ -72,7 +75,7 @@ meari setup
 - **실패:** 네트워크 오류는 5초부터 두 배씩 최대 5분 간격으로 다시 시도한다. 인증 실패·원격 불일치·볼트 폴더 없음은 10분마다 다시 확인한다. 이유는 `meari status`의 `last error`에 보인다.
 - **계속 바뀌는 파일:** 업로드 도중 바뀌는 파일(쓰는 중인 로그 등)은 잠시 빼 두고 나머지를 먼저 올린다. 30초부터 최대 5분까지 기다렸다 다시 시도한다.
 - **로그:**
-  - **출력과 수준:** 기본은 stderr이고 수준은 `info`다. `--log-file`이면 그 파일에 이어 쓴다. 시작하지 못하거나 오류로 멈춘 이유도 그 파일에 남는다.
+  - **출력과 수준:** 기본은 stderr이고 수준은 `info`다. stderr가 터미널이 아니면(systemd journal·파이프 등) ANSI 색 코드를 자동으로 끈다. `--log-file`이면 그 파일에 이어 쓴다. 시작하지 못하거나 오류로 멈춘 이유도 그 파일에 남는다.
   - **회전:** 로그 파일이 10 MiB를 넘으면 `<파일>.1`로 밀고 새로 쓴다. 옛 파일은 `.1`(가장 최근)~`.3` 셋만 남는다. 한도는 `--log-max-size <크기>`(1 KiB 이상, `--log-file`과 함께)로 바꾼다. 로그 보기 프로그램이 파일을 쥐고 있어 회전하지 못하면 같은 파일에 계속 쓰고 조금 뒤 다시 시도한다(로그를 잃지 않는다).
   - **저장소 재시도:** 저장소 클라이언트가 요청을 다시 시도할 때마다 남기는 기록은 `warn` 이상만 보인다.
   - **원격 확인 실패:** 원격 확인이 처음 실패하면 warn 한 줄, 다시 되면 info 한 줄만 남는다.
@@ -89,8 +92,21 @@ meari setup
 - **결재 순서:**
   1. `meari inbox`로 내용을 본다.
   2. `meari inbox approve <번호>`나 대시보드의 `Approve sync`로 결재한다. 데몬이 몇 초 안에 그 계획대로 실행한다. 이슈는 그 실행이 끝나야 닫힌다(대시보드는 새로 고쳐야 보인다).
-  3. 결재 전에 파일이 또 바뀌어 계획이 달라지면, 옛 이슈는 "replaced by #새번호"로 닫히고 새 이슈가 생긴다. 사람이 본 계획만 실행된다.
-- **데몬이 꺼져 있을 때:** `inbox approve`는 결재를 기록하지 않는다. 며칠 뒤 데몬을 켰을 때 갑자기 실행되지 않게 하려는 것이다. 대신 안내하는 `meari sync <id> --accept <토큰>`을 직접 실행한다.
+  3. 대량 생성·대량 업로드 보류이고 원인이 되는 경로가 명확하면(`meari inbox`에 안내가 나오고 대시보드에 `Exclude path` 버튼이 보임), `meari inbox exclude <번호>`나 대시보드의 `Exclude path`로 그 경로를 바로 제외 규칙에 넣을 수 있다(대량 삭제 보류나 복합 보류에는 나오지 않는다). 데몬이 돌고 있으면 즉시 라운드를 다시 실행해 보류가 풀리고, 꺼져 있으면 다음 동기화 때 반영된다.
+  4. 결재 전에 파일이 또 바뀌어 계획이 달라지면, 옛 이슈는 "replaced by #새번호"로 닫히고 새 이슈가 생긴다. 사람이 본 계획만 실행된다.
+- **데몬이 꺼져 있을 때:** `inbox approve`는 결재를 기록하지 않는다. 며칠 뒤 데몬을 켰을 때 갑자기 실행되지 않게 하려는 것이다. 대신 안내하는 `meari sync <id> --accept <토큰>`을 직접 실행한다. 반대로 `inbox exclude`와 `vault exclude` 쓰기는 데몬이 꺼져 있어도 상태 DB에 바로 기록한다.
+- **제외 규칙과 기본 내장 필터:** 볼트마다 이 기기 전용 사용자 제외 규칙과 기본 내장 필터 켜짐/꺼짐을 설정할 수 있다(기기별 로컬 설정이며 원격으로 동기화되지 않고, 볼트를 해제하면 함께 지워진다).
+  - **규칙 문법:** 경로 구분자는 늘 `/`다(`\`, `**`, 선행 `!`, `.`·`..`, 제어 문자는 거부).
+    - 단일 이름(`*.log`, `build_out`): 볼트 안 모든 깊이에서 일치한다.
+    - 선행 `/`가 붙은 단일 이름(`/build_out`): 볼트 루트 직속 항목만 일치한다.
+    - 다중 구간(`project/build_out`, `docs/*.tmp`): 볼트 루트 기준 상대 경로로 일치한다(앞 `/`는 생략 정규화).
+    - `*`는 한 경로 구간 안에서만 일치하며, 비교는 ASCII 대소문자를 무시한다. 볼트당 최대 500개, 규칙당 최대 512바이트다.
+  - **동작과 안전:**
+    - 이미 동기화된 경로를 제외해도 로컬 파일과 원격 파일은 지우지 않고 그대로 둔다.
+    - 제외 규칙을 제거하면 그 경로가 다시 동기화에 합류한다. 제외된 동안 양쪽이 바뀌지 않았으면 충돌 없이 이어지고, 변경·삭제가 있었으면 일반 3-Way 규칙(충돌 시 사본 분리 등)으로 재판정한다.
+    - 이미 진행 중인 라운드는 시작할 때 읽은 필터로 마무리하고, 바뀐 규칙은 직후 즉시 깨운 다음 라운드부터 적용된다.
+  - **기본 내장 필터 끄기:** `meari vault add <id> <폴더> --no-default-filter`, `meari vault exclude <id> default-filter off`, 또는 대시보드에서 끌 수 있다. 기본 필터를 끄면 `.git`, `node_modules`, 오피스·OS 임시 파일까지 동기화 대상이 될 수 있다(엔진 전용 임시 파일 `.meari-*.tmp`는 안전을 위해 계속 제외된다).
+  - **첫 동기화부터 제외하기:** 대시보드에서 볼트를 연결하면 데몬이 몇 초 안에 첫 라운드를 시작한다. 최초 동기화 전에 반드시 제외해야 할 폴더가 있다면 데몬을 끈 상태에서 `meari vault add`와 `meari vault exclude <id> add …`를 마친 뒤 데몬을 띄우기를 권한다.
 - **막힌 파일 (`blocked`):** 사용자가 고쳐야만 동기화되는 파일은 경로마다 이슈가 된다. 이슈의 설명이 이유와 고칠 방법을 말한다.
   - **이 기기에서 쓸 수 없는 이름:** 다른 기기에서 만든 `a:b.txt`(Windows에서 `:` 금지) 같은 이름이다. 만든 기기에서 이름을 바꾸면 풀린다. 잘못된 이름의 폴더는 그 폴더 하나로 잡힌다.
   - **대소문자만 다른 이름:** `Notes.txt`와 `notes.txt`가 한 폴더에 있으면 Windows에서는 둘 다 받지 않는다. 하나의 이름을 바꾸면 풀린다.
@@ -132,10 +148,11 @@ meari setup
 ## 5. 웹 대시보드와 로컬 API
 - **열기:** 데몬이 도는 기기에서 `meari dashboard`를 실행한다. 데몬에게 60초짜리 일회용 로그인 주소를 받아 기본 브라우저로 연다. 주소는 터미널에 찍지 않는다. 브라우저가 열리지 않으면 `meari dashboard --no-open`으로 주소를 받아 직접 연다. 한 주소로는 한 번만 로그인된다.
 - **화면:**
-  - 홈: 볼트 상태와 열린 이슈(결재·확인 버튼)
+  - 홈: 볼트 상태와 열린 이슈(결재·확인·보류 경로 제외 버튼)
   - Inbox: 닫힌 것까지 모든 이슈
-  - Vaults: 볼트 목록, 연결(절대 경로, 기본 필터), 해제(`Disconnect`, 확인 창)
-  - Remote vaults: 버킷의 볼트와 이 기기에 없는 볼트의 연결 폼
+  - Vaults: 볼트 목록(`Browse`·`Trash`·`Exclusions` 링크), 연결(절대 경로, 선택 `Disable default filter` 체크박스), 해제(`Disconnect`, 확인 창)
+  - Exclusions(`/vaults/<id>/exclusions`): 볼트별 기본 내장 필터 토글과 사용자 제외 규칙 추가·삭제(단, 내장 HTMX 2.0.11의 폼 인코딩 특성상 정확히 `[object Object]`라는 리터럴 문자열 규칙은 대시보드 대신 CLI `meari vault exclude`로 다룬다)
+  - Remote vaults: 버킷의 볼트와 이 기기에 없는 볼트의 연결 폼(선택 `Disable default filter` 체크박스)
   - Browse: 고전 FTP 목록(`Index of`)
   - Search: 이름 검색
   - Trash: 원격 휴지통에서 골라 되살리기
@@ -163,7 +180,7 @@ meari setup
 meari install                       # ~/.config/systemd/user/meari.service를 쓴다
 systemctl --user daemon-reload
 systemctl --user enable --now meari
-journalctl --user -u meari -f      # 로그
+journalctl --user -u meari -f      # 로그 (비터미널 stderr는 ANSI 색 자동 꺼짐)
 loginctl enable-linger "$USER"     # 로그인하지 않아도 돌게 하려면
 ```
 - 유닛에는 지금 `meari`의 경로, 기본값이 아닌 상태 폴더(`--state-dir`, `MEARI_STATE_DIR`), 아래 할당기 설정이 들어간다. 비밀값은 넣지 않는다. 설정은 상태 폴더의 `config.toml`·`credentials`에서 읽는다(§1).
