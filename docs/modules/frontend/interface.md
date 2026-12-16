@@ -462,7 +462,9 @@
 | `/vaults/{vault_id}/trash/restore` | POST | 고른 항목 → 항목별 결과 조각 |
 | `/settings` | GET | 원격 저장소(R2/S3) 및 기기 설정 화면(`.head(method_not_allowed)`). Setup-only 모드에서는 초기 연동 3단계 가이드와 함께 표시하고, Active 모드에서는 현재 파일 값(Secret Access Key 제외)과 환경변수 덮어쓰기 경고를 표시한다 |
 | `/settings/test` | POST | 폼 값으로 연결 검증(`open_store` + `list("vaults/")`, 15초 시한·종료 취소 연동) → 결과 조각. 파일을 쓰지 않으며 비밀 키는 오류 문구에서 `[redacted]` 마스킹한다 |
-| `/settings` | POST | 검증 + 연결 확인 + `config.toml`·`credentials` 원자적 저장(Unix `0o600`, `state_outside_vault` 검사). Setup-only 모드에서는 저장 직후 유효 설정을 다시 해석해 감독자를 1회 활성화하고 `HX-Redirect: /vaults`를 반환한다. Active 모드에서는 파일만 갱신하고 재시작 안내 조각을 반환한다 |
+| `/settings` | POST | 검증 + 연결 확인 + `config.toml`·`credentials` 원자적 저장(Unix `0o600`, `state_outside_vault` 검사). Setup-only 모드에서는 저장 직후 유효 설정을 다시 해석해 감독자를 1회 활성화하고, 활성화된 유효 S3 설정이 방금 연결 확인한 대상과 같으며 버킷에 기존 원격 볼트(`parse_manifest_object_key`)가 1개 이상 있으면 `HX-Redirect: /remote-vaults`, 그 밖에는 `HX-Redirect: /vaults`를 반환한다. Active 모드에서는 파일만 갱신하고 재시작 안내 조각을 반환한다 |
+| `/settings/export` | POST | Active 모드 전용(Setup-only에서는 `503`). 디스크에 저장된 `config.toml`·`credentials`의 원격 설정(`device_name`·`allow_http` 제외)을 자동 생성 12자 60비트 확인 키(`XXXX-XXXX-XXXX`, 알파벳 `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`) + `PBKDF2-HMAC-SHA256`(600,000회) + `AES-256-GCM`(AAD `meari-setup:v1`)으로 암호화해 `meari-setup:v1:<base64url_nopad>` 코드와 확인 키 조각을 반환한다(JS 복사 버튼 없이 읽기 전용 입력·텍스트영역 사용) |
+| `/settings/import` | POST | Setup-only와 Active 모두 허용. 새 기기의 `device_name`, 암호화 코드(`bundle`), 확인 키(`passphrase`)를 받아 구문·길이(`<= 4096`자)·버전(`1`)·확인 키(정규화 12자) 선검증 후 복호화하고, `POST /settings`와 동일한 검증·연결 확인·원자적 저장(기존 `allow_http` 보존, 번들의 비어 있지 않은 `secret_access_key` 필수)·활성화 및 조건부 `/remote-vaults`·`/vaults` 리다이렉트를 수행한다. 복호화·구문 실패는 단일 `400` 오류 조각으로 통일한다 |
 | `/login?code=` | GET | 세션 시작 → Active 모드에서는 `303 /`, Setup-only 모드에서는 `303 /settings` |
 | `/logout` | POST | 세션 끝 → `HX-Redirect: /` |
 | `/assets/htmx.min.js`, `/assets/meari.css`, `/assets/favicon.svg` | GET | 내장 정적 파일. 세션 없이 받는다 |
@@ -470,14 +472,14 @@
 * 화면 처리기는 JSON API와 같은 공용 함수와 같은 규칙을 쓴다. 다른 것은 표현(HTML)뿐이다.
 * **Setup-only 모드 격리:**
   * JSON API는 `POST /api/v1/session/code`, `POST /api/v1/shutdown`, `GET /api/v1/status`만 허용한다. 그 밖의 `/api/v1/*`는 토큰 인증과 경로·메서드 판정 뒤 전용 문구와 함께 `503 unavailable`을 반환한다.
-  * 화면 경로는 `/login`, `/logout`, `/assets/*`, `/settings`, `/settings/test`만 허용한다. 그 밖의 화면 `GET` 요청은 일반 요청이면 `303 /settings`, HTMX 요청(`HX-Request: true`)이면 `200` + `HX-Redirect: /settings`를 반환한다. 그 밖의 화면 `POST` 요청은 `503` 오류 조각을 반환한다.
+  * 화면 경로는 `/login`, `/logout`, `/assets/*`, `/settings`, `/settings/test`, `/settings/import`만 허용한다(`/settings/export`는 Active 전용으로 `503`). 그 밖의 화면 `GET` 요청은 일반 요청이면 `303 /settings`, HTMX 요청(`HX-Request: true`)이면 `200` + `HX-Redirect: /settings`를 반환한다. 그 밖의 화면 `POST` 요청은 `503` 오류 조각을 반환한다.
 * **`/settings` 보안 규칙:**
   * `secret_access_key`는 write-only다. `GET /settings` HTML과 오류·로그 어디에도 평문을 노출하지 않는다.
   * 빈 `secret_access_key`로 기존 키를 유지하는 것은 기존 `credentials` 파일이 있고, 공백 제거(`.trim()`) 후 `endpoint`와 `access_key_id`가 모두 기존 파일 값과 일치할 때만 허용한다. 둘 중 하나라도 다르면 `400`으로 재입력을 요구한다.
   * 데몬 자신의 루프백 주소(`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`)를 엔드포인트로 넣으면 즉시 `400`으로 거부한다.
   * `https://*.r2.cloudflarestorage.com/<비어 있지 않은 경로>`처럼 R2 엔드포인트에 버킷 경로를 붙인 입력은 `400`으로 거부하고 버킷 이름을 빼도록 안내한다.
   * 웹 UI에는 `allow_http` 입력을 노출하지 않고 기존 `config.toml`의 값(`unwrap_or(false)`)만 보존한다.
-  * 동시 `POST /settings`·`POST /settings/test`는 `Semaphore(1)`로 직렬화한다.
+  * 동시 `POST /settings`·`POST /settings/test`·`POST /settings/export`·`POST /settings/import`는 `Semaphore(1)`로 직렬화하며 대기 중 데몬 종료 신호가 오면 즉시 `503`으로 빠져나온다.
 * M6 화면(원격 볼트 목록, 그 연결 폼의 경로와 결과 조각, 해제 버튼)의 표식은 M6-b 설계에서 §③에 더한다.
 * 모든 화면은 공통 왼쪽 사이드바(연결된 볼트 목록·상태, `/inbox`, `/vaults`, `/remote-vaults`, `/settings`, 하단 `세션 종료` 버튼)를 가진다. 볼트 내부 화면(`/`, `/vaults/{id}/browse`, `/vaults/{id}/search`, `/vaults/{id}/trash`, `/vaults/{id}/exclusions`)은 공통 볼트 헤더(볼트명·상태·로컬 경로·`파일`/`휴지통`/`제외 규칙` 서브탭)를 공유한다.
 

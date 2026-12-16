@@ -21,6 +21,7 @@ use meari_core::api::{
     SessionCodeResponse, TOKEN_FILE, TOKEN_HEADER,
 };
 use meari_core::index::{RemoteIdentity, StateIndex as _};
+use meari_engine::daemon::runtime::RuntimeConfig;
 use meari_engine::lock::daemon_running;
 use meari_storage::memory::InMemoryObjectStore;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -31,9 +32,9 @@ use cli_support::{
     Device, TestResult as CliTestResult, eventually as cli_eventually, remote_files,
 };
 use web_support::{
-    Failure, HOST, PORT, Point, SetupWeb, TestResult, Web, api, check_fragment, check_frame,
-    expect_error, form_body, header_value, json, read_page, request, session as session_headers,
-    with_body, write as write_headers,
+    Failure, HOST, PORT, Point, SetupWeb, TestResult, Web, api, attribute_values, check_fragment,
+    check_frame, expect_error, form_body, header_value, json, read_page, request, section,
+    session as session_headers, with_body, write as write_headers,
 };
 
 fn htmx_get_headers(id: &str) -> Vec<(&'static str, String)> {
@@ -804,5 +805,307 @@ async fn allow_setup_daemon_shuts_down_cleanly_without_activation() -> CliTestRe
     assert!(!device.state_dir().join(DISCOVERY_FILE).exists());
     assert!(!daemon_running(device.state_dir())?);
     assert!(!device.state_dir().join("config.toml").exists());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 3 (`ui-03`): smart `/remote-vaults` redirect and encrypted device pairing code
+
+fn extract_export_fields(html: &str) -> TestResult<(String, String)> {
+    let bundle_tag = section(html, "meari-setup:v1:", "</textarea>")
+        .ok_or_else(|| format!("missing meari-setup:v1 bundle in fragment: {html}"))?;
+    let bundle = bundle_tag
+        .strip_suffix("</textarea>")
+        .ok_or("missing closing textarea")?
+        .trim()
+        .to_owned();
+    let passphrase = attribute_values(html, "value")
+        .into_iter()
+        .find(|v| v.len() == 14 && v.chars().filter(|&c| c == '-').count() == 2)
+        .ok_or_else(|| format!("missing XXXX-XXXX-XXXX passphrase input in fragment: {html}"))?;
+    Ok((bundle, passphrase))
+}
+
+#[tokio::test]
+async fn setup_redirect_targets_remote_vaults_when_manifests_exist_and_falls_back_on_env_override()
+-> TestResult {
+    // 1. Only reserved key `vaults/index.json` -> /vaults (not a vault manifest).
+    let reserved_only = SetupWeb::start()?;
+    reserved_only
+        .put_raw("vaults/index.json", b"{}".to_vec())
+        .await?;
+    let s1 = reserved_only.login().await?;
+    let r1 = reserved_only
+        .send(with_body(
+            "POST",
+            "/settings",
+            &form_post_headers(&s1),
+            settings_form("pc-1", R2_ENDPOINT, R2_BUCKET, "auto", R2_KEY, R2_SECRET),
+        )?)
+        .await?;
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(header_value(r1.headers(), "hx-redirect"), Some("/vaults"));
+
+    // 2. Existing remote vault manifest -> /remote-vaults.
+    let with_manifest = SetupWeb::start()?;
+    with_manifest
+        .put_raw("vaults/papers/manifest", b"manifest-bytes".to_vec())
+        .await?;
+    let s2 = with_manifest.login().await?;
+    let r2 = with_manifest
+        .send(with_body(
+            "POST",
+            "/settings",
+            &form_post_headers(&s2),
+            settings_form("pc-2", R2_ENDPOINT, R2_BUCKET, "auto", R2_KEY, R2_SECRET),
+        )?)
+        .await?;
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(r2.headers(), "hx-redirect"),
+        Some("/remote-vaults")
+    );
+
+    // 3. Existing remote vault + MEARI_DEVICE_NAME override (same S3 target) -> /remote-vaults.
+    let mut device_env = HashMap::new();
+    device_env.insert("MEARI_DEVICE_NAME".to_owned(), OsString::from("env-pc"));
+    let with_device_env = SetupWeb::start_with_env(device_env, false)?;
+    with_device_env
+        .put_raw("vaults/papers/manifest", b"manifest-bytes".to_vec())
+        .await?;
+    let s3 = with_device_env.login().await?;
+    let r3 = with_device_env
+        .send(with_body(
+            "POST",
+            "/settings",
+            &form_post_headers(&s3),
+            settings_form("pc-3", R2_ENDPOINT, R2_BUCKET, "auto", R2_KEY, R2_SECRET),
+        )?)
+        .await?;
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(r3.headers(), "hx-redirect"),
+        Some("/remote-vaults")
+    );
+
+    // 4. Existing remote vault + MEARI_S3_BUCKET override (different S3 target) -> /vaults fallback.
+    let mut bucket_env = HashMap::new();
+    bucket_env.insert("MEARI_S3_BUCKET".to_owned(), OsString::from("other-bucket"));
+    let with_bucket_env = SetupWeb::start_with_env(bucket_env, false)?;
+    with_bucket_env
+        .put_raw("vaults/papers/manifest", b"manifest-bytes".to_vec())
+        .await?;
+    let s4 = with_bucket_env.login().await?;
+    let r4 = with_bucket_env
+        .send(with_body(
+            "POST",
+            "/settings",
+            &form_post_headers(&s4),
+            settings_form("pc-4", R2_ENDPOINT, R2_BUCKET, "auto", R2_KEY, R2_SECRET),
+        )?)
+        .await?;
+    assert_eq!(r4.status(), StatusCode::OK);
+    assert_eq!(header_value(r4.headers(), "hx-redirect"), Some("/vaults"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_is_active_only_requires_saved_files_and_round_trips_into_setup_import() -> TestResult
+{
+    // Setup-only POST /settings/export is refused with 503.
+    let setup1 = SetupWeb::start()?;
+    let setup_session = setup1.login().await?;
+    let setup_export = setup1
+        .send(with_body(
+            "POST",
+            "/settings/export",
+            &form_post_headers(&setup_session),
+            String::new(),
+        )?)
+        .await?;
+    assert_eq!(setup_export.status(), StatusCode::SERVICE_UNAVAILABLE);
+    check_fragment("setup export 503", &read_page(setup_export).await?)?;
+
+    // Active POST /settings/export without saved files returns 400.
+    let mut env = HashMap::new();
+    env.insert("MEARI_S3_BUCKET".to_owned(), OsString::from("env-bucket"));
+    let active = Web::start_with_env(RuntimeConfig::default(), env, false)?;
+    let active_session = active.login().await?;
+    let no_files = active
+        .send(with_body(
+            "POST",
+            "/settings/export",
+            &form_post_headers(&active_session),
+            String::new(),
+        )?)
+        .await?;
+    assert_eq!(no_files.status(), StatusCode::BAD_REQUEST);
+    check_fragment("missing files export 400", &read_page(no_files).await?)?;
+
+    // Active POST /settings/export with saved files produces encrypted bundle + passphrase + env warning.
+    write_existing_settings(active.state_dir(), R2_ENDPOINT, R2_BUCKET, true)?;
+    let exported = active
+        .send(with_body(
+            "POST",
+            "/settings/export",
+            &form_post_headers(&active_session),
+            String::new(),
+        )?)
+        .await?;
+    assert_eq!(exported.status(), StatusCode::OK);
+    let export_frag = read_page(exported).await?;
+    check_fragment("export fragment", &export_frag)?;
+    assert!(
+        !export_frag.html.contains(R2_SECRET),
+        "secret leaked in export"
+    );
+    assert!(!export_frag.html.contains(R2_KEY), "key leaked in export");
+    assert!(export_frag.html.contains("MEARI_S3_BUCKET"));
+    let (bundle, passphrase) = extract_export_fields(&export_frag.html)?;
+
+    // Device 2 imports the bundle with lowercase/spaced passphrase; preserves local comment & allow_http
+    // and redirects to /remote-vaults because a remote manifest exists.
+    let device2 = SetupWeb::start()?;
+    device2
+        .put_raw("vaults/notes/manifest", b"manifest-bytes".to_vec())
+        .await?;
+    std::fs::write(
+        device2.state_dir.join("config.toml"),
+        "# local comment\n\n[remote]\nallow_http = true\n",
+    )?;
+    let s2 = device2.login().await?;
+    let messy_pass = format!("  {}  ", passphrase.to_ascii_lowercase().replace('-', " "));
+    let imported = device2
+        .send(with_body(
+            "POST",
+            "/settings/import",
+            &form_post_headers(&s2),
+            form_body(&[
+                ("device_name", "laptop-2"),
+                ("bundle", &bundle),
+                ("passphrase", &messy_pass),
+            ]),
+        )?)
+        .await?;
+    assert_eq!(imported.status(), StatusCode::OK);
+    assert_eq!(
+        header_value(imported.headers(), "hx-redirect"),
+        Some("/remote-vaults")
+    );
+    let import_frag = read_page(imported).await?;
+    check_fragment("import success fragment", &import_frag)?;
+    assert!(!import_frag.html.contains(R2_SECRET));
+
+    let cfg = std::fs::read_to_string(device2.state_dir.join("config.toml"))?;
+    assert!(cfg.contains("# local comment"));
+    assert!(cfg.contains("device_name = \"laptop-2\""));
+    assert!(cfg.contains("allow_http = true"));
+    let daemon = device2.receive_activated().await?;
+    assert_eq!(daemon.device_name, "laptop-2");
+    assert_eq!(daemon.remote, RemoteIdentity::new(R2_ENDPOINT, R2_BUCKET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_rejects_bad_bundles_uniformly_and_redacts_connection_errors() -> TestResult {
+    // Export a valid bundle from an active device first.
+    let active = Web::start()?;
+    write_existing_settings(active.state_dir(), R2_ENDPOINT, R2_BUCKET, false)?;
+    let s_active = active.login().await?;
+    let export_frag = read_page(
+        active
+            .send(with_body(
+                "POST",
+                "/settings/export",
+                &form_post_headers(&s_active),
+                String::new(),
+            )?)
+            .await?,
+    )
+    .await?;
+    let (bundle, passphrase) = extract_export_fields(&export_frag.html)?;
+
+    // Missing Origin on POST /settings/import -> 403.
+    let device2 = SetupWeb::start_with_env(HashMap::new(), true)?;
+    let s2 = device2.login().await?;
+    let no_origin = device2
+        .send(with_body(
+            "POST",
+            "/settings/import",
+            &htmx_get_headers(&s2),
+            form_body(&[
+                ("device_name", "pc-b"),
+                ("bundle", &bundle),
+                ("passphrase", &passphrase),
+            ]),
+        )?)
+        .await?;
+    assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+    // Flip one character near the end of the ciphertext to test tag authentication failure.
+    let mut tampered = bundle.clone();
+    let replacement = if tampered.ends_with('A') { 'B' } else { 'A' };
+    tampered.pop();
+    tampered.push(replacement);
+
+    let oversized = format!("meari-setup:v1:{}", "A".repeat(4_100));
+    let wrong_pass = "2345-6789-ABCD";
+    let bad_cases = [
+        ("bad-prefix:AAAA", passphrase.as_str()),
+        (oversized.as_str(), passphrase.as_str()),
+        (tampered.as_str(), passphrase.as_str()),
+        (bundle.as_str(), wrong_pass),
+        ("meari-setup:v1:!!!not-base64!!!", passphrase.as_str()),
+    ];
+    let mut first_error = None;
+    for (bad_bundle, bad_pass) in bad_cases {
+        let resp = device2
+            .send(with_body(
+                "POST",
+                "/settings/import",
+                &form_post_headers(&s2),
+                form_body(&[
+                    ("device_name", "pc-b"),
+                    ("bundle", bad_bundle),
+                    ("passphrase", bad_pass),
+                ]),
+            )?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let frag = read_page(resp).await?;
+        check_fragment("bad bundle 400", &frag)?;
+        assert!(!frag.html.contains(R2_SECRET));
+        assert!(!frag.html.contains(wrong_pass));
+        if let Some(expected) = &first_error {
+            assert_eq!(
+                &frag.html, expected,
+                "syntax and auth failures must return the same uniform 400 message"
+            );
+        } else {
+            first_error = Some(frag.html);
+        }
+    }
+
+    // Valid bundle with failing store that echoes credentials -> 400 with [redacted], no files written.
+    let conn_fail = device2
+        .send(with_body(
+            "POST",
+            "/settings/import",
+            &form_post_headers(&s2),
+            form_body(&[
+                ("device_name", "pc-b"),
+                ("bundle", &bundle),
+                ("passphrase", &passphrase),
+            ]),
+        )?)
+        .await?;
+    assert_eq!(conn_fail.status(), StatusCode::BAD_REQUEST);
+    let fail_frag = read_page(conn_fail).await?;
+    check_fragment("redacted import conn failure", &fail_frag)?;
+    assert!(!fail_frag.html.contains(R2_SECRET), "{}", fail_frag.html);
+    assert!(!fail_frag.html.contains(R2_KEY), "{}", fail_frag.html);
+    assert!(fail_frag.html.contains("[redacted]"), "{}", fail_frag.html);
+    assert!(!device2.state_dir.join("config.toml").exists());
+    assert!(!device2.state_dir.join("credentials").exists());
     Ok(())
 }

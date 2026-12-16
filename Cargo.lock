@@ -1920,7 +1920,9 @@ version = "0.1.0"
 dependencies = [
  "askama",
  "async-trait",
+ "aws-lc-rs",
  "axum",
+ "base64",
  "clap",
  "getrandom 0.4.3",
  "meari-core",
@@ -1940,6 +1942,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-registry",
+ "zeroize",
 ]
 
 [[package]]

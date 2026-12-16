@@ -26,7 +26,11 @@ meari-engine = { path = "crates/meari-engine" }
 # Local control API and dashboard (M4, W5/W7): HTTP/1.1 only, so every request carries `Host`.
 askama = "0.16"
 async-trait = "0.1"
+# Encrypted device pairing codes (/settings/export, /settings/import); already in the tree via rustls/reqwest.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+# URL-safe base64 for encrypted device pairing codes; already in the tree via object_store.
+base64 = "0.23"
 blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -70,6 +74,8 @@ tray-icon = "0.26"
 # HKCU registry for meari install and the tray's notification id (M6-d); 0.6 shares the
 # windows-result and windows-strings already in the tree. Windows only.
 windows-registry = "0.6.1"
+# Memory zeroing for pairing-code keys and plaintext buffers; already in the tree.
+zeroize = "1.9"
 zstd = "0.13"
 
 [workspace.lints.rust]

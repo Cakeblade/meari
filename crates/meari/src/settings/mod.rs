@@ -1,3 +1,4 @@
+pub(crate) mod bundle;
 mod files;
 mod resolve;
 mod setup;

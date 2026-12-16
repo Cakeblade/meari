@@ -247,6 +247,7 @@ fn screen_routes(state: Arc<WebState>) -> Router<Arc<WebState>> {
             "/vaults/{vault_id}/exclusions/default-filter",
             post(exclusion_pages::default_filter),
         )
+        .route("/settings/export", post(settings::export))
         .route_layer(from_fn_with_state(state, guard::require_active_screen));
 
     Router::new()
@@ -259,6 +260,7 @@ fn screen_routes(state: Arc<WebState>) -> Router<Arc<WebState>> {
                 .post(settings::save),
         )
         .route("/settings/test", post(settings::test))
+        .route("/settings/import", post(settings::import))
         .merge(active_routes)
 }
 

@@ -567,6 +567,17 @@ impl SetupWeb {
             .ok_or("activator receiver already taken")?;
         Ok(tokio::time::timeout(WAIT, rx).await??)
     }
+
+    /// Stores raw bytes directly into the underlying in-memory store (bypassing gates).
+    pub async fn put_raw(&self, key: &str, bytes: Vec<u8>) -> TestResult {
+        let length = u64::try_from(bytes.len())?;
+        let stream: ByteStream = Box::pin(Cursor::new(bytes));
+        self.store
+            .inner
+            .put_stream(key, stream, length, WriteCondition::Unconditional)
+            .await?;
+        Ok(())
+    }
 }
 
 /// File watching that is set up and never reports a change: it keeps the change sender alive,

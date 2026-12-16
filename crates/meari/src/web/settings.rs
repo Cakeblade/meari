@@ -9,9 +9,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use meari_core::api::ApiErrorCode;
 use meari_core::index::RemoteIdentity;
+use meari_core::model::parse_manifest_object_key;
 use meari_storage::s3::{S3Config, SecretString};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
+use crate::settings::bundle::{
+    BundlePayload, decrypt_bundle, encrypt_bundle, generate_passphrase, parse_bundle_input,
+};
 use crate::settings::{
     self, CONFIG_FILE, ConfigFile, Credentials, DEFAULT_REGION, RemoteSettings, VaultCheckError,
 };
@@ -50,6 +55,14 @@ struct SettingsFeedbackFragment {
     warnings: Vec<String>,
 }
 
+#[derive(Template)]
+#[template(path = "settings_export_result.html")]
+struct SettingsExportResultFragment {
+    passphrase: Zeroizing<String>,
+    bundle: String,
+    warnings: Vec<String>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct SettingsForm {
     #[serde(default)]
@@ -64,6 +77,16 @@ pub(super) struct SettingsForm {
     access_key_id: String,
     #[serde(default)]
     secret_access_key: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImportForm {
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    bundle: String,
+    #[serde(default)]
+    passphrase: String,
 }
 
 struct ValidatedSettings {
@@ -135,7 +158,7 @@ async fn run_test(
 ) -> Result<SettingsFeedbackFragment, ApiFailure> {
     let _permit = acquire_settings(&state).await?;
     let validated = validate_and_load(&state, form).await?;
-    check_connection(
+    let _has_remote_vaults = check_connection(
         &state,
         &validated.remote,
         validated.current_credentials.as_ref(),
@@ -151,11 +174,30 @@ pub(super) async fn save(
     State(state): State<Arc<WebState>>,
     ScreenForm(form): ScreenForm<SettingsForm>,
 ) -> Response {
-    match run_save(state, form).await {
-        Ok((redirect, fragment)) => match errors::render(&fragment) {
-            Ok(html) if redirect => {
-                (StatusCode::OK, [("hx-redirect", "/vaults")], html).into_response()
-            }
+    render_save_response(run_save(state, form).await)
+}
+
+pub(super) async fn export(State(state): State<Arc<WebState>>) -> Response {
+    let fragment = run_export(state).await;
+    render_fragment(StatusCode::OK, fragment)
+}
+
+pub(super) async fn import(
+    State(state): State<Arc<WebState>>,
+    ScreenForm(form): ScreenForm<ImportForm>,
+) -> Response {
+    render_save_response(run_import(state, form).await)
+}
+
+fn render_save_response(
+    result: Result<(Option<&'static str>, SettingsFeedbackFragment), ApiFailure>,
+) -> Response {
+    match result {
+        Ok((Some(redirect), fragment)) => match errors::render(&fragment) {
+            Ok(html) => (StatusCode::OK, [("hx-redirect", redirect)], html).into_response(),
+            Err(error) => error.into_fragment(),
+        },
+        Ok((None, fragment)) => match errors::render(&fragment) {
             Ok(html) => (StatusCode::OK, html).into_response(),
             Err(error) => error.into_fragment(),
         },
@@ -166,29 +208,194 @@ pub(super) async fn save(
 async fn run_save(
     state: Arc<WebState>,
     form: SettingsForm,
-) -> Result<(bool, SettingsFeedbackFragment), ApiFailure> {
+) -> Result<(Option<&'static str>, SettingsFeedbackFragment), ApiFailure> {
     let _permit = acquire_settings(&state).await?;
     let validated = validate_and_load(&state, form).await?;
-    check_connection(
+    let has_remote_vaults = check_connection(
         &state,
         &validated.remote,
         validated.current_credentials.as_ref(),
     )
     .await?;
 
-    let credentials_text = settings::credentials_document(&validated.remote)
+    persist_and_activate(
+        &state,
+        validated.device_name,
+        validated.remote,
+        validated.current_config,
+        validated.original_config,
+        has_remote_vaults,
+    )
+    .await
+}
+
+async fn run_export(state: Arc<WebState>) -> Result<SettingsExportResultFragment, ApiFailure> {
+    let _permit = acquire_settings(&state).await?;
+    let state_dir = state.context.state_dir.clone();
+    let config = settings::read_config(Some(&state_dir))
+        .await
+        .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?
+        .unwrap_or_default();
+    let credentials = settings::read_credentials(Some(&state_dir))
+        .await
+        .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?;
+
+    let missing_file_error = || {
+        ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "저장된 원격 설정 파일이 없어 연결 코드를 만들 수 없습니다. 먼저 연결 설정을 저장하세요.",
+        )
+    };
+    let endpoint = config
+        .remote
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(missing_file_error)?
+        .to_owned();
+    let bucket = config
+        .remote
+        .bucket
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(missing_file_error)?
+        .to_owned();
+    let region = config
+        .remote
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_REGION)
+        .to_owned();
+    let credentials = credentials.ok_or_else(missing_file_error)?;
+    let access_key_id = credentials.access_key_id.expose().trim().to_owned();
+    let secret_access_key = credentials.secret_access_key.expose().to_owned();
+    if access_key_id.is_empty() || secret_access_key.is_empty() {
+        return Err(missing_file_error());
+    }
+
+    let payload = BundlePayload {
+        endpoint,
+        bucket,
+        region,
+        access_key_id,
+        secret_access_key,
+    };
+    let (bundle, passphrase) = tokio::task::spawn_blocking(move || {
+        let passphrase = generate_passphrase()?;
+        let bundle = encrypt_bundle(&payload, &passphrase)?;
+        Ok::<_, settings::bundle::BundleError>((bundle, passphrase))
+    })
+    .await
+    .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The pairing export task failed."))?
+    .map_err(|_| {
+        ApiFailure::new(
+            ApiErrorCode::Internal,
+            "연결 코드를 암호화하는 중 오류가 발생했습니다.",
+        )
+    })?;
+
+    let warnings = settings::active_env_overrides(|name| state.context.settings.var_os(name))
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("MEARI_S3_"))
+        .map(|(name, setting)| {
+            format!(
+                "환경변수 {name}가 {setting}의 파일 설정을 덮어쓰고 있습니다. 연결 코드에는 파일에 저장된 설정만 포함됩니다."
+            )
+        })
+        .collect();
+
+    Ok(SettingsExportResultFragment {
+        passphrase,
+        bundle,
+        warnings,
+    })
+}
+
+async fn run_import(
+    state: Arc<WebState>,
+    form: ImportForm,
+) -> Result<(Option<&'static str>, SettingsFeedbackFragment), ApiFailure> {
+    let _permit = acquire_settings(&state).await?;
+    let device_name = validate_device_name_input(&form.device_name)?;
+    let parsed =
+        parse_bundle_input(&form.bundle, &form.passphrase).map_err(|_| invalid_pairing_error())?;
+
+    let payload = tokio::task::spawn_blocking(move || decrypt_bundle(parsed))
+        .await
+        .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The pairing import task failed."))?
+        .map_err(|_| invalid_pairing_error())?;
+
+    let state_dir = state.context.state_dir.clone();
+    let config_doc = settings::read_config_document(Some(&state_dir))
+        .await
+        .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?;
+    let current_credentials = settings::read_credentials(Some(&state_dir))
+        .await
+        .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?;
+
+    let (current_config, original_config) = config_doc.map_or_else(
+        || (ConfigFile::default(), None),
+        |(file, text)| (file, Some(text)),
+    );
+    let allow_http = current_config.remote.allow_http.unwrap_or(false);
+    let raw_secret = payload.secret_access_key.trim_matches(['\r', '\n']);
+    if raw_secret.is_empty() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "연결 코드에 Secret Access Key가 포함되어 있지 않습니다.",
+        ));
+    }
+    let remote = validate_remote_fields(
+        state.context.port,
+        &payload.endpoint,
+        &payload.bucket,
+        &payload.region,
+        &payload.access_key_id,
+        SecretString::new(raw_secret.to_owned()),
+        allow_http,
+    )?;
+    drop(payload);
+
+    let has_remote_vaults = check_connection(&state, &remote, current_credentials.as_ref()).await?;
+
+    persist_and_activate(
+        &state,
+        device_name,
+        remote,
+        current_config,
+        original_config,
+        has_remote_vaults,
+    )
+    .await
+}
+
+fn invalid_pairing_error() -> ApiFailure {
+    ApiFailure::new(
+        ApiErrorCode::BadRequest,
+        "연결 코드 또는 확인 키가 올바르지 않습니다. 코드와 확인 키를 다시 확인하세요.",
+    )
+}
+
+async fn persist_and_activate(
+    state: &Arc<WebState>,
+    device_name: String,
+    remote: S3Config,
+    current_config: ConfigFile,
+    original_config: Option<String>,
+    has_remote_vaults: bool,
+) -> Result<(Option<&'static str>, SettingsFeedbackFragment), ApiFailure> {
+    let credentials_text = settings::credentials_document(&remote)
         .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?;
     let state_dir = state.context.state_dir.clone();
     let config_path = state_dir.join(CONFIG_FILE);
-    let identity = RemoteIdentity::new(&validated.remote.endpoint, &validated.remote.bucket);
-    let expected = settings::expected_config(
-        validated.current_config,
-        validated.device_name,
-        &validated.remote,
-    );
-    let original_config = validated.original_config;
+    let identity = RemoteIdentity::new(&remote.endpoint, &remote.bucket);
+    let expected = settings::expected_config(current_config, device_name, &remote);
 
-    let save_state = Arc::clone(&state);
+    let save_state = Arc::clone(state);
     let save_dir = state_dir.clone();
     let mismatches = tokio::task::spawn_blocking(move || {
         let config_text =
@@ -205,6 +412,12 @@ async fn run_save(
             }
             VaultCheckError::Index(message) => ApiFailure::new(ApiErrorCode::Internal, message),
         })?;
+        if save_state.context.shutdown.is_cancelled() {
+            return Err(ApiFailure::new(
+                ApiErrorCode::Unavailable,
+                "데몬이 종료 중이라 설정 저장을 취소했습니다.",
+            ));
+        }
         settings::write_settings_files(&save_dir, &credentials_text, &config_text)
             .map_err(|error| ApiFailure::new(ApiErrorCode::Internal, error))?;
         Ok::<_, ApiFailure>(mismatches)
@@ -220,9 +433,9 @@ async fn run_save(
         .is_some();
 
     if pending_activation {
-        activate_daemon(&state).await?;
+        let redirect_to = activate_daemon(state, &remote, has_remote_vaults).await?;
         return Ok((
-            true,
+            Some(redirect_to),
             SettingsFeedbackFragment {
                 message: "설정을 저장하고 동기화 데몬을 시작했습니다.".to_owned(),
                 warnings: Vec::new(),
@@ -244,7 +457,7 @@ async fn run_save(
         ));
     }
     Ok((
-        false,
+        None,
         SettingsFeedbackFragment {
             message: "설정을 저장했습니다. 변경된 원격·기기 설정을 적용하려면 데몬을 재시작하세요."
                 .to_owned(),
@@ -253,7 +466,11 @@ async fn run_save(
     ))
 }
 
-async fn activate_daemon(state: &Arc<WebState>) -> Result<(), ApiFailure> {
+async fn activate_daemon(
+    state: &Arc<WebState>,
+    tested_remote: &S3Config,
+    has_remote_vaults: bool,
+) -> Result<&'static str, ApiFailure> {
     let state_dir = state.context.state_dir.clone();
     let saved_config = settings::read_config(Some(&state_dir))
         .await
@@ -269,6 +486,11 @@ async fn activate_daemon(state: &Arc<WebState>) -> Result<(), ApiFailure> {
     let (effective_s3, effective_device_name) = effective
         .sync_settings()
         .map_err(|error| ApiFailure::new(ApiErrorCode::BadRequest, error))?;
+    let redirect_to = if same_s3_config(&effective_s3, tested_remote) && has_remote_vaults {
+        "/remote-vaults"
+    } else {
+        "/vaults"
+    };
     let effective_remote = RemoteIdentity::new(&effective_s3.endpoint, &effective_s3.bucket);
     let store = state
         .context
@@ -300,7 +522,7 @@ async fn activate_daemon(state: &Arc<WebState>) -> Result<(), ApiFailure> {
         .map_err(|_| ApiFailure::new(ApiErrorCode::Internal, "The activator lock is poisoned."))?
         .take();
     let Some(activator) = activator else {
-        return Ok(());
+        return Ok(redirect_to);
     };
 
     let daemon = crate::daemon::build_daemon_context(
@@ -323,7 +545,16 @@ async fn activate_daemon(state: &Arc<WebState>) -> Result<(), ApiFailure> {
     if activator.sender.send(daemon).is_err() {
         tracing::debug!("daemon activator receiver closed before activation completed");
     }
-    Ok(())
+    Ok(redirect_to)
+}
+
+fn same_s3_config(left: &S3Config, right: &S3Config) -> bool {
+    RemoteIdentity::new(&left.endpoint, &left.bucket)
+        == RemoteIdentity::new(&right.endpoint, &right.bucket)
+        && left.region == right.region
+        && left.allow_http == right.allow_http
+        && left.access_key_id == right.access_key_id
+        && left.secret_access_key.expose() == right.secret_access_key.expose()
 }
 
 async fn validate_and_load(
@@ -364,69 +595,10 @@ fn validate_fields(
     current_config: &ConfigFile,
     current_credentials: Option<&Credentials>,
 ) -> Result<(String, S3Config), ApiFailure> {
-    let device_name = form.device_name.trim().to_owned();
-    if device_name.is_empty() {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "기기 이름을 입력하세요.",
-        ));
-    }
-    settings::validate_device_name(&device_name).map_err(|reason| {
-        ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            format!("기기 이름이 올바르지 않습니다: {reason}"),
-        )
-    })?;
-
-    let endpoint = form.endpoint.trim().to_owned();
-    if endpoint.is_empty() || !settings::valid_endpoint(&endpoint) {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "엔드포인트는 호스트가 포함된 http:// 또는 https:// URL이어야 합니다.",
-        ));
-    }
-    if is_self_loopback(&endpoint, port) {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "데몬 자신의 로컬 웹 주소를 원격 엔드포인트로 지정할 수 없습니다.",
-        ));
-    }
-    if has_r2_bucket_path(&endpoint) {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "Cloudflare R2 엔드포인트 끝에는 버킷 이름을 붙이지 말고 https://<계정ID>.r2.cloudflarestorage.com 형식만 입력하세요.",
-        ));
-    }
-
-    let bucket = form.bucket.trim().to_owned();
-    if bucket.is_empty() {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "버킷 이름을 입력하세요.",
-        ));
-    }
-    let region_trimmed = form.region.trim();
-    let region = if region_trimmed.is_empty() {
-        DEFAULT_REGION.to_owned()
-    } else {
-        region_trimmed.to_owned()
-    };
-
-    let access_key_id = form.access_key_id.trim().to_owned();
-    if access_key_id.is_empty() {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "Access Key ID를 입력하세요.",
-        ));
-    }
-
+    let device_name = validate_device_name_input(&form.device_name)?;
     let allow_http = current_config.remote.allow_http.unwrap_or(false);
-    if !settings::endpoint_allows_http(&endpoint, allow_http) {
-        return Err(ApiFailure::new(
-            ApiErrorCode::BadRequest,
-            "평문 http:// 엔드포인트는 루프백 주소이거나 설정 파일에서 허용된 경우에만 사용할 수 있습니다.",
-        ));
-    }
+    let endpoint = form.endpoint.trim();
+    let access_key_id = form.access_key_id.trim();
 
     let raw_secret = form.secret_access_key.trim_matches(['\r', '\n']);
     let secret_access_key = if !raw_secret.is_empty() {
@@ -446,24 +618,108 @@ fn validate_fields(
         ));
     };
 
-    Ok((
-        device_name,
-        S3Config {
-            endpoint,
-            bucket,
-            region,
-            allow_http,
-            access_key_id,
-            secret_access_key,
-        },
-    ))
+    let remote = validate_remote_fields(
+        port,
+        endpoint,
+        &form.bucket,
+        &form.region,
+        access_key_id,
+        secret_access_key,
+        allow_http,
+    )?;
+    Ok((device_name, remote))
+}
+
+fn validate_device_name_input(raw: &str) -> Result<String, ApiFailure> {
+    let device_name = raw.trim().to_owned();
+    if device_name.is_empty() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "기기 이름을 입력하세요.",
+        ));
+    }
+    settings::validate_device_name(&device_name).map_err(|reason| {
+        ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            format!("기기 이름이 올바르지 않습니다: {reason}"),
+        )
+    })?;
+    Ok(device_name)
+}
+
+fn validate_remote_fields(
+    port: u16,
+    raw_endpoint: &str,
+    raw_bucket: &str,
+    raw_region: &str,
+    raw_access_key_id: &str,
+    secret_access_key: SecretString,
+    allow_http: bool,
+) -> Result<S3Config, ApiFailure> {
+    let endpoint = raw_endpoint.trim().to_owned();
+    if endpoint.is_empty() || !settings::valid_endpoint(&endpoint) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "엔드포인트는 호스트가 포함된 http:// 또는 https:// URL이어야 합니다.",
+        ));
+    }
+    if is_self_loopback(&endpoint, port) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "데몬 자신의 로컬 웹 주소를 원격 엔드포인트로 지정할 수 없습니다.",
+        ));
+    }
+    if has_r2_bucket_path(&endpoint) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "Cloudflare R2 엔드포인트 끝에는 버킷 이름을 붙이지 말고 https://<계정ID>.r2.cloudflarestorage.com 형식만 입력하세요.",
+        ));
+    }
+
+    let bucket = raw_bucket.trim().to_owned();
+    if bucket.is_empty() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "버킷 이름을 입력하세요.",
+        ));
+    }
+    let region_trimmed = raw_region.trim();
+    let region = if region_trimmed.is_empty() {
+        DEFAULT_REGION.to_owned()
+    } else {
+        region_trimmed.to_owned()
+    };
+
+    let access_key_id = raw_access_key_id.trim().to_owned();
+    if access_key_id.is_empty() {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "Access Key ID를 입력하세요.",
+        ));
+    }
+
+    if !settings::endpoint_allows_http(&endpoint, allow_http) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::BadRequest,
+            "평문 http:// 엔드포인트는 루프백 주소이거나 설정 파일에서 허용된 경우에만 사용할 수 있습니다.",
+        ));
+    }
+
+    Ok(S3Config {
+        endpoint,
+        bucket,
+        region,
+        allow_http,
+        access_key_id,
+        secret_access_key,
+    })
 }
 
 async fn check_connection(
     state: &WebState,
     remote: &S3Config,
     current_credentials: Option<&Credentials>,
-) -> Result<(), ApiFailure> {
+) -> Result<bool, ApiFailure> {
     let config = S3Config {
         endpoint: remote.endpoint.clone(),
         bucket: remote.bucket.clone(),
@@ -494,7 +750,9 @@ async fn check_connection(
         }
         result = tokio::time::timeout(CONNECTION_TEST_TIMEOUT, store.list("vaults/")) => {
             match result {
-                Ok(Ok(_)) => Ok(()),
+                Ok(Ok(objects)) => Ok(objects
+                    .iter()
+                    .any(|obj| parse_manifest_object_key(&obj.key).is_some())),
                 Ok(Err(error)) => Err(ApiFailure::new(
                     ApiErrorCode::BadRequest,
                     settings::connection_error("list vaults/", &error, remote, current_credentials),
@@ -511,15 +769,19 @@ async fn check_connection(
 async fn acquire_settings(
     state: &WebState,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, ApiFailure> {
-    Arc::clone(&state.settings_semaphore)
-        .acquire_owned()
-        .await
-        .map_err(|_| {
+    tokio::select! {
+        biased;
+        () = state.context.shutdown.cancelled() => Err(ApiFailure::new(
+            ApiErrorCode::Unavailable,
+            "데몬이 종료 중입니다.",
+        )),
+        permit = Arc::clone(&state.settings_semaphore).acquire_owned() => permit.map_err(|_| {
             ApiFailure::new(
                 ApiErrorCode::Internal,
                 "The settings operation could not be started.",
             )
-        })
+        }),
+    }
 }
 
 fn is_self_loopback(endpoint: &str, port: u16) -> bool {

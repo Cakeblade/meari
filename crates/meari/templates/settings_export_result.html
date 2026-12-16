@@ -1,0 +1,20 @@
+<div class="pairing-output" role="status">
+  <p>아래 연결 코드와 1회용 확인 키를 새 기기에 입력하세요. 확인 키는 코드와 다른 경로로 전달하세요.</p>
+  {% if !warnings.is_empty() %}
+  <ul class="feedback-warn">
+    {% for warning in warnings %}
+    <li>{{ warning }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <div class="settings-fields">
+    <label class="field">
+      <span>1회용 확인 키</span>
+      <input id="pairing-passphrase" type="text" class="mono" value="{{ passphrase.as_str() }}" readonly autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>암호화 연결 코드</span>
+      <textarea id="pairing-bundle" class="mono pairing-bundle" rows="4" readonly autocomplete="off" spellcheck="false">{{ bundle }}</textarea>
+    </label>
+  </div>
+</div>

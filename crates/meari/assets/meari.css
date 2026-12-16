@@ -785,7 +785,8 @@ tbody tr:hover {
 input[type="text"],
 input[type="password"],
 input[type="search"],
-input:not([type]) {
+input:not([type]),
+textarea {
   font: inherit;
   font-size: 14px;
   color: var(--fg);
@@ -797,21 +798,32 @@ input:not([type]) {
   transition: border-color 150ms ease, background-color 150ms ease;
 }
 
-input.mono {
+input.mono,
+textarea.mono {
   font-family: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
   font-size: 13px;
 }
 
-input::placeholder {
+input::placeholder,
+textarea::placeholder {
   color: var(--placeholder);
 }
 
-input:hover {
+input:hover,
+textarea:hover {
   border-color: var(--muted);
 }
 
-input:focus {
+input:focus,
+textarea:focus {
   border-color: var(--accent);
+}
+
+input[readonly],
+textarea[readonly] {
+  background-color: var(--surface);
+  color: var(--fg);
+  cursor: text;
 }
 
 input[type="checkbox"] {
@@ -1046,8 +1058,44 @@ button:disabled {
   gap: 12px;
 }
 
-.settings-fields input {
+.settings-fields input,
+.settings-fields textarea {
   width: 100%;
+}
+
+.pairing-panel {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 20px;
+  margin-top: 24px;
+}
+
+.pairing-panel > h2:first-child {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+
+.pairing-bundle {
+  resize: vertical;
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.pairing-output {
+  background-color: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+
+.pairing-output > p:first-child {
+  margin: 0 0 12px;
+}
+
+.pairing-output .feedback-warn {
+  margin: 0 0 12px;
 }
 
 .settings-actions {

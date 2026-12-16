@@ -82,4 +82,45 @@
     </ol>
   </aside>
 </div>
+
+<section class="section-block pairing-panel" aria-label="다른 기기 연결 코드로 설정">
+  <h2>다른 기기 연결 코드로 설정</h2>
+  <p class="muted">이미 설정된 다른 기기에서 발급한 암호화 연결 코드와 1회용 확인 키를 입력해 이 기기를 연결합니다.</p>
+  <form hx-post="/settings/import" hx-target="#settings-import-feedback" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <div class="settings-fields">
+      <label class="field">
+        <span>이 기기 이름</span>
+        <input type="text" name="device_name" required placeholder="예: my-laptop">
+      </label>
+
+      <label class="field">
+        <span>암호화 연결 코드</span>
+        <textarea name="bundle" class="mono pairing-bundle" rows="3" required autocomplete="off" spellcheck="false" placeholder="meari-setup:v1:..."></textarea>
+      </label>
+
+      <label class="field">
+        <span>1회용 확인 키</span>
+        <input type="password" name="passphrase" class="mono" required autocomplete="off" placeholder="XXXX-XXXX-XXXX">
+      </label>
+    </div>
+
+    <div class="settings-actions">
+      <button type="submit" class="btn btn-primary">연결 코드로 설정</button>
+    </div>
+  </form>
+  <div id="settings-import-feedback" class="settings-feedback" aria-live="polite"></div>
+</section>
+
+{% if !setup_mode %}
+<section class="section-block pairing-panel" aria-label="다른 기기 연결 코드 만들기">
+  <h2>다른 기기 연결 코드 만들기</h2>
+  <p class="muted">현재 저장된 원격 저장소 설정을 1회용 확인 키로 암호화해 새 기기로 옮길 수 있는 연결 코드를 생성합니다.</p>
+  <form hx-post="/settings/export" hx-target="#settings-export-result" hx-swap="innerHTML" hx-confirm="현재 저장된 원격 저장소 설정을 암호화한 연결 코드와 1회용 확인 키를 화면에 표시합니다. 화면 공유 중이 아닌지 확인하고, 코드와 확인 키는 서로 다른 경로로 전달하세요." hx-disabled-elt="find button">
+    <div class="settings-actions">
+      <button type="submit" class="btn">다른 기기 연결 코드 만들기</button>
+    </div>
+  </form>
+  <div id="settings-export-result" class="settings-feedback" aria-live="polite"></div>
+</section>
+{% endif %}
 {% endblock %}
