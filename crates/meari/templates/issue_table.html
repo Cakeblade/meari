@@ -2,21 +2,21 @@
   <table>
     <thead>
       <tr>
-        <th scope="col">ID</th>
-        <th scope="col">Vault</th>
-        <th scope="col">Kind</th>
-        <th scope="col">Path</th>
-        <th scope="col">Details</th>
-        <th scope="col">Created (UTC)</th>
-        <th scope="col">Status</th>
-        <th scope="col">Actions</th>
+        <th scope="col">번호</th>
+        <th scope="col">볼트</th>
+        <th scope="col">종류</th>
+        <th scope="col">경로</th>
+        <th scope="col">상세 내용</th>
+        <th scope="col">생성 시각 (UTC)</th>
+        <th scope="col">상태</th>
+        <th scope="col">작업</th>
       </tr>
     </thead>
     <tbody>
       {% for issue in issues %}
       {% include "issue_row.html" %}
       {% else %}
-      <tr><td colspan="8">No issues.</td></tr>
+      <tr><td colspan="8">이슈가 없습니다.</td></tr>
       {% endfor %}
     </tbody>
   </table>

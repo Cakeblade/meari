@@ -337,7 +337,7 @@ async fn home_and_inbox_render_exclude_path_with_escaped_hx_confirm_only_when_ex
             ["approve_sync", "exclude_path"],
             "{uri}: root_hold actions"
         );
-        assert!(root_row.contains("Exclude path"), "{root_row}");
+        assert!(root_row.contains("경로 제외"), "{root_row}");
         let root_confirms = attribute_values(root_row, "hx-confirm");
         assert!(
             root_confirms.iter().any(|c| c.contains("/build_out")),
@@ -382,7 +382,7 @@ async fn inbox_exclude_resolve_returns_re_evaluating_row_without_buttons_and_han
     expect_fragment(&page, StatusCode::OK)?;
     let issue_row = row(&page.html, &format!("issue-{hold}")).ok_or("issue row")?;
     assert!(
-        issue_row.contains("Exclusion added; re-evaluating"),
+        issue_row.contains("제외 규칙 추가됨 · 재평가 중"),
         "expected re-evaluating status: {issue_row}"
     );
     assert_eq!(

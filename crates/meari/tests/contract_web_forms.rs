@@ -335,7 +335,7 @@ async fn the_trash_page_tokens_restore_exactly_their_items() -> TestResult {
         .collect();
     let page = web.submit(&id, RESTORE, &form).await?;
     expect(&page, StatusCode::OK)?;
-    assert!(page.html.contains("restored"), "{}", page.html);
+    assert!(page.html.contains("복원됨"), "{}", page.html);
     assert!(
         !page.html.contains("<c>"),
         "names are escaped in the result"
@@ -392,7 +392,7 @@ async fn one_chosen_item_restores_alone() -> TestResult {
         .submit(&id, RESTORE, &[("item", "-5:2026:a.pdf")])
         .await?;
     expect(&gone, StatusCode::OK).map_err(|error| format!("a negative time parses: {error}"))?;
-    assert!(gone.html.contains("not_found") || gone.html.contains("not found"));
+    assert!(gone.html.contains("찾을 수 없음"), "{}", gone.html);
     Ok(())
 }
 

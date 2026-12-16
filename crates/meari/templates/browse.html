@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Index of {{ listing.vault_id }}{% endblock %}
+{% block title %}탐색 — {{ listing.vault_id }}{% endblock %}
 
 {% block content %}
 <h1>Index of vault://{{ listing.vault_id }}/{% if !listing.current_dir.is_empty() %}{{ listing.current_dir }}/{% endif %}</h1>
@@ -17,12 +17,12 @@
   <table>
     <thead>
       <tr>
-        <th scope="col">MODE</th>
-        <th scope="col">STATUS</th>
-        <th scope="col">HASH</th>
-        <th scope="col">SIZE</th>
-        <th scope="col">MODIFIED</th>
-        <th scope="col">NAME</th>
+        <th scope="col">구분</th>
+        <th scope="col">상태</th>
+        <th scope="col">해시</th>
+        <th scope="col">크기</th>
+        <th scope="col">수정 시각 (UTC)</th>
+        <th scope="col">이름</th>
       </tr>
     </thead>
     <tbody>

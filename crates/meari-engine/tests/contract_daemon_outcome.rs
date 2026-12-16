@@ -261,8 +261,8 @@ fn round_results_become_index_records() {
             at_ms: 8,
             token: "0123456789ab".to_owned(),
             target_path: "docs/old".to_owned(),
-            detail: "local folder is empty but 3 entries were synced before; \
-                     mass delete: 250 entries, 1048576 bytes under docs/old"
+            detail: "로컬 폴더가 비어 있지만 이전에 동기화된 항목이 3개 있습니다; \
+                     대량 삭제: docs/old 아래 250개 항목, 1048576바이트"
                 .to_owned(),
             excludable: false,
         })
@@ -303,23 +303,23 @@ fn approval_reasons_read_like_the_cli_report() {
     let table = [
         (
             ApprovalReason::EmptyLocal { base_count: 1 },
-            "local folder is empty but 1 entries were synced before",
+            "로컬 폴더가 비어 있지만 이전에 동기화된 항목이 1개 있습니다",
         ),
         (
             ApprovalReason::EmptyRemote { base_count: 2 },
-            "remote manifest is empty but 2 entries were synced before",
+            "원격 장부가 비어 있지만 이전에 동기화된 항목이 2개 있습니다",
         ),
         (
             hold(HoldReason::MassCreate, "docs/old"),
-            "mass create: 250 entries, 1048576 bytes under docs/old",
+            "대량 생성: docs/old 아래 250개 항목, 1048576바이트",
         ),
         (
             hold(HoldReason::MassUploadBytes, "docs/old"),
-            "mass upload: 250 entries, 1048576 bytes under docs/old",
+            "대량 업로드: docs/old 아래 250개 항목, 1048576바이트",
         ),
         (
             hold(HoldReason::MassDelete, ""),
-            "mass delete: 250 entries, 1048576 bytes under the vault root",
+            "대량 삭제: 볼트 루트 아래 250개 항목, 1048576바이트",
         ),
     ];
     for (reason, text) in table {

@@ -76,10 +76,10 @@ impl Tray {
     fn new() -> Result<Self, String> {
         let model = TrayModel::new();
         let view = model.view();
-        let open = MenuItem::new("Open dashboard", view.can_open, None);
-        let start = MenuItem::new("Start daemon", view.can_start, None);
-        let stop = MenuItem::new("Stop daemon", view.can_stop, None);
-        let quit = MenuItem::new("Quit tray", true, None);
+        let open = MenuItem::new("대시보드 열기", view.can_open, None);
+        let start = MenuItem::new("데몬 시작", view.can_start, None);
+        let stop = MenuItem::new("데몬 중지", view.can_stop, None);
+        let quit = MenuItem::new("트레이 종료", true, None);
         let menu = Menu::with_items(&[
             &open,
             &start,

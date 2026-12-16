@@ -337,7 +337,9 @@ async fn each_vault_row_has_a_disconnect_form() -> TestResult {
         expect_attribute(
             form,
             "hx-confirm",
-            &format!("Disconnect {vault} from this device? Its folder and the remote are kept."),
+            &format!(
+                "{vault} 볼트의 이 기기 연결을 해제할까요? 로컬 폴더와 원격 데이터는 그대로 유지됩니다."
+            ),
         )?;
         expect_attribute(form, "hx-disabled-elt", "find button")?;
     }

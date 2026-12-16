@@ -159,16 +159,16 @@ mod tests {
         let remote = ApprovalReason::EmptyRemote { base_count: 2 };
         assert_eq!(
             describe_approval_reason(&local),
-            "local folder is empty but 1 entries were synced before"
+            "로컬 폴더가 비어 있지만 이전에 동기화된 항목이 1개 있습니다"
         );
         assert_eq!(
             describe_approval_reason(&remote),
-            "remote manifest is empty but 2 entries were synced before"
+            "원격 장부가 비어 있지만 이전에 동기화된 항목이 2개 있습니다"
         );
         for (reason, label) in [
-            (HoldReason::MassCreate, "mass create"),
-            (HoldReason::MassUploadBytes, "mass upload"),
-            (HoldReason::MassDelete, "mass delete"),
+            (HoldReason::MassCreate, "대량 생성"),
+            (HoldReason::MassUploadBytes, "대량 업로드"),
+            (HoldReason::MassDelete, "대량 삭제"),
         ] {
             let hold = ApprovalReason::Hold {
                 reason,
@@ -178,7 +178,7 @@ mod tests {
             };
             assert_eq!(
                 describe_approval_reason(&hold),
-                format!("{label}: 250 entries, 1048576 bytes under docs/old")
+                format!("{label}: docs/old 아래 250개 항목, 1048576바이트")
             );
         }
         let at_root = ApprovalReason::Hold {
@@ -189,7 +189,7 @@ mod tests {
         };
         assert_eq!(
             describe_approval_reason(&at_root),
-            "mass delete: 211 entries, 1572 bytes under the vault root"
+            "대량 삭제: 볼트 루트 아래 211개 항목, 1572바이트"
         );
     }
 }

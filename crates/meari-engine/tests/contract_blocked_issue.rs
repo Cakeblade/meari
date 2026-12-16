@@ -35,14 +35,12 @@ use meari_engine::sync::{EngineError, SyncOutcome, SyncReport, TrashUsage};
 use daemon_support::{LoopOptions, VaultLoop, eventually, memory, secs};
 use round_support::{Device, TestResult, VAULT, encode};
 
-const CASE: &str = "another entry in this folder differs only in letter case; rename one of them";
-const NOT_UTF8: &str = "this name is not valid UTF-8 and cannot be synced; rename it";
+const CASE: &str = "같은 폴더에 대소문자만 다른 항목이 있습니다. 둘 중 하나의 이름을 변경하세요.";
+const NOT_UTF8: &str = "이 이름은 올바른 UTF-8이 아니어서 동기화할 수 없습니다. 이름을 변경하세요.";
 const BAD: &str = "bad\u{0}name.txt";
 
 fn invalid(problem: &str) -> String {
-    format!(
-        "this name cannot be used on this device ({problem}); rename it on the device that created it"
-    )
+    format!("이 기기에서 사용할 수 없는 이름입니다({problem}). 만든 기기에서 이름을 변경하세요.")
 }
 
 fn skip(parent: &str, name: &str, reason: SkipReason) -> SkippedEntry {
@@ -117,14 +115,14 @@ fn only_the_skips_a_user_must_fix_become_blocked_paths() -> TestResult {
             path(
                 "a:b.txt",
                 BlockedReason::InvalidName,
-                &invalid("contains ':'")
+                &invalid("허용되지 않는 문자 ':' 포함")
             ),
             path("bad\u{FFFD}.txt", BlockedReason::InvalidName, NOT_UTF8),
             path("docs/Notes.txt", BlockedReason::CaseCollision, CASE),
             path(
                 "video/big.iso",
                 BlockedReason::FileTooLarge,
-                "this file is larger than the sync limit (90000000000 bytes, limit 83886080000 bytes)",
+                "동기화 용량 한도를 초과한 파일입니다(90000000000바이트, 한도 83886080000바이트).",
             ),
         ]),
         "in path order"
@@ -135,17 +133,17 @@ fn only_the_skips_a_user_must_fix_become_blocked_paths() -> TestResult {
 #[test]
 fn every_name_problem_has_its_own_words() -> TestResult {
     let table = [
-        (NameProblem::Empty, "is empty"),
-        (NameProblem::DotOrDotDot, "is . or .."),
-        (NameProblem::Separator, "contains a path separator"),
-        (NameProblem::Nul, "contains a NUL character"),
-        (NameProblem::ReservedCharacter('?'), "contains '?'"),
+        (NameProblem::Empty, "비어 있음"),
+        (NameProblem::DotOrDotDot, "'.' 또는 '..'"),
+        (NameProblem::Separator, "경로 구분자 포함"),
+        (NameProblem::Nul, "NUL 문자 포함"),
         (
-            NameProblem::ControlCharacter,
-            "contains a control character",
+            NameProblem::ReservedCharacter('?'),
+            "허용되지 않는 문자 '?' 포함",
         ),
-        (NameProblem::ReservedDeviceName, "is a reserved device name"),
-        (NameProblem::TrailingDotOrSpace, "ends with a dot or space"),
+        (NameProblem::ControlCharacter, "제어 문자 포함"),
+        (NameProblem::ReservedDeviceName, "예약된 장치 이름"),
+        (NameProblem::TrailingDotOrSpace, "마침표 또는 공백으로 끝남"),
     ];
     for (problem, words) in table {
         let blocked = blocked_of(report(
@@ -266,7 +264,7 @@ async fn a_remote_name_this_device_cannot_use_is_an_issue_until_it_is_renamed() 
     let issue = open.first().ok_or("no blocked issue")?;
     assert_eq!(open.len(), 1);
     assert_eq!(issue.target_path, BAD);
-    assert_eq!(issue.detail_msg, invalid("contains a NUL character"));
+    assert_eq!(issue.detail_msg, invalid("NUL 문자 포함"));
 
     // The other device renames it away: the next round closes the issue.
     remote_with(store.as_ref(), &[]).await?;

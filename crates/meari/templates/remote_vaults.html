@@ -1,23 +1,23 @@
 {% extends "base.html" %}
 
-{% block title %}Remote vaults{% endblock %}
+{% block title %}원격 볼트{% endblock %}
 
 {% block content %}
-<h1>Remote vaults</h1>
+<h1>원격 볼트</h1>
 <dl>
-  <dt>Bucket</dt>
+  <dt>버킷</dt>
   <dd>{{ bucket }}</dd>
-  <dt>Endpoint</dt>
+  <dt>엔드포인트</dt>
   <dd>{{ endpoint }}</dd>
 </dl>
 <div class="table-scroll">
   <table>
     <thead>
       <tr>
-        <th scope="col">Vault ID</th>
-        <th scope="col">Last modified (UTC)</th>
-        <th scope="col">Manifest size</th>
-        <th scope="col">This device</th>
+        <th scope="col">볼트 ID</th>
+        <th scope="col">마지막 수정 (UTC)</th>
+        <th scope="col">장부 크기</th>
+        <th scope="col">이 기기</th>
       </tr>
     </thead>
     <tbody id="remotes">

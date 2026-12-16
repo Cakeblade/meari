@@ -17,7 +17,7 @@ use crate::sync::{EngineError, SyncOutcome, SyncReport, TrashUsage};
 
 /// Detail recorded with every conflict copy issue.
 pub const CONFLICT_COPY_DETAIL: &str =
-    "this device's version was kept as a conflict copy; the original now holds the other version";
+    "이 기기의 버전을 충돌 사본으로 보관했습니다. 원본 경로에는 다른 기기의 버전이 반영되었습니다.";
 
 /// Trash usage above either limit opens an issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +216,7 @@ fn check_trash(usage: TrashUsage, limits: &TrashLimits) -> TrashCheck {
     TrashCheck {
         over_limit: entries > max_entries || bytes > max_bytes,
         detail: format!(
-            "trash holds {entries} entries, {bytes} bytes; the limit is {max_entries} entries or {max_bytes} bytes"
+            "휴지통에 {entries}개 항목({bytes}바이트)이 있습니다. 한도는 {max_entries}개 또는 {max_bytes}바이트입니다."
         ),
     }
 }
@@ -240,7 +240,8 @@ fn blocked_paths(report: &SyncReport) -> Option<Vec<BlockedPath>> {
         paths.entry(path.clone()).or_insert_with(|| {
             (
                 BlockedReason::InvalidName,
-                "this name is not valid UTF-8 and cannot be synced; rename it".to_owned(),
+                "이 이름은 올바른 UTF-8이 아니어서 동기화할 수 없습니다. 이름을 변경하세요."
+                    .to_owned(),
             )
         });
     }
@@ -262,18 +263,18 @@ fn describe_blocked_skip(reason: &SkipReason) -> Option<(BlockedReason, String)>
         SkipReason::InvalidName(problem) => Some((
             BlockedReason::InvalidName,
             format!(
-                "this name cannot be used on this device ({}); rename it on the device that created it",
+                "이 기기에서 사용할 수 없는 이름입니다({}). 만든 기기에서 이름을 변경하세요.",
                 describe_name_problem(*problem)
             ),
         )),
         SkipReason::CaseCollision => Some((
             BlockedReason::CaseCollision,
-            "another entry in this folder differs only in letter case; rename one of them"
+            "같은 폴더에 대소문자만 다른 항목이 있습니다. 둘 중 하나의 이름을 변경하세요."
                 .to_owned(),
         )),
         SkipReason::FileTooLarge { size, limit } => Some((
             BlockedReason::FileTooLarge,
-            format!("this file is larger than the sync limit ({size} bytes, limit {limit} bytes)"),
+            format!("동기화 용량 한도를 초과한 파일입니다({size}바이트, 한도 {limit}바이트)."),
         )),
         SkipReason::Undecidable
         | SkipReason::Unreadable
@@ -288,14 +289,16 @@ fn describe_blocked_skip(reason: &SkipReason) -> Option<(BlockedReason, String)>
 
 fn describe_name_problem(problem: NameProblem) -> String {
     match problem {
-        NameProblem::Empty => "is empty".to_owned(),
-        NameProblem::DotOrDotDot => "is . or ..".to_owned(),
-        NameProblem::Separator => "contains a path separator".to_owned(),
-        NameProblem::Nul => "contains a NUL character".to_owned(),
-        NameProblem::ReservedCharacter(character) => format!("contains '{character}'"),
-        NameProblem::ControlCharacter => "contains a control character".to_owned(),
-        NameProblem::ReservedDeviceName => "is a reserved device name".to_owned(),
-        NameProblem::TrailingDotOrSpace => "ends with a dot or space".to_owned(),
+        NameProblem::Empty => "비어 있음".to_owned(),
+        NameProblem::DotOrDotDot => "'.' 또는 '..'".to_owned(),
+        NameProblem::Separator => "경로 구분자 포함".to_owned(),
+        NameProblem::Nul => "NUL 문자 포함".to_owned(),
+        NameProblem::ReservedCharacter(character) => {
+            format!("허용되지 않는 문자 '{character}' 포함")
+        }
+        NameProblem::ControlCharacter => "제어 문자 포함".to_owned(),
+        NameProblem::ReservedDeviceName => "예약된 장치 이름".to_owned(),
+        NameProblem::TrailingDotOrSpace => "마침표 또는 공백으로 끝남".to_owned(),
     }
 }
 
@@ -324,10 +327,10 @@ fn approval_target(reasons: &[ApprovalReason]) -> String {
 pub fn describe_approval_reason(reason: &ApprovalReason) -> String {
     match reason {
         ApprovalReason::EmptyLocal { base_count } => {
-            format!("local folder is empty but {base_count} entries were synced before")
+            format!("로컬 폴더가 비어 있지만 이전에 동기화된 항목이 {base_count}개 있습니다")
         }
         ApprovalReason::EmptyRemote { base_count } => {
-            format!("remote manifest is empty but {base_count} entries were synced before")
+            format!("원격 장부가 비어 있지만 이전에 동기화된 항목이 {base_count}개 있습니다")
         }
         ApprovalReason::Hold {
             reason,
@@ -336,16 +339,16 @@ pub fn describe_approval_reason(reason: &ApprovalReason) -> String {
             summary_path,
         } => {
             let label = match reason {
-                HoldReason::MassCreate => "mass create",
-                HoldReason::MassUploadBytes => "mass upload",
-                HoldReason::MassDelete => "mass delete",
+                HoldReason::MassCreate => "대량 생성",
+                HoldReason::MassUploadBytes => "대량 업로드",
+                HoldReason::MassDelete => "대량 삭제",
             };
             let place = if summary_path.is_empty() {
-                "the vault root"
+                "볼트 루트"
             } else {
                 summary_path.as_str()
             };
-            format!("{label}: {affected_count} entries, {affected_bytes} bytes under {place}")
+            format!("{label}: {place} 아래 {affected_count}개 항목, {affected_bytes}바이트")
         }
     }
 }

@@ -171,7 +171,7 @@ async fn home_shows_each_vault_and_the_open_issues_with_their_forms() -> TestRes
         );
     }
     let papers = row(&page.html, "vault-papers").ok_or("papers row")?;
-    assert!(papers.to_ascii_lowercase().contains("hold"), "{papers}");
+    assert!(papers.contains("보류"), "{papers}");
     assert!(
         row(&page.html, &format!("issue-{closed}")).is_none(),
         "closed issues are not on the home page"

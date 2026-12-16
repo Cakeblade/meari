@@ -175,7 +175,7 @@ fn a_trash_is_over_the_limit_only_past_either_maximum() -> TestResult {
             Some(TrashCheck {
                 over_limit,
                 detail: format!(
-                    "trash holds {} entries, {} bytes; the limit is 2 entries or 100 bytes",
+                    "휴지통에 {}개 항목({}바이트)이 있습니다. 한도는 2개 또는 100바이트입니다.",
                     trash.entries, trash.bytes
                 ),
             }),
@@ -250,7 +250,7 @@ async fn a_daemon_round_opens_a_trash_issue_past_the_limit() -> TestResult {
     assert_eq!(
         issue.detail_msg,
         format!(
-            "trash holds 2 entries, 12 bytes; the limit is 1 entries or {} bytes",
+            "휴지통에 2개 항목(12바이트)이 있습니다. 한도는 1개 또는 {}바이트입니다.",
             u64::MAX
         )
     );

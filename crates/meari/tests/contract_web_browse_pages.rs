@@ -117,7 +117,7 @@ async fn index_of_lists_a_folder_like_an_ftp_listing() -> TestResult {
         title_of(""),
         "an empty dir is the root"
     );
-    for column in ["MODE", "STATUS", "HASH", "SIZE", "MODIFIED", "NAME"] {
+    for column in ["구분", "상태", "해시", "크기", "수정 시각 (UTC)", "이름"] {
         assert!(root.html.contains(column), "column {column}");
     }
     assert!(root.html.contains("[DIR]") && root.html.contains("[FILE]"));

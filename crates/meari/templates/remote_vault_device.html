@@ -1,14 +1,14 @@
 <td id="device-{{ vault_id }}">
   {% if let Some(path) = local_path %}
   {{ path }}
-  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">Browse</a>
-  <a href="/vaults/{{ vault_id|urlencode_strict }}/exclusions">Exclusions</a>
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">탐색</a>
+  <a href="/vaults/{{ vault_id|urlencode_strict }}/exclusions">제외 규칙</a>
   {% else %}
   <form class="connect-form" hx-post="/remote-vaults/connect" hx-target="#device-{{ vault_id }}" hx-swap="outerHTML">
     <input type="hidden" name="vault_id" value="{{ vault_id }}">
-    <label>Absolute local path <input name="local_path" required></label>
-    <label><input type="checkbox" name="no_default_filter" value="true"> Disable default filter</label>
-    <button type="submit">Connect</button>
+    <label>로컬 절대 경로 <input name="local_path" required></label>
+    <label><input type="checkbox" name="no_default_filter" value="true"> 기본 내장 필터 끄기</label>
+    <button type="submit">연결</button>
   </form>
   {% endif %}
 </td>

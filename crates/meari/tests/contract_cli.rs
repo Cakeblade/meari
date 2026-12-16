@@ -483,7 +483,7 @@ async fn an_emptied_vault_waits_for_the_approval_token() -> TestResult {
     std::fs::remove_file(a.vault_dir().join("todo.txt"))?;
     let held = a.sync().await?;
     assert_eq!(held.code, EXIT_NEEDS_APPROVAL, "{held:?}");
-    assert!(held.stdout.contains("empty"), "{held:?}");
+    assert!(held.stdout.contains("비어 있지만"), "{held:?}");
     let token = approval_token(&held)?;
     assert!(
         held.stdout

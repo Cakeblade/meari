@@ -98,9 +98,9 @@ impl Action {
 
     pub(super) fn failure_title(self) -> &'static str {
         match self {
-            Self::Open => "Meari: could not open the dashboard",
-            Self::Start => "Meari: daemon failed to start",
-            Self::Stop => "Meari: could not stop the daemon",
+            Self::Open => "Meari: 대시보드를 열 수 없음",
+            Self::Start => "Meari: 데몬 시작 실패",
+            Self::Stop => "Meari: 데몬 중지 실패",
         }
     }
 }

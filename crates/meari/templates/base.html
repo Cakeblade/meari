@@ -1,23 +1,23 @@
 <!doctype html>
-<html lang="en">
+<html lang="ko">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Dashboard{% endblock %} | Meari</title>
+  <title>{% block title %}대시보드{% endblock %} | Meari</title>
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"historyRestoreAsHxRequest":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"[45]..","swap":true,"error":true,"target":"#messages","swapOverride":"innerHTML"},{"code":"...","swap":false}]}'>
   <link rel="stylesheet" href="/assets/meari.css">
   <script src="/assets/htmx.min.js"></script>
 </head>
 <body>
   <header class="dashboard-header">
-    <nav aria-label="Dashboard">
-      <a href="/">Home</a>
-      <a href="/inbox">Inbox</a>
-      <a href="/vaults">Vaults</a>
-      <a href="/remote-vaults">Remote vaults</a>
+    <nav aria-label="대시보드">
+      <a href="/">홈</a>
+      <a href="/inbox">이슈 보관함</a>
+      <a href="/vaults">볼트</a>
+      <a href="/remote-vaults">원격 볼트</a>
     </nav>
     <form hx-post="/logout">
-      <button type="submit">Log out</button>
+      <button type="submit">로그아웃</button>
     </form>
   </header>
   <main>

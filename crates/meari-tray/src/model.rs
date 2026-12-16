@@ -94,24 +94,23 @@ impl TrayModel {
 fn tooltip(status: Option<&DaemonStatusResponse>, start_failure: Option<&str>) -> String {
     let Some(status) = status else {
         let Some(failure) = start_failure else {
-            return "Meari: daemon not running".to_owned();
+            return "Meari: 데몬 꺼짐".to_owned();
         };
-        let mut text = "Meari: failed to start: ".to_owned();
+        let mut text = "Meari: 시작 실패: ".to_owned();
         let budget = TOOLTIP_LIMIT - text.encode_utf16().count();
         append_shortened(&mut text, failure.chars(), budget);
         return text;
     };
 
     let mut text = match status.daemon_state {
-        DaemonState::Idle => "Meari: idle".to_owned(),
+        DaemonState::Idle => "Meari: 정상 (대기 중)".to_owned(),
         DaemonState::Syncing => format!(
-            "Meari: syncing ↑{} ↓{}",
+            "Meari: 동기화 중 ↑{} ↓{}",
             status.active_transfers.uploading, status.active_transfers.downloading,
         ),
         DaemonState::AttentionRequired => match status.unresolved_issue_count {
-            0 => "Meari: attention required".to_owned(),
-            1 => "Meari: 1 open issue".to_owned(),
-            count => format!("Meari: {count} open issues"),
+            0 => "Meari: 확인 필요".to_owned(),
+            count => format!("Meari: 열린 이슈 {count}건"),
         },
     };
     append_vault_errors(&mut text, &status.vaults);
@@ -170,10 +169,9 @@ fn append_shortened(text: &mut String, chars: impl Iterator<Item = char>, budget
 
 /// Formats a notification title and body for newly detected issues.
 pub fn new_issue_message(count: u64) -> (String, String) {
-    let noun = if count == 1 { "issue" } else { "issues" };
     (
-        format!("Meari: {count} new {noun}"),
-        format!("Open the dashboard to review the {noun}."),
+        format!("Meari: 새 이슈 {count}건"),
+        "대시보드를 열어 이슈를 확인하세요.".to_owned(),
     )
 }
 

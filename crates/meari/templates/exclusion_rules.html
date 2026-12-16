@@ -1,19 +1,19 @@
 <section id="exclusion-rules">
-  <h2>User exclusion rules ({{ rules.len() }} / {{ max_rules }})</h2>
-  <p>Use <code>/</code> separators. A leading <code>/</code> anchors a single name to the vault root; without it, a single name matches at any depth. Use <code>*</code> within a segment. Matching is ASCII case-insensitive. <code>**</code> and leading <code>!</code> are not allowed. Up to {{ max_rules }} rules per vault, 512 bytes per rule. Existing local and remote files at excluded paths are kept.</p>
+  <h2>사용자 제외 규칙 ({{ rules.len() }} / {{ max_rules }})</h2>
+  <p>구분자는 <code>/</code>를 사용합니다. 선행 <code>/</code>는 볼트 루트에 고정되며, 없으면 어느 깊이에서나 단일 이름과 일치합니다. 세그먼트 내에서는 <code>*</code>를 사용할 수 있고 ASCII 대소문자는 구분하지 않습니다. <code>**</code>와 선행 <code>!</code>는 허용되지 않습니다. 볼트당 최대 {{ max_rules }}개, 규칙당 512바이트까지 등록할 수 있으며 제외된 경로의 기존 로컬·원격 파일은 유지됩니다.</p>
   <form class="connect-form" hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/add" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
-    <label>Pattern <input name="pattern" required></label>
-    <button type="submit">Add rule</button>
+    <label>규칙 <input name="pattern" required></label>
+    <button type="submit">규칙 추가</button>
   </form>
   {% if rules.is_empty() %}
-  <p>No user exclusion rules.</p>
+  <p>사용자 제외 규칙이 없습니다.</p>
   {% else %}
   <div class="table-scroll">
     <table>
       <thead>
         <tr>
-          <th scope="col">Pattern</th>
-          <th scope="col">Actions</th>
+          <th scope="col">규칙</th>
+          <th scope="col">작업</th>
         </tr>
       </thead>
       <tbody>
@@ -23,7 +23,7 @@
           <td>
             <form hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/remove" hx-target="#exclusion-rules" hx-swap="outerHTML" hx-sync="#exclusion-rules:drop" hx-disabled-elt="find button">
               <input type="hidden" name="pattern" value="{{ rule }}">
-              <button type="submit">Remove</button>
+              <button type="submit">삭제</button>
             </form>
           </td>
         </tr>

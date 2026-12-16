@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 
-{% block title %}Exclusions — {{ vault_id }}{% endblock %}
+{% block title %}제외 규칙 — {{ vault_id }}{% endblock %}
 
 {% block content %}
-<h1>Exclusions for {{ vault_id }}</h1>
+<h1>{{ vault_id }} 제외 규칙</h1>
 <nav class="breadcrumb">
-  <a href="/vaults">Vaults</a>
-  / <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">Browse</a>
-  / <a href="/vaults/{{ vault_id|urlencode_strict }}/trash">Trash</a>
+  <a href="/vaults">볼트</a>
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/browse">탐색</a>
+  / <a href="/vaults/{{ vault_id|urlencode_strict }}/trash">휴지통</a>
 </nav>
 {% include "exclusion_default_filter.html" %}
 {% include "exclusion_rules.html" %}

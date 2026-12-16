@@ -1,17 +1,17 @@
 {% extends "base.html" %}
 
-{% block title %}Vaults{% endblock %}
+{% block title %}볼트{% endblock %}
 
 {% block content %}
-<h1>Vaults</h1>
+<h1>볼트</h1>
 <div class="table-scroll">
   <table>
     <thead>
       <tr>
-        <th scope="col">Vault</th>
-        <th scope="col">Local path</th>
-        <th scope="col">Views</th>
-        <th scope="col">Actions</th>
+        <th scope="col">볼트</th>
+        <th scope="col">로컬 경로</th>
+        <th scope="col">보기</th>
+        <th scope="col">작업</th>
       </tr>
     </thead>
     <tbody id="vaults">
@@ -21,11 +21,11 @@
     </tbody>
   </table>
 </div>
-<h2>Connect a vault</h2>
+<h2>볼트 연결</h2>
 <form class="connect-form" hx-post="/vaults" hx-target="#vaults" hx-swap="beforeend">
-  <label>Vault ID <input name="vault_id" required></label>
-  <label>Absolute local path <input name="local_path" required></label>
-  <label><input type="checkbox" name="no_default_filter" value="true"> Disable default filter</label>
-  <button type="submit">Connect</button>
+  <label>볼트 ID <input name="vault_id" required></label>
+  <label>로컬 절대 경로 <input name="local_path" required></label>
+  <label><input type="checkbox" name="no_default_filter" value="true"> 기본 내장 필터 끄기</label>
+  <button type="submit">연결</button>
 </form>
 {% endblock %}

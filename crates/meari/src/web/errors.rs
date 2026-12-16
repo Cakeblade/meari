@@ -53,9 +53,9 @@ impl ApiFailure {
             return (status, html).into_response();
         }
         let fallback = if fragment {
-            "<p>An error occurred.</p>"
+            "<p>오류가 발생했습니다.</p>"
         } else {
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Meari</title></head><body><p>An error occurred.</p></body></html>"
+            "<!doctype html><html lang=\"ko\"><head><meta charset=\"utf-8\"><title>Meari</title></head><body><p>오류가 발생했습니다.</p></body></html>"
         };
         (status, Html(fallback)).into_response()
     }
@@ -79,7 +79,7 @@ pub(super) fn for_path(path: &str, headers: &HeaderMap, error: ApiErrorCode) -> 
     if is_api_path(path) {
         api(error)
     } else {
-        ApiFailure::new(error, message(error)).into_html(headers)
+        ApiFailure::new(error, html_message(error)).into_html(headers)
     }
 }
 
@@ -99,7 +99,7 @@ pub(super) fn render(template: &impl Template) -> Result<Html<String>, ApiFailur
         tracing::error!(%error, "Could not render the dashboard template");
         ApiFailure::new(
             ApiErrorCode::Internal,
-            "The dashboard could not be rendered.",
+            "대시보드 화면을 렌더링할 수 없습니다.",
         )
     })
 }
@@ -111,6 +111,23 @@ pub(super) fn render_fragment(
     match fragment.and_then(|template| render(&template)) {
         Ok(html) => (status, html).into_response(),
         Err(error) => error.into_fragment(),
+    }
+}
+
+fn html_message(error: ApiErrorCode) -> &'static str {
+    match error {
+        ApiErrorCode::BadRequest => "요청이 올바르지 않습니다.",
+        ApiErrorCode::Unauthorized => "유효한 API 토큰이 필요합니다.",
+        ApiErrorCode::Forbidden => "접근이 거부되었습니다.",
+        ApiErrorCode::NotFound => "요청한 리소스를 찾을 수 없습니다.",
+        ApiErrorCode::MethodNotAllowed => "요청한 리소스에서 허용되지 않는 메서드입니다.",
+        ApiErrorCode::IssueClosed => "이미 처리된 이슈입니다.",
+        ApiErrorCode::ActionNotAllowed => "이 이슈에서는 해당 작업을 수행할 수 없습니다.",
+        ApiErrorCode::VaultConflict => "이미 등록된 볼트와 충돌합니다.",
+        ApiErrorCode::RemoteMismatch => "다른 원격 저장소에 속한 볼트입니다.",
+        ApiErrorCode::Internal => "내부 오류가 발생했습니다.",
+        ApiErrorCode::NotImplemented => "아직 구현되지 않은 기능입니다.",
+        ApiErrorCode::Unavailable => "데몬이 종료 중입니다.",
     }
 }
 

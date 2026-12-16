@@ -1,17 +1,17 @@
 {% extends "base.html" %}
 
 {% block content %}
-<h1>Meari dashboard</h1>
-<h2>Vault status</h2>
+<h1>Meari 대시보드</h1>
+<h2>볼트 상태</h2>
 <div class="table-scroll">
   <table>
     <thead>
       <tr>
-        <th scope="col">Vault</th>
-        <th scope="col">Status</th>
-        <th scope="col">Last sync (UTC)</th>
-        <th scope="col">Last error</th>
-        <th scope="col">Watch error</th>
+        <th scope="col">볼트</th>
+        <th scope="col">상태</th>
+        <th scope="col">마지막 동기화 (UTC)</th>
+        <th scope="col">최근 오류</th>
+        <th scope="col">감시 오류</th>
       </tr>
     </thead>
     <tbody>
@@ -24,11 +24,11 @@
         <td>{{ vault.watch_error }}</td>
       </tr>
       {% else %}
-      <tr><td colspan="5">No vaults connected.</td></tr>
+      <tr><td colspan="5">연결된 볼트가 없습니다.</td></tr>
       {% endfor %}
     </tbody>
   </table>
 </div>
-<h2>Open issues</h2>
+<h2>열린 이슈</h2>
 {% include "issue_table.html" %}
 {% endblock %}

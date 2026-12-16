@@ -116,7 +116,7 @@ pub(super) async fn restore(
             parse_item_token(&token).ok_or_else(|| {
                 ApiFailure::new(
                     ApiErrorCode::BadRequest,
-                    "A selected trash item has an invalid token.",
+                    "선택한 휴지통 항목의 토큰이 올바르지 않습니다.",
                 )
             })
         })
@@ -148,11 +148,11 @@ fn parse_item_token(token: &str) -> Option<TrashItemRef> {
 
 fn restore_status(status: RestoreItemStatus) -> &'static str {
     match status {
-        RestoreItemStatus::Restored => "restored",
-        RestoreItemStatus::AlreadyPresent => "already_present",
-        RestoreItemStatus::NotFound => "not_found",
-        RestoreItemStatus::RestorePathBlocked => "restore_path_blocked",
-        RestoreItemStatus::BlobMissing => "blob_missing",
+        RestoreItemStatus::Restored => "복원됨",
+        RestoreItemStatus::AlreadyPresent => "이미 있음",
+        RestoreItemStatus::NotFound => "찾을 수 없음",
+        RestoreItemStatus::RestorePathBlocked => "경로 막힘",
+        RestoreItemStatus::BlobMissing => "데이터 없음",
     }
 }
 

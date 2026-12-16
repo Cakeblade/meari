@@ -337,12 +337,8 @@ fn view_of(status: Option<DaemonStatusResponse>) -> meari_tray::View {
 #[test]
 fn the_tooltip_says_what_the_daemon_is_doing() {
     let offline = view_of(None);
-    assert!(
-        offline.tooltip.contains("not running"),
-        "{}",
-        offline.tooltip
-    );
-    assert!(view_of(Some(idle(None))).tooltip.contains("idle"));
+    assert!(offline.tooltip.contains("데몬 꺼짐"), "{}", offline.tooltip);
+    assert!(view_of(Some(idle(None))).tooltip.contains("정상"));
 
     let mut syncing = status(DaemonState::Syncing, 0, None, Vec::new());
     syncing.active_transfers = ActiveTransfers {
@@ -350,7 +346,7 @@ fn the_tooltip_says_what_the_daemon_is_doing() {
         downloading: 3,
     };
     let syncing = view_of(Some(syncing)).tooltip;
-    assert!(syncing.contains("syncing"), "{syncing}");
+    assert!(syncing.contains("동기화 중"), "{syncing}");
     assert!(syncing.contains('2') && syncing.contains('3'), "{syncing}");
 
     let issues = view_of(Some(status(
@@ -360,7 +356,7 @@ fn the_tooltip_says_what_the_daemon_is_doing() {
         Vec::new(),
     )));
     assert!(
-        issues.tooltip.contains("2 open issues"),
+        issues.tooltip.contains("열린 이슈 2건"),
         "{}",
         issues.tooltip
     );
@@ -371,7 +367,7 @@ fn the_tooltip_says_what_the_daemon_is_doing() {
         Vec::new(),
     )));
     assert!(
-        held.tooltip.contains("attention required"),
+        held.tooltip.contains("확인 필요"),
         "a hold seen before its issue: {}",
         held.tooltip
     );
@@ -445,27 +441,19 @@ fn a_start_failure_stays_until_the_daemon_answers() {
     model.on_start_finished(Some("exited with code 1; see daemon.log".to_owned()));
     let failed = model.view();
     assert!(failed.can_start, "a failed start can be tried again");
-    assert!(
-        failed.tooltip.contains("failed to start"),
-        "{}",
-        failed.tooltip
-    );
+    assert!(failed.tooltip.contains("시작 실패"), "{}", failed.tooltip);
     assert!(failed.tooltip.contains("daemon.log"), "{}", failed.tooltip);
     assert!(utf16_len(&failed.tooltip) <= 127);
 
     model.on_status(None);
     model.on_status(None);
     assert!(
-        model.view().tooltip.contains("failed to start"),
+        model.view().tooltip.contains("시작 실패"),
         "later offline polls keep the failure"
     );
     model.on_status(Some(idle(None)));
     let recovered = model.view();
-    assert!(
-        !recovered.tooltip.contains("failed"),
-        "{}",
-        recovered.tooltip
-    );
+    assert!(!recovered.tooltip.contains("실패"), "{}", recovered.tooltip);
 
     model.on_status(None);
     model.on_start_requested();
@@ -475,7 +463,7 @@ fn a_start_failure_stays_until_the_daemon_answers() {
         started.can_start,
         "offline until the next poll sees the daemon"
     );
-    assert!(!started.tooltip.contains("failed"));
+    assert!(!started.tooltip.contains("실패"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -531,13 +519,10 @@ fn a_shrinking_latest_issue_resets_the_baseline_quietly() {
 fn issue_notices_say_meari_and_count() {
     let (one, _) = new_issue_message(1);
     assert!(one.starts_with("Meari:"), "{one}");
-    assert!(
-        one.contains("1 new issue") && !one.contains("issues"),
-        "{one}"
-    );
+    assert!(one.contains("새 이슈 1건"), "{one}");
     let (three, body) = new_issue_message(3);
     assert!(
-        three.starts_with("Meari:") && three.contains("3 new issues"),
+        three.starts_with("Meari:") && three.contains("새 이슈 3건"),
         "{three}"
     );
     assert!(!body.trim().is_empty(), "the notice says what to do");

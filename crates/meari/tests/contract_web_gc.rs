@@ -181,7 +181,7 @@ async fn the_inbox_page_offers_an_empty_trash_button() -> TestResult {
             vec!["approve_gc".to_owned(), "acknowledge".to_owned()],
             "{uri}: {issue_row}"
         );
-        assert!(issue_row.contains("Empty trash"), "{uri}: {issue_row}");
+        assert!(issue_row.contains("휴지통 비우기"), "{uri}: {issue_row}");
     }
     Ok(())
 }

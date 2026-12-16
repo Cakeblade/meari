@@ -1,9 +1,9 @@
 <section id="default-filter">
-  <h2>Default filter</h2>
-  <p>Status: <strong>{% if use_default_filter %}Enabled{% else %}Disabled{% endif %}</strong></p>
-  <p>The built-in default filter ignores common VCS, dependency, and temporary files (such as <code>.git</code> and <code>node_modules</code>). Turning it off may sync those paths; engine-internal temporary files remain excluded.</p>
+  <h2>기본 내장 필터</h2>
+  <p>상태: <strong>{% if use_default_filter %}켜짐{% else %}꺼짐{% endif %}</strong></p>
+  <p>기본 내장 필터는 <code>.git</code>, <code>node_modules</code> 등 일반적인 VCS·의존성·임시 파일을 자동으로 제외합니다. 필터를 끄면 해당 경로가 동기화될 수 있으며, 엔진 내부 임시 파일은 계속 제외됩니다.</p>
   <form hx-post="/vaults/{{ vault_id|urlencode_strict }}/exclusions/default-filter" hx-target="#default-filter" hx-swap="outerHTML" hx-sync="#default-filter:drop" hx-disabled-elt="find button">
     <input type="hidden" name="use_default_filter" value="{% if use_default_filter %}false{% else %}true{% endif %}">
-    <button type="submit">{% if use_default_filter %}Disable default filter{% else %}Enable default filter{% endif %}</button>
+    <button type="submit">{% if use_default_filter %}기본 필터 끄기{% else %}기본 필터 켜기{% endif %}</button>
   </form>
 </section>

@@ -1,14 +1,14 @@
 <!doctype html>
-<html lang="en">
+<html lang="ko">
 <head>
   <meta charset="utf-8">
   <title>Meari</title>
 </head>
 <body>
   {% if expired %}
-  <p>This login link has expired. Run <code>meari dashboard</code> again.</p>
+  <p>이 로그인 링크는 만료되었습니다. <code>meari dashboard</code>를 다시 실행하세요.</p>
   {% else %}
-  <p>Run <code>meari dashboard</code> on this computer to sign in.</p>
+  <p>로그인하려면 이 컴퓨터에서 <code>meari dashboard</code>를 실행하세요.</p>
   {% endif %}
 </body>
 </html>

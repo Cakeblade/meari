@@ -135,7 +135,7 @@ async fn a_hold_shows_in_status_and_inbox_and_sync_accept_resolves_it() -> TestR
         &inbox,
         EXIT_OK,
         &[
-            "local folder is empty but 3 entries were synced before",
+            "로컬 폴더가 비어 있지만 이전에 동기화된 항목이 3개 있습니다",
             &format!("approve: meari inbox approve {issue}"),
         ],
     )?;
@@ -503,7 +503,7 @@ async fn a_blocked_path_shows_in_the_inbox_until_meari_sync_sees_it_fixed() -> T
         &inbox,
         EXIT_OK,
         &[
-            "contains a NUL character",
+            "NUL 문자 포함",
             &format!("acknowledge: meari inbox ack {issue}"),
         ],
     )?;
