@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Dry-run build label (does not publish a GitHub Release)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override .cargo/config.toml's Windows-only target-dir across all CI runners.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  check:
+    name: Format, clippy, docs, and tests (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings -D missing_docs
+        run: cargo doc --workspace --no-deps
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build meari and meari-tray separately
+        # Build each binary in its own invocation so object_store's TLS features
+        # do not unify into meari-tray (docs/tech-stack.md §4).
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p meari
+          cargo build --release --locked -p meari-tray
+
+      - name: Package Windows release archive
+        shell: pwsh
+        env:
+          RELEASE_LABEL: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "meari-win"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/meari.exe" $stage
+          Copy-Item "target/release/meari-tray.exe" $stage
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/meari-$($env:RELEASE_LABEL)-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+          Get-Item $archive | Select-Object Name, Length
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: meari-windows-x86_64
+          path: dist/meari-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64, ubuntu-22.04 glibc)
+    needs: check
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build meari
+        run: cargo build --release --locked -p meari
+
+      - name: Package Linux release archive
+        env:
+          RELEASE_LABEL: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          mkdir -p dist
+          archive="dist/meari-${RELEASE_LABEL}-linux-x86_64.tar.gz"
+          tar -C target/release -czf "$archive" meari
+          ls -lh "$archive"
+
+      - name: Upload Linux archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: meari-linux-x86_64
+          path: dist/meari-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum meari-*.zip meari-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/meari-*.zip dist/meari-*.tar.gz dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --title "Meari $TAG" \
+            --generate-notes

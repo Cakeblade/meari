@@ -41,6 +41,28 @@ meari dashboard
 
 ---
 
+## 릴리즈 및 업데이트
+
+- **새 버전 릴리즈 발행 (GitHub Actions 자동 빌드):**
+  ```powershell
+  # Cargo.toml의 [workspace.package].version을 갱신·커밋한 뒤 태그 푸시
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+  [`.github/workflows/release.yml`](./.github/workflows/release.yml)가 `fmt`·`clippy`·`cargo doc`·`test` 검증 후 Windows(`meari.exe` + `meari-tray.exe` 분리 빌드 `.zip`), Linux(`meari` `.tar.gz`), `SHA256SUMS.txt`를 GitHub Release에 자동 업로드한다.
+- **기기별 원클릭 설치·업데이트 (SHA-256 검증 + 데몬·트레이 안전 재시작):**
+  ```powershell
+  # Windows
+  pwsh -NoProfile -File scripts/update.ps1
+  ```
+  ```sh
+  # Linux
+  bash scripts/update.sh
+  ```
+  *(비공개 저장소는 `gh auth login` 상태이거나 `GH_TOKEN` / `GITHUB_TOKEN` 환경 변수를 사용한다.)*
+
+---
+
 ## 자동 생성 코드 문서 (Rustdoc)
 
 워크스페이스 6개 크레이트의 공개 API(및 내부 항목) 문서를 로컬에서 빌드해 브라우저로 열람할 수 있다.
