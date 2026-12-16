@@ -204,7 +204,7 @@ fn new_database_starts_at_v4_and_v3_migrates_with_backup() -> TestResult {
     let dir = tempfile::tempdir()?;
     let fresh = dir.path().join("fresh.db");
     drop(SqliteStateIndex::open(&fresh)?);
-    assert_eq!(raw_user_version(&fresh)?, 4);
+    assert_eq!(raw_user_version(&fresh)?, 5);
     assert!(has_column(&fresh, "inbox_issues", "excludable")?);
     assert!(has_column(&fresh, "vault_exclusions", "pattern")?);
     assert!(!dir.path().join("fresh.db.v3-backup").exists());
@@ -220,7 +220,7 @@ fn new_database_starts_at_v4_and_v3_migrates_with_backup() -> TestResult {
     assert!(!hold.excludable);
     assert_eq!(hold.approval_token.as_deref(), Some("tok-v3"));
     drop(index);
-    assert_eq!(raw_user_version(&v3_path)?, 4);
+    assert_eq!(raw_user_version(&v3_path)?, 5);
     let v3_backup = dir.path().join("v3.db.v3-backup");
     assert_eq!(raw_user_version(&v3_backup)?, 3);
     assert!(!has_column(&v3_backup, "inbox_issues", "excludable")?);
@@ -230,13 +230,13 @@ fn new_database_starts_at_v4_and_v3_migrates_with_backup() -> TestResult {
     let writer = v1_database(&v1_path)?;
     drop(SqliteStateIndex::open(&v1_path)?);
     drop(writer);
-    assert_eq!(raw_user_version(&v1_path)?, 4);
+    assert_eq!(raw_user_version(&v1_path)?, 5);
     assert_eq!(raw_user_version(&dir.path().join("v1.db.v1-backup"))?, 1);
     assert_eq!(raw_user_version(&dir.path().join("v1.db.v2-backup"))?, 2);
     assert_eq!(raw_user_version(&dir.path().join("v1.db.v3-backup"))?, 3);
 
-    // Future schema version 5 is rejected.
-    Connection::open(&fresh)?.execute_batch("PRAGMA user_version = 5")?;
+    // Future schema version 6 is rejected.
+    Connection::open(&fresh)?.execute_batch("PRAGMA user_version = 6")?;
     assert!(matches!(
         SqliteStateIndex::open(&fresh),
         Err(IndexError::Backend(_))

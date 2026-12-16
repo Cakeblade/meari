@@ -1,7 +1,7 @@
 //! Client-side discovery and HTTP setup for the running daemon.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,11 +34,29 @@ pub fn discover(state_dir: &Path) -> io::Result<Option<HttpDiscovery>> {
 }
 
 fn read_discovery(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if file.metadata()?.permissions().mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "discovery file {} is writable by group or others; run chmod 600 {}",
+                    path.display(),
+                    path.display()
+                ),
+            ));
+        }
     }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 pub(super) fn read_daemon(state_dir: &Path) -> CommandResult<Option<(u16, ApiToken)>> {

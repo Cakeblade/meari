@@ -1,6 +1,6 @@
 use std::io::{self, Cursor};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meari_core::model::{EntryRecord, NodeSnapshot, VaultManifest};
 use meari_core::policy::SyncPlan;
@@ -16,6 +16,8 @@ use super::plan::{Draft, PlannedRound, RoundInput, snapshot_key};
 use super::{EngineError, SyncEngine, SyncOptions, SyncReport, TrashUsage};
 
 const MAX_COMMIT_ATTEMPTS: u32 = 3;
+const MAX_CLOCK_DRIFT: Duration = Duration::from_secs(30);
+const MAX_UPLOAD_COMMIT_AGE: Duration = Duration::from_secs(3_600);
 
 pub(super) enum PreparedRound {
     NeedsApproval(SyncReport),
@@ -100,42 +102,16 @@ impl SyncEngine {
             if attempt_count == MAX_COMMIT_ATTEMPTS {
                 break;
             }
-            control
-                .wait_before_commit(
-                    vault_id,
-                    "uploading blobs",
-                    self.upload_blobs(
-                        vault_id,
-                        input.root,
-                        &planned.plan,
-                        &remote.manifest,
-                        &control.transfers,
-                    ),
-                )
+            let (manifest, commit_result) = self
+                .try_commit_round(input, manifest_key, &remote, &planned.plan)
                 .await?;
-            let manifest = build_manifest(&remote, &planned.plan, input.options)?;
-            let (manifest, raw, size) = control
-                .wait_before_commit(vault_id, "encoding manifest", async {
-                    Ok(self.encode_manifest(manifest).await?)
-                })
-                .await?;
-            let condition = remote.write_condition();
-            control.check_cancelled(vault_id, "before manifest commit")?;
-            let error = match self
-                .store
-                .put_stream(manifest_key, Box::pin(Cursor::new(raw)), size, condition)
-                .await
-            {
+            let error = match commit_result {
                 Ok(etag) => {
                     return Ok(PreparedRound::Ready {
                         planned,
                         etag: Some(etag),
                         trash: TrashUsage::measure(&manifest.trash),
                     });
-                }
-                Err(error @ StorageError::Unauthorized(_)) => {
-                    control.check_cancelled(vault_id, "committing manifest")?;
-                    return Err(error.into());
                 }
                 Err(error) => error,
             };
@@ -169,6 +145,60 @@ impl SyncEngine {
         Err(EngineError::CommitContention {
             attempts: MAX_COMMIT_ATTEMPTS,
         })
+    }
+
+    async fn try_commit_round(
+        &self,
+        input: &RoundInput<'_>,
+        manifest_key: &str,
+        remote: &RemoteManifest,
+        plan: &SyncPlan,
+    ) -> Result<(VaultManifest, Result<ETag, StorageError>), EngineError> {
+        let control = input.control;
+        let vault_id = input.vault_id;
+        let (wall_start, mono_start) = (SystemTime::now(), tokio::time::Instant::now());
+        control
+            .wait_before_commit(
+                vault_id,
+                "uploading blobs",
+                self.upload_blobs(
+                    vault_id,
+                    input.root,
+                    plan,
+                    &remote.manifest,
+                    &control.transfers,
+                ),
+            )
+            .await?;
+        let manifest = build_manifest(remote, plan, input.options)?;
+        let (manifest, raw, size) = control
+            .wait_before_commit(vault_id, "encoding manifest", async {
+                Ok(self.encode_manifest(manifest).await?)
+            })
+            .await?;
+        let condition = remote.write_condition();
+        control.check_cancelled(vault_id, "before manifest commit")?;
+        if let Some(reason) = upload_stale(
+            wall_start,
+            mono_start,
+            SystemTime::now(),
+            tokio::time::Instant::now(),
+        ) {
+            tracing::warn!(vault_id, reason = %reason, "aborting manifest commit after stale upload");
+            return Err(EngineError::Storage(StorageError::TransientNetwork(reason)));
+        }
+        match self
+            .store
+            .put_stream(manifest_key, Box::pin(Cursor::new(raw)), size, condition)
+            .await
+        {
+            Ok(etag) => Ok((manifest, Ok(etag))),
+            Err(error @ StorageError::Unauthorized(_)) => {
+                control.check_cancelled(vault_id, "committing manifest")?;
+                Err(error.into())
+            }
+            Err(error) => Ok((manifest, Err(error))),
+        }
     }
 
     pub(super) async fn read_manifest(&self, key: &str) -> Result<RemoteManifest, EngineError> {
@@ -240,6 +270,55 @@ pub(super) fn into_base_snapshots(records: Vec<EntryRecord>) -> Vec<NodeSnapshot
         .collect();
     snapshots.sort_by(|left, right| snapshot_key(left).cmp(&snapshot_key(right)));
     snapshots
+}
+
+fn upload_stale(
+    wall_start: SystemTime,
+    mono_start: tokio::time::Instant,
+    wall_now: SystemTime,
+    mono_now: tokio::time::Instant,
+) -> Option<String> {
+    let mono_elapsed = mono_now.saturating_duration_since(mono_start);
+    if mono_elapsed > MAX_UPLOAD_COMMIT_AGE {
+        return Some(format!(
+            "upload took {}s (commit window {}s)",
+            mono_elapsed.as_secs(),
+            MAX_UPLOAD_COMMIT_AGE.as_secs()
+        ));
+    }
+    match wall_now.duration_since(wall_start) {
+        Ok(wall_elapsed) => {
+            if wall_elapsed > MAX_UPLOAD_COMMIT_AGE {
+                return Some(format!(
+                    "upload wall time {}s exceeded commit window {}s",
+                    wall_elapsed.as_secs(),
+                    MAX_UPLOAD_COMMIT_AGE.as_secs()
+                ));
+            }
+            let drift = wall_elapsed.abs_diff(mono_elapsed);
+            if drift > MAX_CLOCK_DRIFT {
+                return Some(format!(
+                    "system clock shifted by {}s during upload (wall {}s vs mono {}s)",
+                    drift.as_secs(),
+                    wall_elapsed.as_secs(),
+                    mono_elapsed.as_secs()
+                ));
+            }
+            None
+        }
+        Err(error) => {
+            let backward = error.duration();
+            let drift = mono_elapsed.saturating_add(backward);
+            if backward > MAX_CLOCK_DRIFT || drift > MAX_CLOCK_DRIFT {
+                return Some(format!(
+                    "system clock moved backward by {}s during upload (mono {}s)",
+                    backward.as_secs(),
+                    mono_elapsed.as_secs()
+                ));
+            }
+            None
+        }
+    }
 }
 
 fn build_manifest(
@@ -317,5 +396,105 @@ mod tests {
             mtime_ns: i64::from(byte),
             status: SyncStatus::Dirty,
         }
+    }
+
+    #[test]
+    fn upload_stale_accepts_normal_and_boundary_durations() {
+        let wall_start = UNIX_EPOCH + Duration::from_secs(10_000);
+        let mono_start = tokio::time::Instant::now();
+
+        assert_eq!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start + Duration::from_secs(10),
+                mono_start + Duration::from_secs(10),
+            ),
+            None
+        );
+        assert_eq!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start + Duration::from_secs(30),
+                mono_start,
+            ),
+            None
+        );
+        assert_eq!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start + MAX_UPLOAD_COMMIT_AGE,
+                mono_start + MAX_UPLOAD_COMMIT_AGE,
+            ),
+            None
+        );
+        assert_eq!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start - Duration::from_secs(30),
+                mono_start,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn upload_stale_rejects_sleep_jump_backward_clock_and_age_limit() {
+        let wall_start = UNIX_EPOCH + Duration::from_secs(10_000);
+        let mono_start = tokio::time::Instant::now();
+
+        // Sleep jump: wall clock advances +45s while monotonic clock advances +1s.
+        assert!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start + Duration::from_secs(45),
+                mono_start + Duration::from_secs(1),
+            )
+            .is_some()
+        );
+        // Wall clock jumps backward >30s.
+        assert!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start - Duration::from_secs(31),
+                mono_start,
+            )
+            .is_some()
+        );
+        // Smaller backward step combined with monotonic progress exceeds 30s drift.
+        assert!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start - Duration::from_secs(10),
+                mono_start + Duration::from_secs(21),
+            )
+            .is_some()
+        );
+        // Monotonic elapsed exceeds 1 hour.
+        assert!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start + MAX_UPLOAD_COMMIT_AGE + Duration::from_secs(1),
+                mono_start + MAX_UPLOAD_COMMIT_AGE + Duration::from_secs(1),
+            )
+            .is_some()
+        );
+        // Monotonic elapsed alone exceeds 1 hour.
+        assert!(
+            upload_stale(
+                wall_start,
+                mono_start,
+                wall_start,
+                mono_start + MAX_UPLOAD_COMMIT_AGE + Duration::from_secs(1),
+            )
+            .is_some()
+        );
     }
 }

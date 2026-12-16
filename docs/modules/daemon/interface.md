@@ -133,6 +133,20 @@ pub trait StateIndex: Send + Sync {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
 
+    /// [필터 세대 검증 원자적 갱신] (M7 후속 감사, 스키마 v5) 단일 `IMMEDIATE` 트랜잭션 안에서
+    /// 현재 볼트의 `filter_gen`이 `expected_filter_gen`과 다른지 검사하고, 다르면 진행 중 라운드의
+    /// 낡은 해시가 무효화를 덮어쓰지 않도록 모든 `Upsert`의 `local_hash`를 `None`으로 비운 뒤 반영한다.
+    /// 기본 구현은 `apply_batch`에 위임한다.
+    fn apply_batch_for_filter_gen(
+        &self,
+        vault_id: &str,
+        mutations: &[IndexMutation],
+        new_remote_etag: Option<&str>,
+        _expected_filter_gen: i64,
+    ) -> Result<(), IndexError> {
+        self.apply_batch(vault_id, mutations, new_remote_etag)
+    }
+
     /// [볼트 등록] (M2) 기본 필터를 켠 채(`filter_preset = true`) 새 볼트를 등록한다.
     /// 기본 구현이 `register_vault_with_filter(..., true)`에 위임한다.
     fn register_vault(
@@ -889,9 +903,9 @@ pub fn resumed_from_sleep(wall_elapsed: Option<Duration>, monotonic_elapsed: Dur
 * **종료 순서:**
   1. 신호(Ctrl+C 등) 또는 `POST /api/v1/shutdown`이 같은 종료 토큰을 건다. 이때부터 `shutdown`을 뺀 모든 쓰기 요청(POST·DELETE)은 `503 unavailable`이다.
   2. HTTP 서버는 새 연결을 받지 않는다(axum 우아한 종료). 진행 중인 복원 작업은 커밋 전이면 `Cancelled`로 끝나고, 커밋 중이면 끝까지 간다(§7 5번).
-  3. HTTP 우아한 종료, 작업 추적기(복원), 볼트 루프를 **`shutdown_grace`(30초) 하나로** 같이 기다린다. axum의 우아한 종료는 진행 중인 요청을 기한 없이 기다리므로 이 유예로 묶는다. 넘으면 경고 로그를 남기고 남은 것을 버린다.
-  4. `http.json`을 지운다. 잠금을 쥐고 있으므로 이 파일은 이 데몬의 것이다. 지우기 실패는 경고 로그다(다음 클라이언트가 풀린 잠금으로 "꺼짐"을 안다).
-  5. 데몬 잠금을 놓는다.
+  3. HTTP 우아한 종료, 작업 추적기(복원), 볼트 루프를 **`shutdown_grace`(30초) 하나로** 같이 기다린다. axum의 우아한 종료는 진행 중인 요청을 기한 없이 기다리므로 이 유예로 묶는다. 넘으면 경고 로그를 남기고 남은 것을 버린다. **이 유예 동안에도 `http.json`을 지우기 전까지는 리스너 소켓 복제 가드로 해당 포트 점유를 유지해 다른 프로세스에 포트가 재할당되는 일을 막는다.**
+  4. `http.json`을 지운 뒤 포트 점유 가드와 데몬 잠금을 놓는다. 잠금을 쥐고 있으므로 이 파일은 이 데몬의 것이다. 지우기 실패는 경고 로그다(다음 클라이언트가 풀린 잠금으로 "꺼짐"을 안다).
+  5. Unix에서는 `http.json`도 `0o600`으로 생성하며, 발견 절차(`discover`)는 그룹·타인 쓰기 권한(`0o022`)이 열린 `http.json`을 거부한다. 기동 시와 `meari setup` 저장 전에는 등록된 모든 볼트와 상태 폴더의 중첩(`state_outside_vault`)을 재검사한다.
 * **DB 연결:** HTTP 계층은 `state.db`에 연결을 하나 따로 연다(`SqliteStateIndex::open`). 볼트 루프의 큰 `apply_batch` 뒤에 API 읽기가 줄 서지 않게 하려는 것이다. 쓰기(결재 요청, 확인, 볼트 등록)는 `IMMEDIATE` 트랜잭션과 `busy_timeout`으로 데몬의 쓰기와 줄을 선다(§2 6번).
   * 블로킹 DB 호출은 `spawn_blocking`으로 부른다.
 * **엔진:** 휴지통 목록·복원(§7)은 `context.engine`을 쓴다. 기기 이름과 원격은 `context.device_name`·`context.remote`다.

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use meari_core::api::ActiveTransfers;
 use meari_core::builtin::{ExclusionRule, VaultPathFilter};
 use meari_core::daemon::{ContentHasher, PathFilter};
-use meari_core::index::{IndexError, IndexMutation, RemoteIdentity, StateIndex, VaultRecord};
+use meari_core::index::{IndexError, RemoteIdentity, StateIndex, VaultRecord};
 use meari_core::model::{EntryKey, EntryRecord, TrashEntry, manifest_object_key};
 use meari_core::names::{NameProblem, NameRules, check_name};
 use meari_core::policy::{ConflictNamer, GcPlanner, SafetyThresholds, SyncPlan, SyncPlanner};
@@ -353,8 +353,7 @@ impl SyncEngine {
             .collect::<Result<Vec<_>, _>>()
             .map_err(IndexError::from)?;
         let snapshot = FilterSnapshot {
-            filter_preset: vault.filter_preset,
-            raw_rules,
+            filter_gen: vault.filter_gen,
         };
         let filter = VaultPathFilter::with_default(
             vault.filter_preset,
@@ -439,23 +438,12 @@ impl SyncEngine {
         let id = vault_id.to_owned();
         tokio::task::spawn_blocking(move || {
             report::invalidate_local_hashes(index.as_ref(), &id, &mut mutations, &changed)?;
-            let filter_changed = match index.vault_filter(&id)? {
-                Some((current_vault, current_rules)) => {
-                    current_vault.filter_preset != filter_snapshot.filter_preset
-                        || current_rules != filter_snapshot.raw_rules
-                }
-                None => true,
-            };
-            if filter_changed {
-                // Mid-round rule or preset changes may have invalidated Base local_hash values;
-                // do not restore stale hashes from this in-flight snapshot.
-                for mutation in &mut mutations {
-                    if let IndexMutation::Upsert(entry) = mutation {
-                        entry.local_hash = None;
-                    }
-                }
-            }
-            index.apply_batch(&id, &mutations, etag.as_ref().map(|value| value.0.as_str()))
+            index.apply_batch_for_filter_gen(
+                &id,
+                &mutations,
+                etag.as_ref().map(|value| value.0.as_str()),
+                filter_snapshot.filter_gen,
+            )
         })
         .await
         .map_err(io::Error::other)??;
@@ -463,10 +451,9 @@ impl SyncEngine {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FilterSnapshot {
-    filter_preset: bool,
-    raw_rules: Vec<String>,
+    filter_gen: i64,
 }
 
 struct PreparedVault {

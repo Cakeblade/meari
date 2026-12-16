@@ -318,14 +318,11 @@ fn missing_ancestor_dirs(
     let targets = plan
         .downloads
         .iter()
-        .map(|op| (&op.entry, false))
-        .chain(plan.conflicts.iter().map(|op| (&op.remote_entry, true)));
-    for (entry, conflict) in targets {
+        .map(|op| &op.entry)
+        .chain(plan.conflicts.iter().map(|op| &op.remote_entry));
+    for entry in targets {
         if entry.is_dir {
             planned_dirs.insert(snapshot_key(entry));
-            if !conflict {
-                continue;
-            }
         }
         let mut parent_dir = entry.parent_dir.as_str();
         while !parent_dir.is_empty() {

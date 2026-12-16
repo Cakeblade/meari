@@ -601,6 +601,7 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
             last_synced_at_ms: None,
             last_error: None,
             watch_error: None,
+            filter_gen: 0,
         },
         "data is kept and the stale `syncing` state becomes `synced`"
     );
@@ -611,8 +612,8 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     assert_eq!(old.approval_token, None);
     assert!(!old.approval_requested);
     drop(index);
-    // M7-a: a v1 database goes on to the current version 4 (contract_index_v4.rs).
-    assert_eq!(raw_user_version(&path)?, 4);
+    // A v1 database goes on to the current version 5 (contract_index_v5.rs).
+    assert_eq!(raw_user_version(&path)?, 5);
 
     // The backup is a consistent v1 copy, including rows that were still in the WAL.
     assert_eq!(raw_user_version(&backup)?, 1);
@@ -627,7 +628,7 @@ fn a_v1_database_is_backed_up_and_migrated() -> TestResult {
     let before = std::fs::read(&backup)?;
     drop(SqliteStateIndex::open(&path)?);
     assert_eq!(std::fs::read(&backup)?, before);
-    assert_eq!(raw_user_version(&path)?, 4);
+    assert_eq!(raw_user_version(&path)?, 5);
     Ok(())
 }
 

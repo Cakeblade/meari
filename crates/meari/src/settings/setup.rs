@@ -286,6 +286,7 @@ fn read_notices(state_dir: &Path, remote: &RemoteIdentity) -> CommandResult<Noti
     let mut mismatched = Vec::new();
     if let Some(index) = state::open_existing(state_dir)? {
         for record in index.list_vaults().map_err(|error| error.to_string())? {
+            crate::paths::state_outside_vault(state_dir, Path::new(&record.local_path))?;
             if record.remote != *remote {
                 mismatched.push(format!(
                     "warning: vault {}: {}",

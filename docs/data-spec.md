@@ -28,13 +28,14 @@
 
 운영체제 데이터 경로(Windows `%LOCALAPPDATA%\meari`, Linux `$XDG_DATA_HOME/meari` 또는 `~/.local/share/meari`)에 위치하는 단일 SQLite DB(`WAL` 모드 활성화)에서 모든 볼트와 이슈 상태를 관리한다.
 
-* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 현재 버전은 4(M7)이다.
-  * 0(새 DB)이면 아래 스키마를 만들고 4로 설정한다.
-  * 1(M2)이면 "v1 → v2" → "v2 → v3" → "v3 → v4"를 이어서 한다.
-  * 2(M3·M4)면 "v2 → v3" → "v3 → v4"를 이어서 한다.
-  * 3(M5·M6)이면 "v3 → v4 이전"을 한다.
-  * 4이면 그대로 연다.
-  * 4보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
+* **스키마 버전:** `PRAGMA user_version`으로 관리한다. 현재 버전은 5(M7 후속 감사)이다.
+  * 0(새 DB)이면 아래 스키마를 만들고 5로 설정한다.
+  * 1(M2)이면 "v1 → v2" → "v2 → v3" → "v3 → v4" → "v4 → v5"를 이어서 한다.
+  * 2(M3·M4)면 "v2 → v3" → "v3 → v4" → "v4 → v5"를 이어서 한다.
+  * 3(M5·M6)이면 "v3 → v4" → "v4 → v5"를 이어서 한다.
+  * 4(M7)이면 "v4 → v5 이전"을 한다.
+  * 5이면 그대로 연다.
+  * 5보다 크면 더 새 버전의 Meari가 만든 DB이므로 열기를 거부한다.
   * 한 단계를 커밋하면 돌아가지 않고 다음 단계로 이어 간다. 단계 사이에 강제 종료되면 다음 열기가 남은 단계부터 한다.
 * **v1 → v2 이전 (M3):**
   * **백업:** 이전 트랜잭션에 들어가기 전에 `VACUUM INTO`로 일관된 백업을 DB 파일 옆에 `<DB 파일 이름>.v1-backup`(기본 `state.db.v1-backup`)으로 만든다.
@@ -63,6 +64,11 @@
     * `inbox_issues`에 `excludable INTEGER NOT NULL DEFAULT 0` 열을 테이블 끝에 붙인다(기존 행은 0).
     * `vault_exclusions` 테이블을 만든다.
     * `user_version`을 4로 설정한다.
+* **v4 → v5 이전 (M7 후속 감사):**
+  * **백업:** 이전 단계와 같은 규칙으로 `<DB 파일 이름>.v4-backup`(기본 `state.db.v4-backup`)을 만든다. 임시 이름은 `state.db.v4-backup.partial`이고, 이미 있으면 그대로 두며, 전 과정을 DB 쓰기 잠금 안에서 한다.
+  * **이전:** `IMMEDIATE` 트랜잭션 안에서 버전을 다시 읽고 아래를 한 번에 적용한다. 실패하면 전체가 롤백되고 버전은 4로 남는다.
+    * `vaults`에 `filter_gen INTEGER NOT NULL DEFAULT 0` 열을 테이블 끝에 붙인다(기존 볼트는 0).
+    * `user_version`을 5로 설정한다.
 * **외래 키:** 연결마다 `PRAGMA foreign_keys = ON`. `entries`·`inbox_issues`·`blocked_paths`·`vault_exclusions`의 `vault_id`는 `vaults`를 참조하며 볼트를 지우면 함께 지워진다(`ON DELETE CASCADE`).
 
 ### ① 볼트 등록 테이블 (`vaults`)
@@ -78,7 +84,8 @@ CREATE TABLE vaults (
     last_synced_at_ms INTEGER,              -- v2: 마지막으로 끝까지 돈 라운드의 시각 (아직 없으면 NULL)
     last_error      TEXT,                   -- v2: 마지막 라운드의 오류 메시지 (그 뒤 라운드가 끝까지 돌면 NULL)
     watch_error     TEXT,                   -- v2: 파일 감시를 걸지 못한 이유 (정상이면 NULL)
-    trash_state     INTEGER NOT NULL DEFAULT 0 -- v3: 0: 휴지통 한도를 알리지 않음, 1: 넘어서 이슈를 열었음(열려 있든 확인했든)
+    trash_state     INTEGER NOT NULL DEFAULT 0, -- v3: 0: 휴지통 한도를 알리지 않음, 1: 넘어서 이슈를 열었음(열려 있든 확인했든)
+    filter_gen      INTEGER NOT NULL DEFAULT 0  -- v5: 필터 프리셋·사용자 제외 규칙이 바뀔 때마다 단조 증가(진행 중 라운드 ABA·TOCTOU 방지)
 );
 ```
 

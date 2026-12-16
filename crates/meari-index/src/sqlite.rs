@@ -18,18 +18,21 @@ use rusqlite::{
     Connection, Params, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
 
-use crate::schema::{INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL, MIGRATE_V3_SQL};
+use crate::schema::{
+    INITIAL_SCHEMA_SQL, MIGRATE_V1_SQL, MIGRATE_V2_SQL, MIGRATE_V3_SQL, MIGRATE_V4_SQL,
+};
 
 mod blocked;
 mod exclusions;
 mod inbox;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const ENTRY_COLUMNS: &str =
     "parent_dir, name, is_dir, base_hash, local_hash, size, mtime_ns, sync_status";
 const VAULT_COLUMNS: &str = "vault_id, local_path, remote_endpoint, remote_bucket, last_etag,
-                            filter_preset, state, last_synced_at_ms, last_error, watch_error";
+                            filter_preset, state, last_synced_at_ms, last_error, watch_error,
+                            filter_gen";
 
 /// Default local index backed by a single WAL-mode `SQLite` database.
 #[derive(Debug)]
@@ -111,7 +114,8 @@ fn initialize_schema(conn: &mut Connection) -> Result<(), IndexError> {
             0 => (SCHEMA_VERSION, INITIAL_SCHEMA_SQL),
             1 => (2, MIGRATE_V1_SQL),
             2 => (3, MIGRATE_V2_SQL),
-            3 => (SCHEMA_VERSION, MIGRATE_V3_SQL),
+            3 => (4, MIGRATE_V3_SQL),
+            4 => (SCHEMA_VERSION, MIGRATE_V4_SQL),
             SCHEMA_VERSION => return Ok(()),
             value => return Err(unsupported_schema_version(value)),
         };
@@ -255,7 +259,28 @@ impl StateIndex for SqliteStateIndex {
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError> {
         self.with_write_transaction(|transaction| {
-            apply_batch_transaction(transaction, vault_id, mutations, new_remote_etag)
+            require_vault(transaction, vault_id)?;
+            apply_batch_transaction(transaction, vault_id, mutations, new_remote_etag, false)
+        })
+    }
+
+    fn apply_batch_for_filter_gen(
+        &self,
+        vault_id: &str,
+        mutations: &[IndexMutation],
+        new_remote_etag: Option<&str>,
+        expected_filter_gen: i64,
+    ) -> Result<(), IndexError> {
+        self.with_write_transaction(|transaction| {
+            let current_gen = vault_filter_gen(transaction, vault_id)?;
+            let strip_local_hash = current_gen != expected_filter_gen;
+            apply_batch_transaction(
+                transaction,
+                vault_id,
+                mutations,
+                new_remote_etag,
+                strip_local_hash,
+            )
         })
     }
 
@@ -517,11 +542,26 @@ fn query_entries(
     Ok(entries)
 }
 
+fn vault_filter_gen(conn: &Connection, vault_id: &str) -> Result<i64, IndexError> {
+    match conn.query_row(
+        "SELECT filter_gen FROM vaults WHERE vault_id = ?1",
+        [vault_id],
+        |row| row.get(0),
+    ) {
+        Ok(generation) => Ok(generation),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            Err(IndexError::VaultNotFound(vault_id.to_owned()))
+        }
+        Err(error) => Err(backend(error)),
+    }
+}
+
 fn apply_batch_transaction(
     transaction: &Transaction<'_>,
     vault_id: &str,
     mutations: &[IndexMutation],
     new_remote_etag: Option<&str>,
+    strip_local_hash: bool,
 ) -> Result<(), IndexError> {
     const UPSERT_SQL: &str = "INSERT INTO entries
             (vault_id, parent_dir, name, is_dir, base_hash, local_hash, size, mtime_ns, sync_status)
@@ -535,12 +575,11 @@ fn apply_batch_transaction(
                 sync_status = excluded.sync_status";
     const REMOVE_SQL: &str =
         "DELETE FROM entries WHERE vault_id = ?1 AND parent_dir = ?2 AND name = ?3";
-    require_vault(transaction, vault_id)?;
 
     for mutation in mutations {
         match mutation {
             IndexMutation::Upsert(entry) => {
-                let values = entry_to_values(vault_id, entry)?;
+                let values = entry_to_values(vault_id, entry, strip_local_hash)?;
                 transaction
                     .execute(UPSERT_SQL, params_from_iter(values))
                     .map_err(backend)?;
@@ -719,6 +758,7 @@ fn row_to_vault(row: &Row<'_>) -> Result<VaultRecord, IndexError> {
         last_synced_at_ms: row.get("last_synced_at_ms").map_err(backend)?,
         last_error: row.get("last_error").map_err(backend)?,
         watch_error: row.get("watch_error").map_err(backend)?,
+        filter_gen: row.get("filter_gen").map_err(backend)?,
     })
 }
 
@@ -772,9 +812,21 @@ fn escape_like_keyword(keyword: &str) -> String {
     escaped
 }
 
-fn entry_to_values(vault_id: &str, entry: &EntryRecord) -> Result<[Value; 9], IndexError> {
+fn entry_to_values(
+    vault_id: &str,
+    entry: &EntryRecord,
+    strip_local_hash: bool,
+) -> Result<[Value; 9], IndexError> {
     let size = i64::try_from(entry.size)
         .map_err(|error| IndexError::Backend(format!("entry size out of range: {error}")))?;
+    let local_hash = if strip_local_hash {
+        Value::Null
+    } else {
+        entry
+            .local_hash
+            .as_ref()
+            .map_or(Value::Null, |hash| Value::Blob(hash.to_tagged_bytes()))
+    };
     Ok([
         Value::Text(vault_id.to_owned()),
         Value::Text(entry.parent_dir.clone()),
@@ -784,10 +836,7 @@ fn entry_to_values(vault_id: &str, entry: &EntryRecord) -> Result<[Value; 9], In
             .base_hash
             .as_ref()
             .map_or(Value::Null, |hash| Value::Blob(hash.to_tagged_bytes())),
-        entry
-            .local_hash
-            .as_ref()
-            .map_or(Value::Null, |hash| Value::Blob(hash.to_tagged_bytes())),
+        local_hash,
         Value::Integer(size),
         Value::Integer(entry.mtime_ns),
         Value::Integer(status_to_code(entry.status)),
@@ -969,7 +1018,7 @@ mod tests {
                 .map_err(backend)
             })
             .expect("table count");
-        assert_eq!(tables, 0, "opening version 4 must leave its schema intact");
+        assert_eq!(tables, 0, "opening version 5 must leave its schema intact");
     }
 
     #[test]
@@ -1032,8 +1081,8 @@ mod tests {
             second.expect("second open");
         });
 
-        assert_eq!(schema_version(&v1).expect("migrated version"), 4);
-        for (version, expected_state) in [(1, 1), (2, 0), (3, 0)] {
+        assert_eq!(schema_version(&v1).expect("migrated version"), 5);
+        for (version, expected_state) in [(1, 1), (2, 0), (3, 0), (4, 0)] {
             let backup = Connection::open(dir.path().join(format!("state.db.v{version}-backup")))
                 .expect("backup");
             assert_eq!(schema_version(&backup).expect("backup version"), version);

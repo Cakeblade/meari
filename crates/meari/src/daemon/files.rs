@@ -67,11 +67,14 @@ pub(super) fn write_discovery(state_dir: &Path, discovery: &HttpDiscovery) -> Co
     let result = (|| {
         let bytes = serde_json::to_vec(discovery).map_err(io::Error::other)?;
         remove_if_present(&temporary)?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?
-            .write_all(&bytes)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?.write_all(&bytes)?;
         std::fs::rename(&temporary, &path)
     })();
     if result.is_err() {

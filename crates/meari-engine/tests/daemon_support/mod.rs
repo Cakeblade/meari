@@ -517,6 +517,21 @@ impl StateIndex for FlakyIndex {
         self.inner.apply_batch(vault_id, mutations, new_remote_etag)
     }
 
+    fn apply_batch_for_filter_gen(
+        &self,
+        vault_id: &str,
+        mutations: &[IndexMutation],
+        new_remote_etag: Option<&str>,
+        expected_filter_gen: i64,
+    ) -> Result<(), IndexError> {
+        self.inner.apply_batch_for_filter_gen(
+            vault_id,
+            mutations,
+            new_remote_etag,
+            expected_filter_gen,
+        )
+    }
+
     fn register_vault_with_filter(
         &self,
         vault_id: &str,

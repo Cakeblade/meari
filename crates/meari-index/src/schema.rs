@@ -54,6 +54,16 @@ CREATE TABLE vault_exclusions (
 
 pub(crate) const MIGRATE_V3_SQL: &str = v4_schema_sql!();
 
+macro_rules! v5_schema_sql {
+    () => {
+        r"
+ALTER TABLE vaults ADD COLUMN filter_gen INTEGER NOT NULL DEFAULT 0;
+"
+    };
+}
+
+pub(crate) const MIGRATE_V4_SQL: &str = v5_schema_sql!();
+
 pub const INITIAL_SCHEMA_SQL: &str = concat!(
     r"
 CREATE TABLE IF NOT EXISTS vaults (
@@ -98,5 +108,6 @@ CREATE TABLE IF NOT EXISTS inbox_issues (
 ",
     v2_schema_sql!(),
     v3_schema_sql!(),
-    v4_schema_sql!()
+    v4_schema_sql!(),
+    v5_schema_sql!()
 );

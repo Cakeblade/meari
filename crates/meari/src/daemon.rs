@@ -1,13 +1,14 @@
 mod files;
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use meari_core::api::{DISCOVERY_FILE, HttpDiscovery};
 use meari_core::builtin::DefaultPathFilter;
-use meari_core::index::RemoteIdentity;
+use meari_core::index::{RemoteIdentity, StateIndex as _};
 use meari_core::policy::SafetyThresholds;
 use meari_engine::daemon::gc_schedule::GcSchedule;
 use meari_engine::daemon::outcome::TrashLimits;
@@ -70,7 +71,11 @@ async fn open_index(state_dir: PathBuf) -> CommandResult<SqliteStateIndex> {
                 state_dir.display()
             )
         })?;
-        open_state_database(&state_dir)
+        let index = open_state_database(&state_dir)?;
+        for vault in index.list_vaults().map_err(|error| error.to_string())? {
+            crate::paths::state_outside_vault(&state_dir, Path::new(&vault.local_path))?;
+        }
+        Ok(index)
     })
     .await
     .map_err(|error| format!("could not prepare daemon state: {error}"))?
@@ -111,9 +116,16 @@ async fn serve(
     shutdown_signal: ShutdownSignal,
 ) -> CommandResult<()> {
     let (lock, token, index) = prepare_http(&context).await?;
-    let listener = TcpListener::bind(("127.0.0.1", http_port))
-        .await
+    let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], http_port)))
         .map_err(|error| format!("could not bind 127.0.0.1:{http_port}: {error}"))?;
+    std_listener.set_nonblocking(true).map_err(|error| {
+        format!("could not configure listener on 127.0.0.1:{http_port}: {error}")
+    })?;
+    let port_guard = std_listener
+        .try_clone()
+        .map_err(|error| format!("could not clone listener for 127.0.0.1:{http_port}: {error}"))?;
+    let listener = TcpListener::from_std(std_listener)
+        .map_err(|error| format!("could not prepare listener on 127.0.0.1:{http_port}: {error}"))?;
     let address = listener
         .local_addr()
         .map_err(|error| format!("could not get the address for 127.0.0.1:{http_port}: {error}"))?;
@@ -159,7 +171,7 @@ async fn serve(
     if let Some(Err(error)) = result {
         tracing::error!(%error, "daemon supervisor failed");
     }
-    remove_discovery(context.state_dir.clone(), lock).await;
+    remove_discovery(context.state_dir.clone(), lock, port_guard).await;
     tracing::info!("meari daemon stopped");
     Ok(())
 }
@@ -212,12 +224,13 @@ async fn publish_discovery(
     .map_err(|error| format!("could not publish daemon discovery file: {error}"))?
 }
 
-async fn remove_discovery(state_dir: PathBuf, lock: LockGuard) {
+async fn remove_discovery(state_dir: PathBuf, lock: LockGuard, port_guard: std::net::TcpListener) {
     let path = state_dir.join(DISCOVERY_FILE);
     if let Err(error) = spawn_blocking(move || {
         if let Err(error) = fs::remove_file(&path) {
             tracing::warn!(path = %path.display(), %error, "could not remove daemon discovery file");
         }
+        drop(port_guard);
         drop(lock);
     })
     .await

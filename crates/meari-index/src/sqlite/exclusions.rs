@@ -68,7 +68,7 @@ pub(super) fn add_in_tx(
             params![vault_id, canonical_pattern],
         )
         .map_err(backend)?;
-    Ok(())
+    bump_filter_gen(transaction, vault_id)
 }
 
 pub(super) fn remove(
@@ -86,6 +86,7 @@ pub(super) fn remove(
     if deleted == 0 {
         return Ok(());
     }
+    bump_filter_gen(transaction, vault_id)?;
     invalidate_matching_hashes(transaction, vault_id, rule)
 }
 
@@ -162,6 +163,7 @@ pub(super) fn set_filter_preset(
             params![vault_id, i64::from(enabled)],
         )
         .map_err(backend)?;
+    bump_filter_gen(transaction, vault_id)?;
     if was_enabled && !enabled {
         transaction
             .execute(
@@ -171,5 +173,15 @@ pub(super) fn set_filter_preset(
             )
             .map_err(backend)?;
     }
+    Ok(())
+}
+
+fn bump_filter_gen(transaction: &Transaction<'_>, vault_id: &str) -> Result<(), IndexError> {
+    transaction
+        .execute(
+            "UPDATE vaults SET filter_gen = filter_gen + 1 WHERE vault_id = ?1",
+            [vault_id],
+        )
+        .map_err(backend)?;
     Ok(())
 }

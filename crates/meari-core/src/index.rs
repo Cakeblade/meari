@@ -121,6 +121,8 @@ pub struct VaultRecord {
     pub last_error: Option<String>,
     /// Why file watching could not be set up; written by the watcher only.
     pub watch_error: Option<String>,
+    /// Monotonically incremented whenever the vault's filter preset or exclusions change.
+    pub filter_gen: i64,
 }
 
 /// Bookkeeping of one finished sync round, applied atomically by [`StateIndex::record_round`].
@@ -270,6 +272,18 @@ pub trait StateIndex: Send + Sync {
         mutations: &[IndexMutation],
         new_remote_etag: Option<&str>,
     ) -> Result<(), IndexError>;
+
+    /// Atomically applies entry mutations and updates the vault's last synced remote `ETag`,
+    /// clearing `local_hash` on upserts if the vault's `filter_gen` no longer matches.
+    fn apply_batch_for_filter_gen(
+        &self,
+        vault_id: &str,
+        mutations: &[IndexMutation],
+        new_remote_etag: Option<&str>,
+        _expected_filter_gen: i64,
+    ) -> Result<(), IndexError> {
+        self.apply_batch(vault_id, mutations, new_remote_etag)
+    }
 
     /// Registers a vault with `filter_preset` enabled (`true`). Checks run in this order:
     /// `InvalidVaultPath` when `local_path` is empty, does not start at a root (`/`, `\`, or a
