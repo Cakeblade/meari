@@ -145,12 +145,34 @@ impl Web {
 
     /// A daemon context with these runtime settings (the daemon itself is not started).
     pub fn start_with(config: RuntimeConfig) -> TestResult<Self> {
-        Self::start_with_env(config, HashMap::new(), false)
+        Self::start_with_safety(config, SafetyThresholds::default())
+    }
+
+    /// A daemon context with custom runtime settings and safety thresholds.
+    pub fn start_with_safety(
+        config: RuntimeConfig,
+        safety_limits: SafetyThresholds,
+    ) -> TestResult<Self> {
+        Self::start_full(config, safety_limits, HashMap::new(), false)
     }
 
     /// An active router with custom process environment variables for `/settings` tests.
     pub fn start_with_env(
         config: RuntimeConfig,
+        vars: HashMap<String, OsString>,
+        echo_secrets_in_error: bool,
+    ) -> TestResult<Self> {
+        Self::start_full(
+            config,
+            SafetyThresholds::default(),
+            vars,
+            echo_secrets_in_error,
+        )
+    }
+
+    fn start_full(
+        config: RuntimeConfig,
+        safety_limits: SafetyThresholds,
         vars: HashMap<String, OsString>,
         echo_secrets_in_error: bool,
     ) -> TestResult<Self> {
@@ -178,7 +200,7 @@ impl Web {
             state_dir: state_dir.clone(),
             device_name: DEVICE.to_owned(),
             remote: daemon_remote(),
-            safety_limits: SafetyThresholds::default(),
+            safety_limits,
             transfers: TransferLimits::new(8, 2),
             poll_requests: PollRequests::new(),
             sync_requests: SyncRequests::new(),
@@ -500,6 +522,7 @@ impl SetupWeb {
             settings: Arc::new(settings),
             activator: Mutex::new(Some(DaemonActivator {
                 config: RuntimeConfig::default(),
+                safety_limits: SafetyThresholds::default(),
                 sender: tx,
             })),
         };

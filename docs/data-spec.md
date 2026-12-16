@@ -321,6 +321,11 @@ GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에�
   [gc]
   interval = "24h"
   grace = "7d"
+
+  [safety]
+  max_batch_create_count = 2000
+  max_batch_upload_bytes = "2GiB"
+  max_batch_delete_count = 200
   ```
   * **키와 인자·환경 변수:**
 
@@ -341,6 +346,9 @@ GC가 쓰는 객체는 `gc/` 아래에만 있다. `vaults/`·`blobs/` 나열에�
     | `trash.limit_size` | `--trash-limit-size` | |
     | `gc.interval` | `--gc-interval` | |
     | `gc.grace` | `--gc-grace` | |
+    | `safety.max_batch_create_count` | | |
+    | `safety.max_batch_upload_bytes` | | |
+    | `safety.max_batch_delete_count` | | |
   * **우선순위:** 키마다 인자 > 환경 변수 > 설정 파일 > 기본값이다. 빈 환경 변수는 없는 것으로 본다. 그래서 엔드포인트와 버킷이 다른 곳에서 올 수 있다. `meari config`가 키마다 값과 출처를 보인다.
   * **값:** 같은 인자와 형식과 범위가 같다. 정수 인자는 TOML 정수, 단위가 붙는 값은 문자열(`"30d"`, `"10MiB"`, usage.md §2)이다.
     * 상대 경로(`daemon.log_file`)는 상태 폴더 기준이다. 인자 `--log-file`의 상대 경로는 지금처럼 작업 폴더 기준이다.

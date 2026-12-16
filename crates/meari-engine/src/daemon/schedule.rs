@@ -207,9 +207,14 @@ impl VaultScheduler {
         {
             return now;
         }
+        let held = self.judged_at.is_some() && self.accept_token.is_none();
         let local_at = self.local_changes.as_ref().map(|changes| {
-            deadline(changes.last, self.config.debounce_quiet)
-                .min(deadline(changes.first, self.config.debounce_max))
+            let quiet = deadline(changes.last, self.config.debounce_quiet);
+            if held {
+                quiet
+            } else {
+                quiet.min(deadline(changes.first, self.config.debounce_max))
+            }
         });
         let earliest = [
             local_at,

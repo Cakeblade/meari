@@ -11,6 +11,7 @@ use axum::middleware::{from_fn_with_state, map_response};
 use axum::routing::{delete, get, post};
 use meari_core::api::ApiErrorCode;
 use meari_core::index::{IssueInbox, StateIndex};
+use meari_core::policy::SafetyThresholds;
 use meari_core::storage::{ObjectStore, StorageError};
 use meari_engine::daemon::runtime::{DaemonContext, RuntimeConfig};
 use meari_storage::s3::{S3Config, S3ObjectStore};
@@ -72,6 +73,8 @@ impl SettingsHost for SystemSettingsHost {
 pub struct DaemonActivator {
     /// Runtime configuration captured when the daemon started in setup-only mode.
     pub config: RuntimeConfig,
+    /// Safety hold thresholds captured when the daemon started in setup-only mode.
+    pub safety_limits: SafetyThresholds,
     /// One-shot channel delivering the newly built [`DaemonContext`] to the daemon task.
     pub sender: oneshot::Sender<Arc<DaemonContext>>,
 }
@@ -81,6 +84,7 @@ impl fmt::Debug for DaemonActivator {
         formatter
             .debug_struct("DaemonActivator")
             .field("config", &self.config)
+            .field("safety_limits", &self.safety_limits)
             .finish_non_exhaustive()
     }
 }

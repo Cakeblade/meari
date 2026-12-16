@@ -21,6 +21,7 @@ use meari_core::index::{
     IssueInbox as _, IssueKind, IssueResolution, RoundRecord, StateIndex as _,
 };
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash, hash_algo};
+use meari_core::policy::SafetyThresholds;
 use meari_engine::daemon::runtime::{RuntimeConfig, run_daemon_with_lock};
 use meari_engine::daemon::schedule::SchedulerConfig;
 use meari_engine::lock::{LOCK_WAIT, lock_daemon};
@@ -592,13 +593,19 @@ async fn inbox_exposes_and_executes_exclude_path_with_full_error_mapping() -> Te
 
 #[tokio::test]
 async fn exclude_path_wakes_live_vault_loop_and_resolves_hold() -> TestResult {
-    let web = Web::start_with(sleepy_config())?;
+    let web = Web::start_with_safety(
+        sleepy_config(),
+        SafetyThresholds {
+            max_batch_create_count: 5,
+            ..SafetyThresholds::default()
+        },
+    )?;
     let papers = web.vault("papers")?;
     std::fs::write(papers.join("anchor.txt"), b"stay")?;
     web.sync("papers").await?;
     let build = papers.join("build_out");
     std::fs::create_dir(&build)?;
-    for idx in 0..501 {
+    for idx in 0..6 {
         std::fs::write(build.join(format!("f{idx:03}.o")), b"x")?;
     }
 

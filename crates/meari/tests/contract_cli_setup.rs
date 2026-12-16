@@ -204,6 +204,18 @@ async fn arguments_and_a_piped_secret_set_up_a_new_device() -> TestResult {
     ] {
         expect_file_value(&device, key, value).await?;
     }
+    let generated = std::fs::read_to_string(config_path(&device))?;
+    for example in [
+        "# [safety]",
+        "# max_batch_create_count = 2000",
+        "# max_batch_upload_bytes = \"2GiB\"",
+        "# max_batch_delete_count = 200",
+    ] {
+        assert!(
+            generated.contains(example),
+            "new config.toml missing {example:?}:\n{generated}"
+        );
+    }
     let opened = output
         .opened
         .first()
@@ -559,6 +571,11 @@ bucket = \"old\" # keep this comment
 
 [daemon]
 poll_interval = 30 # seconds
+
+[safety]
+max_batch_create_count = 5000 # bulk import
+max_batch_upload_bytes = \"4GiB\"
+max_batch_delete_count = 300
 ";
     std::fs::write(config_path(&device), original)?;
     let output = setup(
@@ -577,6 +594,7 @@ poll_interval = 30 # seconds
         "# old account",
         "# keep this comment",
         "poll_interval = 30 # seconds",
+        "max_batch_create_count = 5000 # bulk import",
     ] {
         assert!(edited.contains(kept), "lost {kept:?}:\n{edited}");
     }
@@ -588,6 +606,9 @@ poll_interval = 30 # seconds
     expect_file_value(&device, "remote.endpoint", ENDPOINT).await?;
     expect_file_value(&device, "remote.bucket", BUCKET).await?;
     expect_file_value(&device, "daemon.poll_interval", "30").await?;
+    expect_file_value(&device, "safety.max_batch_create_count", "5000").await?;
+    expect_file_value(&device, "safety.max_batch_upload_bytes", "4GiB").await?;
+    expect_file_value(&device, "safety.max_batch_delete_count", "300").await?;
     Ok(())
 }
 

@@ -18,8 +18,8 @@ pub struct SafetyThresholds {
 impl Default for SafetyThresholds {
     fn default() -> Self {
         Self {
-            max_batch_create_count: 500,
-            max_batch_upload_bytes: 512 * 1024 * 1024,
+            max_batch_create_count: 2_000,
+            max_batch_upload_bytes: 2 * 1024 * 1024 * 1024,
             max_batch_delete_count: 200,
         }
     }

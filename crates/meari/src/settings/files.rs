@@ -32,6 +32,8 @@ pub(crate) struct ConfigFile {
     pub(super) trash: TrashFile,
     #[serde(default, deserialize_with = "table")]
     pub(super) gc: GcFile,
+    #[serde(default, deserialize_with = "table")]
+    pub(super) safety: SafetyFile,
 }
 
 #[derive(Default, Deserialize, PartialEq, Eq)]
@@ -79,6 +81,25 @@ pub(super) struct GcFile {
     pub(super) interval: Option<DurationValue>,
     #[serde(default, deserialize_with = "minute_duration")]
     pub(super) grace: Option<DurationValue>,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SafetyFile {
+    #[serde(
+        default,
+        rename = "max_batch_create_count",
+        deserialize_with = "positive_usize"
+    )]
+    pub(super) create_count: Option<usize>,
+    #[serde(default, rename = "max_batch_upload_bytes", deserialize_with = "size")]
+    pub(super) upload_bytes: Option<SizeValue>,
+    #[serde(
+        default,
+        rename = "max_batch_delete_count",
+        deserialize_with = "positive_usize"
+    )]
+    pub(super) delete_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +249,14 @@ const POSITIVE_INTEGER_ERROR: &str = "use an integer of at least 1";
 
 fn positive_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     let value = u64::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(de::Error::custom(POSITIVE_INTEGER_ERROR));
+    }
+    Ok(Some(value))
+}
+
+fn positive_usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    let value = usize::deserialize(deserializer)?;
     if value == 0 {
         return Err(de::Error::custom(POSITIVE_INTEGER_ERROR));
     }

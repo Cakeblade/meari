@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use meari_core::builtin::{DefaultConflictNamer, DefaultPathFilter, DefaultSyncPlanner};
 use meari_core::index::{RemoteIdentity, RoundRecord, StateIndex as _};
-use meari_core::policy::SafetyThresholds;
 use meari_core::storage::ObjectStore;
 use meari_engine::daemon::outcome::round_record;
 use meari_engine::gc::Collector;
@@ -13,7 +12,7 @@ use meari_engine::sync::{EngineError, SyncEngine, SyncOptions, SyncReport};
 use meari_index::sqlite::SqliteStateIndex;
 
 use crate::rules::vault::validate_cli_id;
-use crate::settings::RemoteSettings;
+use crate::settings::{self, RemoteSettings, SafetySettings};
 use crate::{CommandResult, Host, gc, paths, state, timestamp};
 
 pub(super) async fn once(
@@ -23,7 +22,11 @@ pub(super) async fn once(
     accept_token: Option<String>,
 ) -> CommandResult<SyncReport> {
     let state_dir = state::required_dir(host, state_dir)?;
-    let settings = RemoteSettings::load(host, Some(&state_dir)).await?;
+    let config = settings::read_config(Some(&state_dir))
+        .await?
+        .unwrap_or_default();
+    let safety_limits = SafetySettings::resolve(&config).to_thresholds();
+    let settings = RemoteSettings::resolve(host, Some(&state_dir), config).await?;
     validate_cli_id(vault_id)?;
     let (settings, device_name) = settings.sync_settings()?;
     let remote = RemoteIdentity::new(&settings.endpoint, &settings.bucket);
@@ -37,7 +40,7 @@ pub(super) async fn once(
             &SyncOptions {
                 device_name,
                 remote,
-                safety_limits: SafetyThresholds::default(),
+                safety_limits,
                 accept_token,
             },
         )

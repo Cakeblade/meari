@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use meari::{EXIT_ERROR, EXIT_OK};
+use meari::{EXIT_ERROR, EXIT_NEEDS_APPROVAL, EXIT_OK};
 use meari_core::index::{RemoteIdentity, StateIndex as _};
 use meari_storage::memory::InMemoryObjectStore;
 
@@ -197,6 +197,9 @@ async fn config_shows_defaults_and_unset_keys_on_a_new_device() -> TestResult {
         ("trash.limit_size", "1GiB"),
         ("gc.interval", "24h"),
         ("gc.grace", "7d"),
+        ("safety.max_batch_create_count", "2000"),
+        ("safety.max_batch_upload_bytes", "2GiB"),
+        ("safety.max_batch_delete_count", "200"),
     ] {
         expect_key(&keys, key, value, "default")?;
     }
@@ -477,6 +480,43 @@ async fn gc_reads_the_settings_of_its_state_folder() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn safety_settings_from_config_reach_sync_and_config_output() -> TestResult {
+    let store = Arc::new(InMemoryObjectStore::new());
+    let device = new_device(&store)?;
+    write_config(
+        &device,
+        &format!(
+            "{}\n[safety]\nmax_batch_create_count = 3\nmax_batch_upload_bytes = \"1MiB\"\nmax_batch_delete_count = 10\n",
+            full_config()
+        ),
+    )?;
+    write_credentials(&device, FILE_KEY, SECRET)?;
+
+    let keys = shown(&device, &NO_VARS).await?;
+    expect_key(&keys, "safety.max_batch_create_count", "3", "file")?;
+    expect_key(&keys, "safety.max_batch_upload_bytes", "1MiB", "file")?;
+    expect_key(&keys, "safety.max_batch_delete_count", "10", "file")?;
+
+    let added = device
+        .run_with(
+            &NO_VARS,
+            &["vault", "add", VAULT, path_str(device.vault_dir())?],
+        )
+        .await?;
+    expect_ok(&added, "vault add")?;
+    for idx in 0..4 {
+        std::fs::write(device.vault_dir().join(format!("item-{idx}.txt")), b"hello")?;
+    }
+
+    let synced = device.run_with(&NO_VARS, &["sync", VAULT]).await?;
+    assert_eq!(
+        synced.code, EXIT_NEEDS_APPROVAL,
+        "4 created files exceed safety.max_batch_create_count = 3: {synced:?}"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Errors in the files
 
@@ -506,6 +546,15 @@ async fn file_errors_name_the_file_and_line_without_printing_secrets() -> TestRe
         ("[remote]\nendpoint = \" \"\n".to_owned(), 2),
         ("device_name = \"\"\n".to_owned(), 1),
         ("[remote]\nregion = \"\"\n".to_owned(), 2),
+        ("[safety]\nmax_batch_create_count = 0\n".to_owned(), 2),
+        ("[safety]\nmax_batch_delete_count = 0\n".to_owned(), 2),
+        ("[safety]\nmax_batch_upload_bytes = \"0B\"\n".to_owned(), 2),
+        ("[safety]\nmax_batch_create_count = -1\n".to_owned(), 2),
+        (
+            "[safety]\nmax_batch_create_count = \"2000\"\n".to_owned(),
+            2,
+        ),
+        ("[safety]\nunknown_key = 1\n".to_owned(), 2),
     ];
     for (text, line) in cases {
         write_config(&device, &text)?;

@@ -6,6 +6,7 @@ use std::time::Duration;
 use meari_core::api::DEFAULT_HTTP_PORT;
 use meari_core::index::RemoteIdentity;
 use meari_core::names::{NameRules, check_name};
+use meari_core::policy::SafetyThresholds;
 use meari_storage::s3::{S3Config, SecretString};
 
 use crate::args::{Daemon, GcTiming};
@@ -106,6 +107,7 @@ pub(crate) struct DaemonSettings {
     pub(crate) trash_limit_size: Resolved<SizeValue>,
     pub(crate) gc_interval: Resolved<DurationValue>,
     pub(crate) gc: GcSettings,
+    pub(crate) safety: SafetySettings,
 }
 
 impl DaemonSettings {
@@ -163,6 +165,7 @@ impl DaemonSettings {
             )
             .or_default(|| UnitValue::new(Duration::from_hours(24), "24h")),
             gc: GcSettings::resolve(file, args.map(|args| &args.gc_timing)),
+            safety: SafetySettings::resolve(file),
         }
     }
 }
@@ -187,6 +190,34 @@ impl GcSettings {
                 file.gc.grace.clone(),
             )
             .or_default(|| UnitValue::new(Duration::from_hours(7 * 24), "7d")),
+        }
+    }
+}
+
+pub(crate) struct SafetySettings {
+    pub(crate) create_count: Resolved<usize>,
+    pub(crate) upload_bytes: Resolved<SizeValue>,
+    pub(crate) delete_count: Resolved<usize>,
+}
+
+impl SafetySettings {
+    pub(crate) fn resolve(file: &ConfigFile) -> Self {
+        let defaults = SafetyThresholds::default();
+        Self {
+            create_count: Resolved::select(None, None, file.safety.create_count)
+                .or_default(|| defaults.max_batch_create_count),
+            upload_bytes: Resolved::select(None, None, file.safety.upload_bytes.clone())
+                .or_default(|| UnitValue::new(defaults.max_batch_upload_bytes, "2GiB")),
+            delete_count: Resolved::select(None, None, file.safety.delete_count)
+                .or_default(|| defaults.max_batch_delete_count),
+        }
+    }
+
+    pub(crate) fn to_thresholds(&self) -> SafetyThresholds {
+        SafetyThresholds {
+            max_batch_create_count: self.create_count.value,
+            max_batch_upload_bytes: self.upload_bytes.value.parsed,
+            max_batch_delete_count: self.delete_count.value,
         }
     }
 }

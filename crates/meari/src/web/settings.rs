@@ -532,6 +532,7 @@ async fn activate_daemon(
         effective_remote,
         effective_device_name,
         activator.config,
+        activator.safety_limits,
     );
     {
         let mut slot = state.context.daemon.lock().map_err(|_| {
@@ -830,6 +831,7 @@ mod tests {
     };
     use meari_core::builtin::DefaultPathFilter;
     use meari_core::index::{IssueInbox, RemoteIdentity, StateIndex};
+    use meari_core::policy::SafetyThresholds;
     use meari_core::storage::{ObjectStore, StorageError};
     use meari_engine::daemon::runtime::{DaemonContext, RuntimeConfig};
     use meari_index::sqlite::SqliteStateIndex;
@@ -886,6 +888,18 @@ mod tests {
         tempfile::TempDir,
         oneshot::Receiver<Arc<DaemonContext>>,
     ) {
+        setup_router_with_safety(vars, fail_open_with_secret, SafetyThresholds::default())
+    }
+
+    fn setup_router_with_safety(
+        vars: HashMap<String, OsString>,
+        fail_open_with_secret: bool,
+        safety_limits: SafetyThresholds,
+    ) -> (
+        Router,
+        tempfile::TempDir,
+        oneshot::Receiver<Arc<DaemonContext>>,
+    ) {
         let root = tempfile::tempdir().expect("tempdir");
         let state_dir = root.path().join("state");
         std::fs::create_dir(&state_dir).expect("state dir");
@@ -908,6 +922,7 @@ mod tests {
             }),
             activator: Mutex::new(Some(DaemonActivator {
                 config: RuntimeConfig::default(),
+                safety_limits,
                 sender: tx,
             })),
         };
@@ -929,6 +944,7 @@ mod tests {
             RemoteIdentity::new(R2_ENDPOINT, R2_BUCKET),
             "existing-pc".to_owned(),
             RuntimeConfig::default(),
+            SafetyThresholds::default(),
         );
         let _ = DefaultPathFilter;
         let ctx = WebContext {
@@ -1175,5 +1191,21 @@ mod tests {
         assert_eq!(same_resp.status(), StatusCode::OK);
         let cfg = std::fs::read_to_string(state_dir.join("config.toml")).expect("read cfg");
         assert!(cfg.contains("# keep") && cfg.contains("allow_http = true"));
+    }
+
+    #[tokio::test]
+    async fn activation_forwards_custom_safety_limits_to_daemon_context() {
+        let custom_limits = SafetyThresholds {
+            max_batch_create_count: 17,
+            max_batch_upload_bytes: 4_096,
+            max_batch_delete_count: 5,
+        };
+        let (app, _root, rx) = setup_router_with_safety(HashMap::new(), false, custom_limits);
+        let (_, cookie) = login(&app).await;
+        let body = encoded_form("form-pc", R2_ENDPOINT, R2_KEY, R2_SECRET);
+        let save_resp = send_post(&app, "/settings", &cookie, body).await;
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let activated = rx.await.expect("activated");
+        assert_eq!(activated.safety_limits, custom_limits);
     }
 }

@@ -15,8 +15,9 @@ pub(crate) use files::{
     CONFIG_FILE, ConfigFile, Credentials, read_config, read_config_document, read_credentials,
 };
 pub(crate) use resolve::{
-    DEFAULT_REGION, DaemonSettings, GcSettings, RemoteSettings, Source, active_env_overrides,
-    endpoint_allows_http, nonempty_var, registration_remote, valid_endpoint, validate_device_name,
+    DEFAULT_REGION, DaemonSettings, GcSettings, RemoteSettings, SafetySettings, Source,
+    active_env_overrides, endpoint_allows_http, nonempty_var, registration_remote, valid_endpoint,
+    validate_device_name,
 };
 pub(crate) use setup::{
     VaultCheckError, check_registered_vaults, connection_error, credentials_document,

@@ -18,6 +18,7 @@ use meari_core::index::{
     IndexMutation, IssueInbox as _, IssueKind, IssueResolution, RoundRecord, StateIndex as _,
 };
 use meari_core::model::{EntryRecord, SyncStatus, TaggedHash, hash_algo};
+use meari_core::policy::SafetyThresholds;
 use meari_engine::daemon::runtime::{RuntimeConfig, run_daemon_with_lock};
 use meari_engine::daemon::schedule::SchedulerConfig;
 use meari_engine::lock::{LOCK_WAIT, lock_daemon};
@@ -446,14 +447,20 @@ async fn inbox_exclude_resolve_returns_re_evaluating_row_without_buttons_and_han
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbox_exclude_resolve_wakes_live_daemon_and_completes_hold() -> TestResult {
-    let web = Web::start_with(quiet_config())?;
+    let web = Web::start_with_safety(
+        quiet_config(),
+        SafetyThresholds {
+            max_batch_create_count: 5,
+            ..SafetyThresholds::default()
+        },
+    )?;
     let vault_dir = web.vault("papers")?;
     std::fs::write(vault_dir.join("anchor.txt"), b"anchor")?;
     web.sync("papers").await?;
 
     let build_out = vault_dir.join("build_out");
     std::fs::create_dir_all(&build_out)?;
-    for idx in 0..501 {
+    for idx in 0..6 {
         std::fs::write(build_out.join(format!("f{idx:03}.dat")), b"x")?;
     }
     let id = web.login().await?;

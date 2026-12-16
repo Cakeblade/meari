@@ -27,6 +27,11 @@ const EXAMPLES: &str = r#"
 # [gc]
 # interval = "24h"
 # grace = "7d"
+
+# [safety]
+# max_batch_create_count = 2000
+# max_batch_upload_bytes = "2GiB"
+# max_batch_delete_count = 200
 "#;
 
 pub(crate) fn expected(
@@ -67,6 +72,7 @@ pub(crate) fn render(
         || parsed.daemon != expected.daemon
         || parsed.trash != expected.trash
         || parsed.gc != expected.gc
+        || parsed.safety != expected.safety
     {
         return Err(edit_error(path, "could not verify the edited settings"));
     }

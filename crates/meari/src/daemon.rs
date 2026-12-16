@@ -46,6 +46,7 @@ pub(super) async fn run(
         .map_err(|error| format!("could not open remote store: {error}"))?;
     let index = Arc::new(open_index(state_dir.clone()).await?);
     let config = runtime_config(input);
+    let safety_limits = input.safety.to_thresholds();
     let context = build_daemon_context(
         state_dir.clone(),
         index,
@@ -53,12 +54,14 @@ pub(super) async fn run(
         remote,
         device_name,
         config.clone(),
+        safety_limits,
     );
     serve(
         host,
         state_dir,
         Some(context),
         config,
+        safety_limits,
         input.http_port.value,
     )
     .await
@@ -70,7 +73,16 @@ pub(super) async fn run_setup(
     input: &DaemonSettings,
 ) -> CommandResult<()> {
     let config = runtime_config(input);
-    serve(host, state_dir, None, config, input.http_port.value).await
+    let safety_limits = input.safety.to_thresholds();
+    serve(
+        host,
+        state_dir,
+        None,
+        config,
+        safety_limits,
+        input.http_port.value,
+    )
+    .await
 }
 
 pub(crate) fn build_daemon_context(
@@ -80,6 +92,7 @@ pub(crate) fn build_daemon_context(
     remote: RemoteIdentity,
     device_name: String,
     config: RuntimeConfig,
+    safety_limits: SafetyThresholds,
 ) -> Arc<DaemonContext> {
     let filter_cache = VaultFilterCache::new(Arc::new(DefaultPathFilter));
     Arc::new(DaemonContext {
@@ -89,7 +102,7 @@ pub(crate) fn build_daemon_context(
         state_dir,
         device_name,
         remote,
-        safety_limits: SafetyThresholds::default(),
+        safety_limits,
         transfers: TransferLimits::new(8, 2),
         poll_requests: PollRequests::new(),
         sync_requests: SyncRequests::new(),
@@ -153,6 +166,7 @@ async fn serve(
     state_dir: PathBuf,
     daemon: Option<Arc<DaemonContext>>,
     config: RuntimeConfig,
+    safety_limits: SafetyThresholds,
     http_port: u16,
 ) -> CommandResult<()> {
     let (lock, token, index) = prepare_http(&state_dir, daemon.as_deref()).await?;
@@ -161,7 +175,7 @@ async fn serve(
 
     let shutdown = CancellationToken::new();
     let tasks = TaskTracker::new();
-    let (initial_daemon, activator, rx) = split_daemon_mode(daemon, &config);
+    let (initial_daemon, activator, rx) = split_daemon_mode(daemon, &config, safety_limits);
     let active_daemon = initial_daemon.clone();
     let router = web::router(WebContext {
         daemon: Mutex::new(initial_daemon),
@@ -246,6 +260,7 @@ type DaemonModeParts = (
 fn split_daemon_mode(
     daemon: Option<Arc<DaemonContext>>,
     config: &RuntimeConfig,
+    safety_limits: SafetyThresholds,
 ) -> DaemonModeParts {
     if let Some(context) = daemon {
         (Some(context), None, None)
@@ -255,6 +270,7 @@ fn split_daemon_mode(
             None,
             Some(DaemonActivator {
                 config: config.clone(),
+                safety_limits,
                 sender: tx,
             }),
             Some(rx),

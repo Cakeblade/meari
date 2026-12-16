@@ -75,7 +75,22 @@ pub(crate) async fn show(
         setting(stdout, "trash.limit_entries", &daemon.trash_limit_entries)?;
         setting(stdout, "trash.limit_size", &daemon.trash_limit_size)?;
         setting(stdout, "gc.interval", &daemon.gc_interval)?;
-        setting(stdout, "gc.grace", &daemon.gc.grace)
+        setting(stdout, "gc.grace", &daemon.gc.grace)?;
+        setting(
+            stdout,
+            "safety.max_batch_create_count",
+            &daemon.safety.create_count,
+        )?;
+        setting(
+            stdout,
+            "safety.max_batch_upload_bytes",
+            &daemon.safety.upload_bytes,
+        )?;
+        setting(
+            stdout,
+            "safety.max_batch_delete_count",
+            &daemon.safety.delete_count,
+        )
     };
     write().map_err(|error| output_error(&error))
 }

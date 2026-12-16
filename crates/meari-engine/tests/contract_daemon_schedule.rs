@@ -514,6 +514,99 @@ fn a_hold_spaces_judgment_rounds_thirty_seconds_apart() -> TestResult {
 }
 
 #[test]
+fn continuous_local_changes_while_held_wait_for_quiet_before_replanning() -> TestResult {
+    let start = Instant::now();
+    let mut scheduler = after_startup(quiet(), start, held("t1"))?;
+    assert!(scheduler.is_held());
+
+    // Local changes keep arriving every second past debounce_max (30 s) and hold_replan_min (30 s):
+    // no mid-copy replan fires while events are still streaming.
+    for second in 1_u64..=45 {
+        let now = start + secs(second);
+        scheduler.local_change(now, Some(file(&format!("f{second:02}.dat"))));
+        let expected_wait = (now + secs(2)).max(start + secs(30));
+        assert_eq!(
+            scheduler.next_action(now),
+            Action::Wait(expected_wait),
+            "held vault must not replan at {second} s while changes continue"
+        );
+    }
+
+    // Once events stop at 45 s, one consolidated replan runs after debounce_quiet (2 s).
+    assert_eq!(
+        scheduler.next_action(start + secs(46)),
+        Action::Wait(start + secs(47))
+    );
+    let replan = run(scheduler.next_action(start + secs(47)))?;
+    assert_eq!(replan.accept_token, None);
+    assert_eq!(replan.triggers, triggers(&[Trigger::LocalChange]));
+    Ok(())
+}
+
+#[test]
+fn continuous_local_changes_while_held_still_respect_safety_scan_cap() -> TestResult {
+    let start = Instant::now();
+    let config = SchedulerConfig {
+        safety_scan: secs(120),
+        ..quiet()
+    };
+    let mut scheduler = after_startup(config, start, held("t1"))?;
+
+    for second in 1_u64..120 {
+        let now = start + secs(second);
+        scheduler.local_change(now, Some(file(&format!("stream{second:03}.dat"))));
+        let expected_wait = (now + secs(2)).max(start + secs(30)).min(start + secs(120));
+        assert_eq!(
+            scheduler.next_action(now),
+            Action::Wait(expected_wait),
+            "at {second} s"
+        );
+    }
+
+    let cap = start + secs(120);
+    scheduler.local_change(cap, Some(file("stream120.dat")));
+    let round = run(scheduler.next_action(cap))?;
+    assert_eq!(round.accept_token, None);
+    assert_eq!(
+        round.triggers,
+        triggers(&[Trigger::LocalChange, Trigger::SafetyScan])
+    );
+    Ok(())
+}
+
+#[test]
+fn user_actions_while_held_still_run_immediately_during_continuous_local_changes() -> TestResult {
+    let start = Instant::now();
+    let mut approved = after_startup(quiet(), start, held("t1"))?;
+    for second in 1_u64..=10 {
+        approved.local_change(start + secs(second), Some(file(&format!("a{second}.dat"))));
+    }
+    approved.approval_requested(start + secs(10), "t1".to_owned());
+    let round = run(approved.next_action(start + secs(10)))?;
+    assert_eq!(round.accept_token.as_deref(), Some("t1"));
+    assert!(round.triggers.contains(&Trigger::Approval));
+
+    let mut excluded = after_startup(quiet(), start, held("t1"))?;
+    for second in 1_u64..=10 {
+        excluded.local_change(start + secs(second), Some(file(&format!("b{second}.dat"))));
+    }
+    excluded.exclusions_changed(start + secs(10));
+    let round = run(excluded.next_action(start + secs(10)))?;
+    assert_eq!(round.accept_token, None);
+    assert!(round.triggers.contains(&Trigger::ExclusionsChanged));
+
+    let mut released = after_startup(quiet(), start, held("t1"))?;
+    for second in 1_u64..=10 {
+        released.local_change(start + secs(second), Some(file(&format!("c{second}.dat"))));
+    }
+    released.hold_released(start + secs(10));
+    let round = run(released.next_action(start + secs(10)))?;
+    assert_eq!(round.accept_token, None);
+    assert!(round.triggers.contains(&Trigger::HoldReleased));
+    Ok(())
+}
+
+#[test]
 fn an_approval_runs_at_once_and_is_reused_until_the_hold_ends() -> TestResult {
     let start = Instant::now();
     let mut scheduler = after_startup(quiet(), start, held("t1"))?;

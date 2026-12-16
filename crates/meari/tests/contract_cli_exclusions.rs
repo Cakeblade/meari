@@ -695,10 +695,15 @@ async fn inbox_exclude_online_resolves_hold_reports_replaced_by_and_redacts_toke
     device.write("anchor.txt", b"anchor")?;
     expect_ok(&device.sync().await?)?;
 
-    // Create 501 files under `build_out/` to trigger an excludable MassCreate hold.
+    // Lower the create threshold via config.toml so 6 files under `build_out/` trigger an
+    // excludable MassCreate hold quickly.
+    std::fs::write(
+        device.state_dir().join("config.toml"),
+        "[safety]\nmax_batch_create_count = 5\n",
+    )?;
     let build_out = device.vault_dir().join("build_out");
     std::fs::create_dir_all(&build_out)?;
-    for idx in 0..501 {
+    for idx in 0..6 {
         std::fs::write(build_out.join(format!("f{idx:03}.dat")), b"x")?;
     }
 
