@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "meari"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askama",
  "async-trait",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "meari-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "meari-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "meari-index"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meari-core",
  "meari-index",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "meari-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "meari-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meari-core",
  "meari-engine",
